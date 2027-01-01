@@ -1,7 +1,7 @@
 defmodule Malachi.Test.UpgradeChaosCase do
   @moduledoc """
-  The case template of the tests of scripts/docker-upgrade-chaos.sh (issue #196), split across modules so the
-  partitions of the suite share them out (#390). It decides which release is OLD, which tree each image is built
+  The case template of the tests of scripts/docker-upgrade-chaos.sh and scripts/docker-format-chaos.sh, split across
+  modules so the partitions of the suite share them out. The upgrade drill decides which release is OLD, which tree each image is built
   from, which image and machine version pin each node runs at each step, and what counts as a refused rollback.
   None of that needs a cluster, and a real run takes about half an hour.
 
@@ -77,7 +77,7 @@ defmodule Malachi.Test.UpgradeChaosCase do
   setup_all do
     # Missing tools fail loudly instead of skipping: a skipped harness test reads as a passing one.
     for tool <- ~w(bash jq awk sed tar git uptime) do
-      System.find_executable(tool) || flunk("#{tool} is required to test scripts/docker-upgrade-chaos.sh")
+      System.find_executable(tool) || flunk("#{tool} is required to test the drills")
     end
 
     :ok
@@ -87,7 +87,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
     root = Path.join(dir, "repo")
     File.mkdir_p!(Path.join(root, "scripts"))
 
-    for name <- ~w(docker-upgrade-chaos.sh chaos_lib.sh cluster_lib.sh cluster_dist_lib.sh generate-dist-certs.sh) do
+    for name <- ~w(docker-upgrade-chaos.sh docker-format-chaos.sh upgrade_lib.sh chaos_lib.sh cluster_lib.sh
+                   cluster_dist_lib.sh generate-dist-certs.sh) do
       File.cp!(Path.join(@scripts, name), Path.join([root, "scripts", name]))
     end
 
@@ -147,7 +148,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
     }
   end
 
-  def run_drill(ctx, env \\ []) do
+  @doc "Runs scripts/docker-upgrade-chaos.sh, or the drill named, in the throwaway repository."
+  def run_drill(ctx, env \\ [], drill \\ "docker-upgrade-chaos.sh") do
     base = [
       {"PATH", "#{ctx.stubs}:#{System.get_env("PATH")}"},
       {"STUB_LOG", ctx.log},
@@ -157,6 +159,10 @@ defmodule Malachi.Test.UpgradeChaosCase do
       # Nothing from the environment running the tests may leak into the drill.
       {"OLD_REF", nil},
       {"OLD_PATCH", nil},
+      {"READER_REF", nil},
+      {"BLIND_REF", nil},
+      {"VERBATIM_REPLICATION", nil},
+      {"BATCH_FORMAT", nil},
       {"NEW_PATCH", nil},
       {"PHASE1_WINDOW_S", nil},
       {"PHASE2_WINDOW_S", nil},
@@ -170,13 +176,15 @@ defmodule Malachi.Test.UpgradeChaosCase do
       {"UPGRADE_IMAGE_1", nil},
       {"UPGRADE_IMAGE_2", nil},
       {"UPGRADE_IMAGE_3", nil},
+      {"UPGRADE_IMAGE_4", nil},
+      {"CLUSTER_DIST_HOSTS", nil},
       {"UPGRADE_RESTART_3", nil},
       {"CHAOS_CERTIFICATION", nil}
       | @no_git_env
     ]
 
     env = Enum.reduce(env, base, fn {key, value}, acc -> List.keystore(acc, key, 0, {key, value}) end)
-    script = Path.join([ctx.root, "scripts", "docker-upgrade-chaos.sh"])
+    script = Path.join([ctx.root, "scripts", drill])
     System.cmd(System.find_executable("bash"), [script], env: env, stderr_to_stdout: true)
   end
 
@@ -198,14 +206,14 @@ defmodule Malachi.Test.UpgradeChaosCase do
   end
 
   # Raises NEW's machine version the way the real canary patch does, which is where the drill reads it.
-  def version_patch(version) do
+  def version_patch(version, from \\ 3) do
     """
     diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machine_version.ex
     --- a/lib/malachi/cluster/machine_version.ex
     +++ b/lib/malachi/cluster/machine_version.ex
     @@ -1,3 +1,3 @@
      defmodule M do
-    -  @code_version 3
+    -  @code_version #{from}
     +  @code_version #{version}
      end
     """
@@ -256,6 +264,18 @@ defmodule Malachi.Test.UpgradeChaosCase do
   #   STUB_PRODUCE_FAILS_ON     a host list: a load test through exactly those hosts reports errors
   #   STUB_FINAL_CANARY   refused: the canary command is refused once the pin is removed
   #   STUB_FINAL_FLAG     refused: the flag is refused with every node on NEW
+  #   STUB_VERBATIM       refused: the verbatim_replication flag is refused
+  #   STUB_FLAG_UNSEEN_BY a container whose node never sees a flag
+  #   STUB_BATCH          batch_format in the format drill: pinned (accepted under the pin), silent (prints no warning
+  #                       without the acceptance), eager (on although nobody accepted), refused, unsealed (no batch
+  #                       segment is ever sealed)
+  #   STUB_MARKER_REFUSAL the format the marker's refusal names (default 4)
+  #   STUB_LONG_LOG       1: every log goes on for 4000 lines after what the drill looks for in it
+  #   STUB_EMPTY_REFUSAL  the flag the refusal over an empty volume names (default batch_format)
+  #   STUB_COPY           fail: node 3's data cannot be copied aside
+  #   STUB_JOINER         malachi4 in the format drill, which by default stops at boot on the ring it cannot read:
+  #                       healthy (it serves), clean_exit (it stops with status 0), other (it stops for another
+  #                       reason), hung (it never does either), member (it stops, but the cluster counted it)
   #
   # Every call after the checker starts appends an ack to its file, the way a producing checker would.
   defp docker_stub do
@@ -280,7 +300,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
         for n in 1 2 3; do
           case " $* " in *" malachi$n "*) v="UPGRADE_IMAGE_$n"; echo "${!v:-}" > "$STUB_LOG.image.$n" ;; esac
         done
-        args="$args | pin=${MALACHI_RA_MACHINE_VERSION:-} images=$(img "$UPGRADE_IMAGE_1"),$(img "$UPGRADE_IMAGE_2"),$(img "$UPGRADE_IMAGE_3") restart=${UPGRADE_RESTART_3:-}" ;;
+        args="$args | pin=${MALACHI_RA_MACHINE_VERSION:-} images=$(img "$UPGRADE_IMAGE_1"),$(img "$UPGRADE_IMAGE_2"),$(img "$UPGRADE_IMAGE_3") restart=${UPGRADE_RESTART_3:-}"
+        case " $* " in *" malachi4 "*) args="up -d malachi4 | image=$(img "$UPGRADE_IMAGE_4")" ;; esac ;;
       build)
         ctx="${@: -1}"
         [ -n "${STUB_BUILD_FAILS:-}" ] && [ "$(basename "$ctx")" = "ctx-${STUB_BUILD_FAILS}" ] && {
@@ -318,6 +339,13 @@ defmodule Malachi.Test.UpgradeChaosCase do
           *Mounts*) echo "vol-${2##*-}" ;;
           *Config.Image*) cat "$STUB_LOG.image.${2##*-}" 2>/dev/null || echo "repo-malachi${2##*-}" ;;
           *NetworkSettings*) echo stub-net ;;
+          *malachi-cluster-4*State.Status*)
+            case "${STUB_JOINER:-}" in
+              healthy) echo "running 0 healthy" ;;
+              hung) echo "running 0 starting" ;;
+              clean_exit) echo "exited 0 unhealthy" ;;
+              *) echo "exited 1 unhealthy" ;;
+            esac ;;
           *State.Status*)
             case "${STUB_REFUSAL:-}" in
               healthy) echo "running 0 healthy" ;;
@@ -326,6 +354,35 @@ defmodule Malachi.Test.UpgradeChaosCase do
         esac ;;
       exec)
         case "$*" in
+          *"MembershipServer, :view"*)
+            joined=""; [ "${STUB_JOINER:-}" = member ] && joined=", :malachi@malachi4"
+            echo "[:malachi@malachi1, :malachi@malachi2, :malachi@malachi3$joined]" ;;
+          *"malachi.flag enable verbatim_replication"*)
+            if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
+            echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
+          *"malachi.flag --list"*)
+            state=off; [ -f "$STUB_LOG.batch" ] && state=on
+            [ "${STUB_BATCH:-}" = eager ] && state=on
+            sealed=3; [ "${STUB_BATCH:-}" = unsealed ] && sealed=0
+            printf 'batch_format\t%s\nverbatim_replication\toff\n\nrollback floor\t0.30.0\n' "$state"
+            printf 'record segments\t1 active, 9 sealed\nbatch segments\t2 active, %s sealed\n' "$sealed" ;;
+          *"malachi.flag enable batch_format"*)
+            if [[ "$*" != *"--accept-floor 0.30.0 "* ]]; then
+              [ "${STUB_BATCH:-}" = silent ] && exit 0
+              echo "Switching batch_format on makes release 0.30.0 this cluster's rollback floor, for good."
+              echo "batch_format is off; nothing was done."
+            elif [ -n "${MALACHI_RA_MACHINE_VERSION:-}" ] && [ "${STUB_BATCH:-}" != pinned ]; then
+              echo "unsupported_command: the control plane is still at machine version $MALACHI_RA_MACHINE_VERSION and this needs 19"; exit 1
+            elif [ -z "${MALACHI_RA_MACHINE_VERSION:-}" ] && [ "${STUB_BATCH:-}" = refused ]; then
+              echo "the flag store did not answer in time"; exit 1
+            else
+              touch "$STUB_LOG.batch"; echo "cluster flag enabled: batch_format"
+            fi ;;
+          *"ClusterFlagsCache, :enabled?, ["*)
+            [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+            # Each node learns of a flag on its own refresh: the first answer is still no.
+            seen="$*"; seen="${seen##*:enabled?, [:}"; seen="$STUB_LOG.seen.$2.${seen%%]*}"
+            if [ -f "$seen" ]; then echo true; else touch "$seen"; echo false; fi ;;
           *"malachi.flag enable producer_streams"*) echo "cluster flag enabled: producer_streams" ;;
           *"--sname chaossnap"*)
             # The outage snapshot: what it asked is kept for the test to read, and it answers as a node would.
@@ -375,14 +432,25 @@ defmodule Malachi.Test.UpgradeChaosCase do
             count=0
             [ "$3" = malachi-cluster-1 ] && count=${STUB_UNKNOWN_CASTS:-7}
             echo "malachi_unexpected_messages_total{server=\"replication\",kind=\"cast\"} $count" ;;
-          *malachi.format*) printf 'format=%s\nwritten_by=x\nrequires=x\n' "${STUB_FORMAT:-3}" ;;
+          *malachi.format*) printf 'format=%s\nwritten_by=x\nrequires=x\n' "${STUB_FORMAT:-4}" ;;
         esac ;;
       logs)
         echo "log line of $2"
+        if [ "$2" = malachi-cluster-4 ]; then
+          # An exception ends that boot, which must not be read as a crash of the run.
+          echo "** (Mix) Could not start application malachi: ** (EXIT) an exception was raised:"
+          [ "${STUB_JOINER:-}" = other ] && echo "    (RuntimeError) no space left" ||
+            echo "    (RuntimeError) The durable ring could not be read within 60000ms (:timeout). Refusing to boot"
+        fi
         if [ "$2" = malachi-cluster-3 ]; then
           case "${STUB_REFUSAL:-}" in
             flag) echo "REFUSING TO START (exit 78): the cluster flag upgrade_canary is on" ;;
-            *) echo "REFUSING TO START (exit 78): the format marker /data/malachi_log/malachi.format records format 3, written by release x" ;;
+            *)
+              if [ -f "$STUB_LOG.emptied" ]; then
+                echo "REFUSING TO START (exit 78): the cluster has enabled ${STUB_EMPTY_REFUSAL:-batch_format}, which this binary does not support"
+              else
+                echo "REFUSING TO START (exit 78): the format marker /data/malachi_log/malachi.format records format ${STUB_MARKER_REFUSAL:-4}, written by release x"
+              fi ;;
           esac
         fi
         if [ "${STUB_CRASH:-}" = 1 ] && [ "$2" = malachi-cluster-2 ] && [ ! -f "$STUB_LOG.crashed" ]; then
@@ -420,6 +488,10 @@ defmodule Malachi.Test.UpgradeChaosCase do
               echo "    ** (EXIT) time out"
             fi ;;
         esac
+        # What follows a match in a long log, enough to outgrow a pipe.
+        if [ "${STUB_LONG_LOG:-}" = 1 ]; then
+          awk 'BEGIN { for (i = 0; i < 4000; i++) print "12:00:01.000 [info] another line of a node that ran for a while, " i }'
+        fi
         case "${STUB_FENCE:-}" in
           new | old)
             if [ "$2" = malachi-cluster-1 ] && [ "${running##*:}" = "$STUB_FENCE" ]; then
@@ -446,6 +518,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
               prev="$a"
             done ;;
           *"chaos_checker.exs verify"*)
+            # The checker's container wrote the list as root: from here the drill can replace it, not write over it.
+            [ -f "$acked_file" ] && chmod 0444 "$(cat "$acked_file")" 2>/dev/null
             echo "acked=1 read=1 missing=0"
             echo "VERIFY OK: every acknowledged write survived" ;;
           *"chaos_checker.exs control-plane"*)
@@ -455,6 +529,11 @@ defmodule Malachi.Test.UpgradeChaosCase do
               exit 1
             fi
             echo "CONTROL-PLANE OK groups=12 projection=all" ;;
+          # The format drill keeps node 3's data aside, empties its volume, and puts the data back.
+          *"cp -a /from/. /to/"*)
+            [ "${STUB_COPY:-}" = fail ] && exit 1
+            rm -f "$STUB_LOG.emptied" ;;
+          *"find /data -mindepth 1 -delete"*) touch "$STUB_LOG.emptied" ;;
           *md5sum*)
             n=$(( $(cat "$STUB_LOG.md5" 2>/dev/null || echo 0) + 1 ))
             echo "$n" > "$STUB_LOG.md5"

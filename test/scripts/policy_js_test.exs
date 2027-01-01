@@ -32,7 +32,7 @@ defmodule PolicyJsTest do
 
   test "the Node codecs read and write every golden frame byte for byte", ctx do
     assert {output, 0} = System.cmd(ctx.node, [@selftest], stderr_to_stdout: true)
-    assert output =~ "passed 17 golden frames"
+    assert output =~ "passed 19 golden frames"
   end
 
   test "the Node field table is the server's field table", ctx do
@@ -75,6 +75,22 @@ defmodule PolicyJsTest do
       assert {_out, 0} = run_js(ctx, ["unbind", ctx.topic])
       assert {_out, 0} = run_js(ctx, ["delete", ctx.name])
       assert PolicyStore.get(ctx.name) == nil
+    end
+
+    test "consumer_groups takes one group per --set, and comes back as a list", ctx do
+      sets = ~w(consumer_groups=b retention.max_pin_age_ms=60000 consumer_groups=a retention.max_pin_bytes=1)
+      assert {_out, 0} = run_js(ctx, ["define", ctx.name | Enum.flat_map(sets, &["--set", &1])])
+
+      assert PolicyStore.get(ctx.name) == %{
+               consumer_groups: ["a", "b"],
+               retention: %{max_pin_age_ms: 60_000, max_pin_bytes: 1}
+             }
+
+      assert {out, 0} = run_js(ctx, ["list"])
+      assert out =~ "consumer_groups=a, b"
+
+      assert {out, 1} = run_js(ctx, ["define", ctx.name, "--set", "backlog_max_bytes=1"])
+      assert out =~ "missing_policy_field: backlog_max_bytes needs consumer_groups"
     end
 
     test "an option that expects a field refuses a missing one, or another option in its place", ctx do

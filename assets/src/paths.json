@@ -1,0 +1,17 @@
+{
+  "overview": "/",
+  "topics": "/topics",
+  "topic": "/topics/:topic",
+  "ranges": "/ranges",
+  "segments": "/segments",
+  "consumers": "/consumers",
+  "group": "/consumers/:group",
+  "records": "/records",
+  "record": "/records/:topic/:cursor",
+  "cluster": "/cluster",
+  "signals": "/signals",
+  "access": "/access",
+  "settings": "/settings",
+  "login": "/login",
+  "authorize_cli": "/authorize-cli"
+}

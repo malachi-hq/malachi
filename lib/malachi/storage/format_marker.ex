@@ -32,6 +32,18 @@ defmodule Malachi.Storage.FormatMarker do
   marker only rises, and it rises when a format-changing feature is switched on through the cluster
   flag, never because a newer binary merely started. `raise_to/3` is that mechanism.
 
+  ## The levels
+
+    * 1 - every byte written before the marker existed, and record segments.
+    * 2 - the directory may hold batch segments (`batch_format/0`). Raised before the first byte of one.
+    * 3 - the cluster switched the batch format on (`batch_activated_format/0`). The bytes are those of level
+      2; what changes is the oldest release that may run on them. A release that reads batch segments and
+      predates the flag would otherwise start, stop applying the control plane's log at the machine version
+      it does not know, and hang there without saying why: it cannot read the flag that would refuse it.
+
+  A node adopts the flag on its own tick, so a batch segment can reach it at level 1. Level 2 covers that
+  node until it adopts, and refuses the releases that would read the segment as damage.
+
   ## Durability
 
   Both writes, creating the marker and raising it, go the same way: the content into a temporary file
@@ -46,6 +58,10 @@ defmodule Malachi.Storage.FormatMarker do
   did: a write whose rename landed and whose fsync failed leaves the marker visible but not durable, and
   both the startup gate and a repeated `raise_to/3` would otherwise take it at face value. The fsync is
   cheap and idempotent; skipping it is what is expensive.
+
+  Two processes of one node raise the marker, the flag store's reconciler and the replication server, and
+  they share the temporary file. A raise that has to write takes a lock on the directory, local to the
+  node, and reads the marker again under it.
   """
 
   require Logger
@@ -67,19 +83,30 @@ defmodule Malachi.Storage.FormatMarker do
   # The level of a directory that holds batch segments (`Malachi.Log.BatchFrame`, #202): raised before the
   # first byte of one is written, so a binary that would read it as damage refuses the directory instead.
   @batch_format 2
+  # The level of a directory whose cluster switched the batch format on. Same bytes as @batch_format, a higher
+  # floor: see "The levels" in the moduledoc.
+  @batch_activated_format 3
   # The highest level this release can read.
-  @supported_format @batch_format
+  @supported_format @batch_activated_format
 
   # The oldest release that understands each format. The bridge release is the first that reads the
   # marker at all, so it is the floor for format 1 as far as the marker can express one; format 2 is read
-  # from the release that ships the batch frame.
-  @first_release %{1 => "0.12.0", 2 => "0.25.0"}
+  # from the release that ships the batch frame, and format 3 from the one that ships its flag.
+  @first_release %{1 => "0.12.0", 2 => "0.26.0", 3 => "0.30.0"}
 
   @required_keys ["format", "written_by", "requires"]
 
   @doc "The level a directory is raised to before it holds a batch segment."
   @spec batch_format() :: pos_integer()
   def batch_format, do: @batch_format
+
+  @doc "The level a directory is raised to when the cluster switches the batch format on."
+  @spec batch_activated_format() :: pos_integer()
+  def batch_activated_format, do: @batch_activated_format
+
+  @doc "The oldest release that starts on a directory at `format`, one of the levels this release reads."
+  @spec first_release(pos_integer()) :: String.t()
+  def first_release(format), do: Map.fetch!(@first_release, format)
 
   for format <- @baseline_format..@supported_format do
     unless Map.has_key?(@first_release, format),
@@ -278,10 +305,11 @@ defmodule Malachi.Storage.FormatMarker do
   end
 
   @doc """
-  Raises the marker in `dir` to `format`, durably (see the moduledoc). The marker only rises: the same
-  level is a no-op, a lower one is refused, and so is a level above what this binary reads, since the
-  node would then refuse its own next start. There must already be a marker: `enforce/2` writes one on
-  every start, so a directory without one is a directory the startup gate never ran on.
+  Makes sure the marker in `dir` is at `format` or above, durably (see the moduledoc). The marker only rises:
+  a directory already there is left as it is, with its directory entry fsynced again. A level above what this
+  binary reads is refused, whether asked for or found, since the node would refuse its own next start. There
+  must already be a marker: `enforce/2` writes one on every start, so a directory without one is a directory
+  the startup gate never ran on.
 
   Must return `:ok` BEFORE the first byte of the new format is written.
 
@@ -292,7 +320,6 @@ defmodule Malachi.Storage.FormatMarker do
           :ok
           | {:error,
              :no_marker
-             | {:lower, pos_integer(), pos_integer()}
              | {:unsupported, pos_integer()}
              | {:no_first_release, pos_integer()}
              | {:invalid, parse_error()}
@@ -303,40 +330,38 @@ defmodule Malachi.Storage.FormatMarker do
     if format > supported do
       {:error, {:unsupported, format}}
     else
-      raise_within(dir, format, opts)
+      with {:below, _current} <- reached(dir, format, supported) do
+        locked(dir, fn -> raise_below(dir, format, supported, opts) end)
+      end
     end
   end
 
-  defp raise_within(dir, format, opts) do
+  # Read again under the lock: the process that held it may have raised the marker, further than this asks.
+  defp raise_below(dir, format, supported, opts) do
+    with {:below, _current} <- reached(dir, format, supported), do: raise_over(dir, format, opts)
+  end
+
+  # `:ok` when the marker is at `format` or above. That includes the retry of a raise whose rename landed and
+  # whose directory fsync did not: the marker is visible and may still be lost. The fsync is repeated rather
+  # than assumed, because the caller takes this `:ok` as permission to write the first byte of the new format.
+  defp reached(dir, format, supported) do
     case read(dir) do
-      # Already at the level asked for, which includes the retry of a raise whose rename landed and
-      # whose directory fsync did not: the marker is visible and may still be lost. The fsync is
-      # repeated rather than assumed, because the caller takes this `:ok` as permission to write the
-      # first byte of the new format.
-      {:ok, {:ok, %{format: ^format}}} ->
-        sync_directory(dir)
-
-      {:ok, {:ok, %{format: current}}} when current > format ->
-        {:error, {:lower, current, format}}
-
-      {:ok, {:ok, _lower}} ->
-        raise_over(dir, format, opts)
-
-      {:ok, {:absent, _kind}} ->
-        {:error, :no_marker}
-
-      {:ok, {:error, reason}} ->
-        {:error, {:invalid, reason}}
-
-      {:error, _io} = error ->
-        error
+      {:ok, {:ok, %{format: current}}} when current > supported -> {:error, {:unsupported, current}}
+      {:ok, {:ok, %{format: current}}} when current >= format -> sync_directory(dir)
+      {:ok, {:ok, %{format: current}}} -> {:below, current}
+      {:ok, {:absent, _kind}} -> {:error, :no_marker}
+      {:ok, {:error, reason}} -> {:error, {:invalid, reason}}
+      {:error, _io} = error -> error
     end
   end
+
+  # Among the processes of this node only: the directory is this node's.
+  defp locked(dir, fun), do: :global.trans({{__MODULE__, Path.expand(dir)}, self()}, fun, [node()])
 
   # A level with no recorded first release cannot be written: the marker would have no `requires` to
   # name, and an older binary refusing it could not tell the operator where to go.
   defp raise_over(dir, format, opts) do
-    case first_release(format, opts) do
+    case required_release(format, opts) do
       {:ok, requires} ->
         marker = %{format: format, written_by: Keyword.get(opts, :version, release_version()), requires: requires}
         replace(dir, render(marker))
@@ -346,7 +371,7 @@ defmodule Malachi.Storage.FormatMarker do
     end
   end
 
-  defp first_release(format, opts) do
+  defp required_release(format, opts) do
     case Keyword.fetch(opts, :requires) do
       {:ok, _requires} = given -> given
       :error -> Map.fetch(@first_release, format)
@@ -354,7 +379,7 @@ defmodule Malachi.Storage.FormatMarker do
   end
 
   defp marker(format, version),
-    do: %{format: format, written_by: version, requires: Map.fetch!(@first_release, format)}
+    do: %{format: format, written_by: version, requires: first_release(format)}
 
   @doc """
   The startup gate: reads the marker in `dir`, writes one when there is none, and answers whether the

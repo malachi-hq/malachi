@@ -510,6 +510,138 @@ defmodule ChaosLibTest do
     end
   end
 
+  describe "enable_storage_flags" do
+    test "switches the flag on through node 1, then waits until each node sees it", ctx do
+      assert {output, 0} =
+               drive(ctx, "sleep() { :; }; enable_storage_flags; echo \"status=$? details=$CHAOS_DETAILS\"")
+
+      assert output =~ "verbatim_replication is on, and every node sees it"
+      assert output =~ ~s(status=0 details={"verbatim_replication":true,"batch_format":false})
+
+      calls = docker_calls(ctx)
+      enable = Enum.find_index(calls, &(&1 =~ ~r/^exec malachi-cluster-1 .*malachi\.flag enable verbatim_replication/))
+      assert enable
+
+      for n <- 1..3 do
+        # The stub's first answer is false, as a node that has not refreshed yet gives: asked again, not accepted.
+        asked =
+          for {call, i} <- Enum.with_index(calls),
+              call =~ "exec malachi-cluster-#{n} " and call =~ "ClusterFlagsCache, :enabled?, [:verbatim_replication]",
+              do: {call, i}
+
+        assert [{call, first}, {call, _second}] = asked
+        assert call =~ "malachi@malachi#{n}"
+        assert first > enable
+      end
+    end
+
+    test "a refused flag is reported to the caller, naming the refusal", ctx do
+      script = "enable_storage_flags; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"STUB_VERBATIM", "refused"}])
+      assert output =~ "status=1 problem=the verbatim_replication flag could not be enabled: these nodes are not alive"
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "ClusterFlagsCache"))
+    end
+
+    test "a node that never sees the flag fails the wait and is named", ctx do
+      script = "sleep() { :; }; enable_storage_flags; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"STUB_FLAG_UNSEEN_BY", "malachi-cluster-2"}])
+      assert output =~ "status=1 problem=node 2 never saw the verbatim_replication flag (last answer: 'false')"
+      refute output =~ "every node sees it"
+    end
+
+    test "VERBATIM_REPLICATION=0 leaves the flag alone and records that", ctx do
+      script = "enable_storage_flags; echo \"status=$? details=$CHAOS_DETAILS\""
+      assert {output, 0} = drive(ctx, script, [{"VERBATIM_REPLICATION", "0"}])
+      assert output =~ "storage flags: verbatim_replication=false batch_format=false"
+      assert output =~ ~s(status=0 details={"verbatim_replication":false,"batch_format":false})
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
+    end
+
+    test "any other VERBATIM_REPLICATION is refused rather than guessed", ctx do
+      script = "enable_storage_flags; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"VERBATIM_REPLICATION", "yes"}])
+      assert output =~ "status=1 problem=VERBATIM_REPLICATION must be 0 or 1, got 'yes'"
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
+    end
+
+    test "BATCH_FORMAT=1 switches both on first, accepting the floor, and only then waits for each", ctx do
+      script = "sleep() { :; }; enable_storage_flags; echo \"status=$? details=$CHAOS_DETAILS\""
+      assert {output, 0} = drive(ctx, script, [{"BATCH_FORMAT", "1"}])
+      assert output =~ "batch_format is on, and every node sees it"
+      assert output =~ ~s(status=0 details={"verbatim_replication":true,"batch_format":true})
+
+      flags = Enum.filter(docker_calls(ctx), &(&1 =~ "malachi.flag enable" or &1 =~ "ClusterFlagsCache"))
+      assert [verbatim, batch, first_wait | _] = flags
+      assert verbatim =~ "malachi.flag enable verbatim_replication --node"
+      assert batch =~ "malachi.flag enable batch_format --accept-floor 0.30.0 --node"
+      assert first_wait =~ "ClusterFlagsCache"
+    end
+
+    test "any other BATCH_FORMAT is refused before a flag is switched on", ctx do
+      script = "enable_storage_flags; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"BATCH_FORMAT", "yes"}])
+      assert output =~ "status=1 problem=BATCH_FORMAT must be 0 or 1, got 'yes'"
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
+    end
+
+    # A drill that goes on after a refusal writes its details from these.
+    test "the modes a drill records stay null until every node has the flags", ctx do
+      script = "sleep() { :; }; enable_storage_flags; echo \"modes=$VERBATIM_MODE/$BATCH_MODE\""
+
+      for env <- [
+            [{"STUB_VERBATIM", "refused"}],
+            [{"STUB_FLAG_UNSEEN_BY", "malachi-cluster-2"}],
+            [{"VERBATIM_REPLICATION", "yes"}],
+            [{"BATCH_FORMAT", "yes"}]
+          ] do
+        assert {output, 0} = drive(ctx, script, env)
+        assert output =~ "modes=null/null", inspect(env)
+      end
+
+      assert {output, 0} = drive(ctx, script, [{"BATCH_FORMAT", "1"}])
+      assert output =~ "modes=true/true"
+    end
+
+    test "the config drill asks for both once its cluster is up and before its checker", ctx do
+      drill = "docker-config-chaos.sh"
+      File.cp!(Path.join(@scripts, drill), Path.join([ctx.root, "scripts", drill]))
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+      # The nodes of the stub never take the new setting, so the drill fails in the end: what counts is the order.
+      assert {_output, 0} = drive(ctx, "bash scripts/#{drill}; true", [{"PROGRESS_TIMEOUT_S", "1"}])
+      calls = docker_calls(ctx)
+      at = fn pattern -> Enum.find_index(calls, &(&1 =~ pattern)) end
+
+      up = at.(~r/^up /)
+      checker = at.("chaos_checker.exs produce")
+      assert up && checker
+
+      for flag <- ["verbatim_replication", "batch_format --accept-floor 0.30.0"] do
+        switched = at.("malachi.flag enable #{flag}")
+        assert switched && up < switched && switched < checker, flag
+      end
+    end
+
+    # The drill itself, up to the line that asks for the flag: a refusal stops it there, so whatever it started by
+    # then came before the flag.
+    test "the node-fault drill asks for it once its cluster is up and before any traffic", ctx do
+      drill = "docker-chaos-test.sh"
+      File.cp!(Path.join(@scripts, drill), Path.join([ctx.root, "scripts", drill]))
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+      assert {output, 0} =
+               drive(ctx, "bash scripts/#{drill}; echo \"status=$?\"", [{"STUB_VERBATIM", "refused"}])
+
+      assert output =~ "FAIL: the verbatim_replication flag could not be enabled"
+      assert output =~ "status=1"
+      calls = docker_calls(ctx)
+      up = Enum.find_index(calls, &(&1 =~ ~r/^up /))
+      flag = Enum.find_index(calls, &(&1 =~ "malachi.flag enable verbatim_replication"))
+      assert up && flag && up < flag
+      refute Enum.any?(calls, &(&1 =~ "chaos_checker.exs produce" or &1 =~ "--scenario produce"))
+    end
+  end
+
   describe "node_task and reshard_on_lease_holder" do
     test "node_task runs the mix task inside the node, short-named, against that node", ctx do
       assert {_output, 0} = drive(ctx, "node_task 2 'malachi.ring --show'")
@@ -605,7 +737,7 @@ defmodule ChaosLibTest do
     test "prints the nodes' logs as the postmortem of a failed run only when the run started the cluster", ctx do
       own = "OWN_CLUSTER=1; fail 'something broke'; finish 'LIB TEST'"
       assert {output, 1} = drive(ctx, own)
-      assert output =~ "postmortem: node logs"
+      assert output =~ "postmortem: node state and logs"
       assert "logs --tail 200 malachi-cluster-1" in docker_calls(ctx)
 
       File.rm!(ctx.log)
@@ -615,6 +747,34 @@ defmodule ChaosLibTest do
       refute output =~ "postmortem"
       refute Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "logs "))
       assert output =~ "LIB TEST FAILED"
+    end
+
+    test "keeps the whole log of the three nodes of a failed run, whether it finishes or aborts", ctx do
+      named = "CHAOS_CERTIFICATION='LIB TEST'; abort_run 'never converged'"
+
+      for ending <- ["fail 'something broke'; finish 'LIB TEST'", "abort_run 'never converged'", named] do
+        File.rm_rf!(Path.join(ctx.work_root, "evidence"))
+        assert {output, 1} = drive(ctx, "OWN_CLUSTER=1; #{ending}")
+        assert output =~ "saved container logs kept in"
+
+        # once each: an abort that goes through `finish` leaves the keeping to it
+        assert [kept] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*", "*-node-logs"]))
+        assert length(Path.wildcard(Path.join(kept, "*.log"))) == 3
+
+        for n <- 1..3 do
+          assert File.read!(Path.join(kept, "0#{n}-malachi-cluster-#{n}.log")) =~ "log line of malachi-cluster-#{n}"
+          assert File.read!(Path.join(kept, "index.txt")) =~ "0#{n} malachi-cluster-#{n} the run failed"
+        end
+      end
+
+      # the whole log, unlike the postmortem's tail
+      assert "logs malachi-cluster-1" in docker_calls(ctx)
+    end
+
+    test "keeps no node's log when the run aborts before starting its cluster: they would be another run's", ctx do
+      assert {_output, 1} = drive(ctx, "abort_run 'the image did not build'")
+      refute File.exists?(Path.join(ctx.work_root, "evidence"))
+      refute Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "logs "))
     end
 
     test "keeps nothing on a passing run", ctx do
@@ -862,16 +1022,26 @@ defmodule ChaosLibTest do
       assert "down" in docker_calls(ctx)
     end
 
-    test "a run that has to abort without a name just stops, as the drills always have", ctx do
+    test "a run that has to abort without a name prints its nodes' postmortem and stops", ctx do
       # A cluster and an image this run owns, so a `finish` reached by mistake would leave a trace: it would
-      # take the cluster down, remove the image, print the postmortem and the FAILED line.
+      # take the cluster down, remove the image and print the FAILED line. The postmortem is printed: a cluster
+      # that never converged says why only in its nodes' state and logs.
       script = "OWN_CLUSTER=1; OWN_IMAGES=(img:x); abort_run 'cluster never converged'; echo not-reached"
       assert {output, 1} = drive(ctx, script)
       assert output =~ "FAIL: cluster never converged"
       refute output =~ "not-reached"
-      refute output =~ "postmortem"
+      assert output =~ "postmortem: node state and logs"
+      assert Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "inspect malachi-cluster-1"))
+      assert "logs --tail 200 malachi-cluster-1" in docker_calls(ctx)
       refute output =~ "FAILED (see FAIL lines above)"
       refute Enum.any?(docker_calls(ctx), &(&1 == "down" or String.starts_with?(&1, "image rm")))
+
+      File.rm!(ctx.log)
+
+      # Before it started a cluster, the nodes, if any, are another run's.
+      assert {output, 1} = drive(ctx, "abort_run 'the image did not build'")
+      refute output =~ "postmortem"
+      refute Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "logs "))
     end
 
     test "finish removes no image when the run built none", ctx do
@@ -939,6 +1109,8 @@ defmodule ChaosLibTest do
   #   STUB_UP            fail: `compose up` fails
   #   STUB_HEALTHY       how many containers `docker ps --filter health=healthy` lists (default 3)
   #   STUB_LEASE_HOLDER  the node that accepts a reshard, `none`, or `broken` (node 1 refuses for another reason)
+  #   STUB_VERBATIM      refused: the verbatim_replication flag is refused
+  #   STUB_FLAG_UNSEEN_BY  a container whose node never sees that flag
   #   STUB_RUN           fail: `docker run` fails
   #   STUB_CONTROL_PLANE ok (default), diverged, unsettled or crash: the checker's control-plane mode
   #   STUB_RING          unreadable: the ring store never answers
@@ -976,6 +1148,18 @@ defmodule ChaosLibTest do
         exit 0 ;;
       exec)
         case "$*" in
+          *"malachi.flag enable verbatim_replication"*)
+            if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
+            echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
+          *"malachi.flag enable batch_format"*)
+            # Without the acceptance the task prints what it ends and changes nothing.
+            [[ "$*" == *"--accept-floor 0.30.0 "* ]] || { echo "batch_format is off; nothing was done."; exit 0; }
+            echo "cluster flag enabled: batch_format"; exit 0 ;;
+          *"ClusterFlagsCache, :enabled?, ["*)
+            [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+            # Each node learns of a flag on its own refresh: the first answer is still no.
+            seen="$*"; seen="${seen##*:enabled?, [:}"; seen="$STUB_LOG.seen.$2.${seen%%]*}"
+            if [ -f "$seen" ]; then echo true; else touch "$seen"; echo false; fi ;;
           *"malachi.flag enable producer_streams"*)
             if [ "${STUB_FLAG:-}" = refused ]; then echo "flag refused: nodes do not support that flag: x"; exit 1; fi
             echo "cluster flag enabled: producer_streams"; exit 0 ;;

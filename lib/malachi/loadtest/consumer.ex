@@ -1,7 +1,7 @@
 defmodule Malachi.Loadtest.Consumer do
   @moduledoc """
   A consuming client as NorthGuard's (meetup transcript, 562 to 569): one consume stream per range
-  (`Malachi.Wire` keys 29 and 30), opened where the range is read, pushing `records` pages with the position
+  (`Malachi.Wire` keys 39 and 30), opened where the range is read, pushing `records` pages with the position
   of every record, and a read ack after each page that names the position read and returns the credit, so
   the broker keeps at most `window` records pushed and unread. The ack carries the page's raw `ack`
   position, as NorthGuard's read ack carries an offset; where the range is read from next is the page's
@@ -49,7 +49,6 @@ defmodule Malachi.Loadtest.Consumer do
   alias Malachi.Loadtest.ReadLanes
   alias Malachi.Loadtest.Router
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @type range_key :: {String.t(), non_neg_integer()}
   @type event :: {:records, range_key(), non_neg_integer()} | {:failed, range_key(), String.t()}
@@ -422,12 +421,11 @@ defmodule Malachi.Loadtest.Consumer do
   defp push(c, events, address, {:records, %{stream_id: id} = page}) do
     case Map.fetch(c.streams, {address, id}) do
       {:ok, %{lane: key, corr: corr}} ->
-        {%{count: count}, _rest} = Batch.split(page.batch)
         %{conn: conn} = Map.fetch!(c.conns, address)
         ack = Wire.encode_consume_ack_req(%{stream_id: id, position: page.ack, window: 0})
         _ = Conn.send_frame(conn, Wire.consume_ack_key(), corr, ack)
         lane = %{Map.fetch!(c.lanes, key) | start: {:position, page.next}}
-        {put_lane(c, key, lane), events ++ [{:records, key, max(0, count - page.skip)}]}
+        {put_lane(c, key, lane), events ++ [{:records, key, Wire.page_count(page)}]}
 
       :error ->
         {c, events}

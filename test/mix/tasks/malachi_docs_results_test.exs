@@ -80,7 +80,8 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
             {"loadtest-node-results.md", "running-the-node-loadtest.md"},
             {"loadtest-elixir-results.md", "running-the-elixir-loadtest.md"},
             {"chaos-results.md", "running-chaos-drills.md"},
-            {"chaos-upgrade-results.md", "running-chaos-drills.md"}
+            {"chaos-upgrade-results.md", "running-chaos-drills.md"},
+            {"chaos-format-results.md", "running-chaos-drills.md"}
           ] do
         body = page(context, file)
         assert body =~ "No run has been recorded yet"
@@ -146,7 +147,13 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
       publish(
         context,
         "loadtest-elixir.json",
-        loadtest_result(%{"dropped" => 0, "overloaded" => 3, "rate_limited" => 2, "reconnects" => 1})
+        loadtest_result(%{
+          "dropped" => 0,
+          "overloaded" => 3,
+          "rate_limited" => 2,
+          "backlog_full" => 4,
+          "reconnects" => 1
+        })
       )
 
       run(context)
@@ -161,6 +168,7 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
       assert elixir =~ "| Server-shed produces | 3 |"
       # the two refusals are reported apart: saturation and quota mean different things to an operator
       assert elixir =~ "| Quota-refused produces | 2 |"
+      assert elixir =~ "| Backlog-refused produces | 4 |"
       refute elixir =~ "Reconnects"
     end
 
@@ -697,7 +705,8 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
           "loadtest-node-results.md",
           "loadtest-elixir-results.md",
           "chaos-results.md",
-          "chaos-upgrade-results.md"
+          "chaos-upgrade-results.md",
+          "chaos-format-results.md"
         ] do
       assert_received {:mix_shell, :info, [message]} when is_binary(message)
       assert message =~ file

@@ -58,12 +58,8 @@ defmodule Malachi.Test.StuckRaMember do
 
   @doc "The effective machine version `ra` recorded for a local member, or nil when it has no counters."
   @spec effective(atom() | {atom(), node()}) :: non_neg_integer() | nil
-  def effective(server_id) do
-    case :ra_counters.counters(server_id, [:effective_machine_version]) do
-      %{effective_machine_version: effective} -> effective
-      _undefined -> nil
-    end
-  end
+  def effective(name) when is_atom(name), do: effective({name, node()})
+  def effective(server_id), do: MachineVersion.effective_version(server_id)
 
   defp restart(server_id, pin) do
     :ok = :ra.stop_server(@system, server_id)

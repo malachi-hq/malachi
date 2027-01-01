@@ -2,10 +2,20 @@ defmodule Malachi.ApplicationTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Application, as: App
+  alias Malachi.BrokerServer
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.MemberIncarnation
   alias Malachi.Cluster.Rebalance
+  alias Malachi.Cluster.ReplicaIdentity
+  alias Malachi.Cluster.ServingRole
+  alias Malachi.Log.Record
+  alias Malachi.Metadata
+  alias Malachi.Storage.FormatMarker
+  alias Malachi.Test.PollingHelper
+  alias Malachi.Test.TmpDir
+
+  doctest Malachi.Application, only: [serving_leader: 1]
 
   describe "metadata_cluster_opts/2" do
     test "no cluster configured yields no metadata options (single-node in-memory default)" do
@@ -1056,6 +1066,46 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
+  describe "adopt_cluster_flag/1" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: dir} do
+      previous = Application.fetch_env(:malachi, :log_data_dir)
+      Application.put_env(:malachi, :log_data_dir, dir)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:malachi, :log_data_dir, value)
+          :error -> Application.delete_env(:malachi, :log_data_dir)
+        end
+      end)
+    end
+
+    test "the batch format records its rollback floor in the data directory, once or many times", %{tmp_dir: dir} do
+      activated = FormatMarker.batch_activated_format()
+      # What every boot does before anything else touches the directory.
+      assert FormatMarker.enforce(dir) == :ok
+
+      assert App.adopt_cluster_flag(:batch_format) == :ok
+      assert {:ok, {:ok, %{format: ^activated}}} = FormatMarker.read(dir)
+      assert App.adopt_cluster_flag(:batch_format) == :ok
+      assert {:ok, {:ok, %{format: ^activated}}} = FormatMarker.read(dir)
+    end
+
+    test "a directory it cannot write to is an error, for the next pass to retry", %{tmp_dir: dir} do
+      a_file = Path.join(dir, "file")
+      File.write!(a_file, "")
+      Application.put_env(:malachi, :log_data_dir, a_file)
+
+      assert {:error, _reason} = App.adopt_cluster_flag(:batch_format)
+    end
+
+    test "a flag that changes nothing on disk leaves the directory alone", %{tmp_dir: dir} do
+      assert App.adopt_cluster_flag(:verbatim_replication) == :ok
+      assert File.ls!(dir) == []
+    end
+  end
+
   describe "incarnation_opts/1" do
     @describetag :tmp_dir
 
@@ -1109,7 +1159,26 @@ defmodule Malachi.ApplicationTest do
       assert App.membership_attributes() ==
                App.parse_attributes(Application.get_env(:malachi, :log_attributes))
                |> Capabilities.attributes()
+               |> Map.merge(ReplicaIdentity.announced(Malachi.LogReplication))
                |> Advertised.put(address)
+    end
+
+    test "a broker of a cluster registers its segments with the replication server that runs on their primary" do
+      # The options a clustered node gives its broker, over the replication and membership servers of this one.
+      opts = App.data_plane_opts(:log_meta, [node()]) ++ [brokers_refresh_interval: 10]
+      directory = TmpDir.path("opened_by")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      broker = start_supervised!(%{id: :clustered, start: {BrokerServer, :start_link, [directory, opts]}})
+      identity = :sys.get_state(Malachi.LogReplication).identity
+
+      # a segment opened before the broker first asked the membership names nobody
+      PollingHelper.wait_until!(fn ->
+        topic = "opened_by_#{System.unique_integer([:positive])}"
+        {:ok, root} = BrokerServer.create_topic(broker, topic, 1)
+        {:ok, _placements} = BrokerServer.produce(broker, topic, [Record.new("v", key: "k")])
+        [segment] = broker |> BrokerServer.metadata() |> Metadata.segments_of_range(root)
+        segment[:opened_by] == identity
+      end)
     end
 
     test "the operator's attributes survive the merge" do
@@ -1118,43 +1187,6 @@ defmodule Malachi.ApplicationTest do
       assert attributes["rack"] == "a"
       assert attributes["dc"] == "eu"
       assert attributes[Capabilities.key()] == Capabilities.advertised()
-    end
-  end
-
-  describe "the operator's flag entry points" do
-    test "cluster_flags/0 reads the store this node hosts" do
-      assert {:ok, %{known: known, enabled: enabled}} = App.cluster_flags()
-      assert known == Capabilities.known()
-      assert is_list(enabled)
-    end
-
-    test "an unknown flag is refused before the membership view is even read" do
-      assert App.enable_cluster_flag("no_such_flag") == {:error, :unknown_flag}
-    end
-
-    test "a flag this node itself does not advertise cannot be switched on" do
-      # The local node is always one of the configured nodes, and the membership view reports what this
-      # build really advertises. So the loop is closed: nothing can enable a flag this node would then
-      # refuse to serve. The name is injected so no registered flag is touched; the advertisement is not.
-      flag = :"app_flag_#{System.unique_integer([:positive])}"
-
-      assert App.enable_cluster_flag(to_string(flag), known: [flag], nodes: [node()]) ==
-               {:error, {:unsupported, [node()]}}
-
-      assert {:ok, %{enabled: enabled}} = App.cluster_flags()
-      refute flag in enabled
-    end
-
-    test "refuses and names a configured node the membership view does not vouch for" do
-      flag = :"app_flag_#{System.unique_integer([:positive])}"
-
-      assert App.enable_cluster_flag(to_string(flag),
-               known: [flag],
-               nodes: [node(), :absent@nowhere],
-               reads: fn node ->
-                 if node == node(), do: {:alive, Capabilities.attributes(%{}, [flag])}, else: {nil, %{}}
-               end
-             ) == {:error, {:unsupported, [:absent@nowhere]}}
     end
   end
 
@@ -1295,15 +1327,55 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
-  describe "broker_attributes_for/2" do
+  describe "broker_attributes_for/1" do
     test "maps members to their ReplicationServer refs with each member's attributes (by node)" do
-      members = [{Malachi.LogMembership, :"a@127.0.0.1"}, {Malachi.LogMembership, :"b@127.0.0.1"}]
-      attributes_of = fn {_name, node} -> %{"rack" => to_string(node)} end
+      members = [
+        {{Malachi.LogMembership, :"a@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"b@127.0.0.1"}, %{}}
+      ]
 
-      assert App.broker_attributes_for(members, attributes_of) == %{
-               {Malachi.LogReplication, :"a@127.0.0.1"} => %{"rack" => "a@127.0.0.1"},
-               {Malachi.LogReplication, :"b@127.0.0.1"} => %{"rack" => "b@127.0.0.1"}
+      assert App.broker_attributes_for(members) == %{
+               {Malachi.LogReplication, :"a@127.0.0.1"} => %{"rack" => "a"},
+               {Malachi.LogReplication, :"b@127.0.0.1"} => %{}
              }
+    end
+  end
+
+  describe "replica_targets/1" do
+    test "every alive member takes replicas but a joiner that has not registered its segment stores" do
+      members = [
+        {{Malachi.LogMembership, :"old@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"waiting@127.0.0.1"}, ServingRole.attributes(:waiting)},
+        {{Malachi.LogMembership, :"target@127.0.0.1"}, ServingRole.attributes(:target)},
+        {{Malachi.LogMembership, :"serving@127.0.0.1"}, ServingRole.attributes(:serving)}
+      ]
+
+      assert App.replica_targets(members) == [
+               {Malachi.LogReplication, :"old@127.0.0.1"},
+               {Malachi.LogReplication, :"target@127.0.0.1"},
+               {Malachi.LogReplication, :"serving@127.0.0.1"}
+             ]
+    end
+  end
+
+  describe "serving_leader/1" do
+    test "the lowest-sorted member that serves leads: a joiner that sorts first, waiting or a replica target, does not" do
+      members = [
+        {{Malachi.LogMembership, :"a_waiting@127.0.0.1"}, ServingRole.attributes(:waiting)},
+        {{Malachi.LogMembership, :"b_target@127.0.0.1"}, ServingRole.attributes(:target)},
+        {{Malachi.LogMembership, :"c_old@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"d_serving@127.0.0.1"}, ServingRole.attributes(:serving)}
+      ]
+
+      assert App.serving_leader(members) == :"c_old@127.0.0.1"
+      assert App.serving_leader(Enum.drop(members, 2)) == :"c_old@127.0.0.1"
+      assert App.serving_leader(Enum.take(members, 2)) == nil
+      assert App.serving_leader([]) == nil
+    end
+
+    test "a membership that does not answer leaves no leader" do
+      assert App.live_leader(:no_such_membership_server) == nil
+      refute App.membership_leader(:no_such_membership_server).()
     end
   end
 
@@ -1428,6 +1500,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
   use ExUnit.Case, async: false
 
   import Malachi.Test.RingFixtures, only: [topology: 2]
+  import Malachi.Test.TeardownHelper
 
   alias Malachi.Application, as: App
   alias Malachi.Cluster.HashRing
@@ -1455,7 +1528,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   defp start_membership(opts \\ []) do
     {:ok, pid} = MembershipServer.start_link([name: @membership, self_ref: {@membership, node()}] ++ opts)
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> stop_quietly(pid) end)
     pid
   end
 
@@ -1492,7 +1565,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   test "a membership too busy to answer in time is an error, never an empty placement" do
     {:ok, pid} = DeafServer.start_link(name: @membership)
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> stop_quietly(pid) end)
 
     assert App.current_vnodes() == :error
     # the caller survives the timeout instead of being taken down with the call
@@ -1889,5 +1962,23 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
       refute_received {:released, _fence}
       assert log =~ "rebalancing lease not handed back at fence 7"
     end
+  end
+end
+
+defmodule Malachi.ApplicationMembershipRestartTest do
+  @moduledoc "async: false. It restarts the application's own membership server."
+  use ExUnit.Case, async: false
+
+  alias Malachi.Cluster.MembershipServer
+  alias Malachi.Cluster.ReplicaIdentity
+
+  @membership Malachi.LogMembership
+
+  test "a membership server that restarts announces the replication server that kept running" do
+    :ok = Supervisor.terminate_child(Malachi.Supervisor, @membership)
+    {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, @membership)
+
+    attributes = MembershipServer.attributes(@membership, {@membership, node()})
+    assert ReplicaIdentity.of(attributes) == :sys.get_state(Malachi.LogReplication).identity
   end
 end

@@ -262,7 +262,7 @@ anyone can check out.
 
 `errors` is the first number to look at: a throughput figure taken from a run with errors is a
 measurement of the failure, not of the server. Appends the broker shed are counted apart, in
-`overloaded` and `rate_limited`, and what routing did over the run in `moved`, `redirects` and
+`overloaded`, `rate_limited` and `backlog_full`, and what routing did over the run in `moved`, `redirects` and
 `route_refreshes`, with the same names as the Elixir generator's report; `ops` is the count of operations.
 `dropped` counts the connections the workers lost, in every scenario: an append in flight on one may or
 may not have landed and is not an error, a fetch on one is tried again, and a consume stream on one opens

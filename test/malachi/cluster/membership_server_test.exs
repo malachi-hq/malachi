@@ -2,12 +2,15 @@ defmodule Malachi.Cluster.MembershipServerTest do
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
+  import Malachi.Test.TeardownHelper
 
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.PollingHelper
   alias Malachi.Test.RingFixtures
   alias Malachi.Test.UnknownMessages
 
@@ -38,6 +41,17 @@ defmodule Malachi.Cluster.MembershipServerTest do
 
     # the server registers under `name` (callable), but its own identity in the view is `self_ref`
     assert MembershipServer.alive_members(name) == [self_ref]
+  end
+
+  test "alive_member_attributes/1 answers each alive member with its attributes in one call" do
+    name = :"msr_#{System.unique_integer([:positive])}"
+    self_ref = {:msr_id, name}
+    opts = [name: name, self_ref: self_ref, peers: [], attributes: %{"rack" => "a"}] ++ @timings
+    start_supervised!({MembershipServer, opts}, id: name)
+
+    assert [{^self_ref, attributes}] = MembershipServer.alive_member_attributes(name)
+    assert attributes["rack"] == "a"
+    assert attributes == MembershipServer.attributes(name, self_ref)
   end
 
   test "gossip spreads partial seed knowledge until every node knows every node" do
@@ -189,7 +203,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
       )
 
       log = capture_log(fn -> Process.sleep(300) end)
-      refute log =~ "dropped"
+      refute log =~ "membership dropped"
       assert Process.alive?(Process.whereis(name))
     end
   end
@@ -204,7 +218,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
       )
 
       on_time = capture_log(fn -> Process.sleep(300) end)
-      refute on_time =~ "ran"
+      refute on_time =~ ~r/the membership protocol period ran \d+ ms late \(limit 200 ms\)/
 
       late =
         capture_log(fn ->
@@ -303,7 +317,10 @@ defmodule Malachi.Cluster.MembershipServerTest do
           assert eventually(fn -> status(node, :msl_newcomer) == :alive end)
         end)
 
-      refute log =~ "membership:"
+      # only the members of this test: the capture also holds what servers of other tests say meanwhile
+      for member <- [node, target, relay, :msl_newcomer] do
+        refute log =~ "membership: #{inspect(member)} "
+      end
     end
   end
 
@@ -559,6 +576,37 @@ defmodule Malachi.Cluster.MembershipServerTest do
       assert Advertised.of(MembershipServer.attributes(a, a)) == %{host: "b.svc", port: 1}
     end
 
+    test "merge_attributes adds to a node's own, tells its peers, and a later change keeps the replica's identity" do
+      [a, b] = for name <- [:a, :b], do: :"msattr_merge_#{name}_#{System.unique_integer([:positive])}"
+      identity = ReplicaIdentity.new()
+      start_supervised!({MembershipServer, [name: a, peers: [b], attributes: %{"rack" => "a"}] ++ @timings}, id: a)
+      start_supervised!({MembershipServer, [name: b, peers: [a]] ++ @timings}, id: b)
+
+      :ok = MembershipServer.merge_attributes(a, %{ReplicaIdentity.key() => identity})
+      assert %{"rack" => "a"} = own = MembershipServer.attributes(a, a)
+      assert ReplicaIdentity.of(own) == identity
+      PollingHelper.wait_until!(fn -> ReplicaIdentity.of(MembershipServer.attributes(b, a)) == identity end)
+
+      :ok = MembershipServer.set_attributes(a, %{"rack" => "b"})
+      assert ReplicaIdentity.of(MembershipServer.attributes(a, a)) == identity
+    end
+
+    test "attributes given as a function are read again when the server restarts" do
+      a = :"msattr_fun_#{System.unique_integer([:positive])}"
+      calls = :counters.new(1, [])
+
+      attributes = fn ->
+        :counters.add(calls, 1, 1)
+        %{"start" => :counters.get(calls, 1)}
+      end
+
+      start_supervised!({MembershipServer, [name: a, peers: [], attributes: attributes] ++ @timings}, id: a)
+      assert %{"start" => 1} = MembershipServer.attributes(a, a)
+      :ok = stop_supervised(a)
+      start_supervised!({MembershipServer, [name: a, peers: [], attributes: attributes] ++ @timings}, id: a)
+      assert %{"start" => 2} = MembershipServer.attributes(a, a)
+    end
+
     test "a caller that states a capability list keeps it, which is how a test plays another build" do
       # The escape hatch, pinned here so it is not closed by accident: one VM cannot run two builds, so
       # the multinode suite stands a node up advertising a list this build does not have.
@@ -720,7 +768,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
 
     test "a server without a name keeps no table, and the reads answer as if nothing were known" do
       {:ok, pid} = MembershipServer.start_link([peers: []] ++ @timings)
-      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+      on_exit(fn -> stop_quietly(pid) end)
 
       never_named = :"msr_never_#{System.unique_integer([:positive])}"
       assert MembershipServer.alive_nodes_local(never_named) == []

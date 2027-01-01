@@ -35,16 +35,51 @@ defmodule KubernetesManifestTest do
     assert text =~ ~r/- name: MALACHI_DIST_INTERFACE\n\s+value: \$\(POD_IP\)/
   end
 
-  test "only the Malachi pods reach epmd and the distribution port; the client ports stay open", %{docs: docs} do
+  test "only the Malachi pods reach epmd and the distribution port, only named clients the console, and anyone the broker",
+       %{docs: docs} do
     policy = doc(docs, "NetworkPolicy", "malachi-distribution")
     assert policy =~ ~r/podSelector:\n\s+matchLabels:\n\s+app: malachi\n\s+policyTypes:\n\s+- Ingress/
 
-    [restricted, open] = String.split(policy, ~r/^    - ports:$/m, parts: 2)
-    assert restricted =~ ~r/- from:\n\s+- podSelector:\n\s+matchLabels:\n\s+app: malachi/
-    for port <- [4369, 9100], do: assert(restricted =~ "port: #{port}")
-    for port <- [4040, 4041], do: assert(open =~ "port: #{port}")
-    refute open =~ "4369"
-    refute open =~ "9100"
+    # one entry of `ingress` each, split where an entry starts
+    [_, peers, console, open] = String.split(policy, ~r/^    - (?=from:|ports:)/m)
+    ports = fn rule -> Regex.scan(~r/^\s+port: (\d+)$/m, rule, capture: :all_but_first) |> List.flatten() end
+
+    assert peers =~ ~r/from:\n\s+- podSelector:\n\s+matchLabels:\n\s+app: malachi$/m
+    assert ports.(peers) == ["4369", "9100"]
+    assert console =~ ~r/from:\n\s+- namespaceSelector:\n\s+matchLabels:\n\s+kubernetes\.io\/metadata\.name: /
+    assert console =~ ~r/- podSelector:\n\s+matchLabels:\n\s+malachi-console-client: "true"/
+    assert ports.(console) == ["4041"]
+    refute open =~ "from:"
+    assert ports.(open) == ["4040"]
+  end
+
+  test "the console has a Service of its own that keeps a client on one pod, and the broker's does not carry it",
+       %{docs: docs} do
+    console = doc(docs, "Service", "malachi-console")
+    assert console =~ ~r/^  sessionAffinity: ClientIP$/m
+    assert console =~ ~r/^\s+port: 4041$/m
+    refute console =~ "4040"
+    refute doc(docs, "Service", "malachi") =~ ~r/port: 4041/
+  end
+
+  test "every secret is read from the mounted Secret, and none is in the environment", %{docs: docs, text: text} do
+    keys = Regex.scan(~r/^  ([a-z-]+): "/m, doc(docs, "Secret", "malachi-secrets"), capture: :all_but_first)
+    assert List.flatten(keys) == ~w(release-cookie admin-pass producer-pass consumer-pass app-pass)
+
+    for [key] <- keys do
+      var =
+        if key == "release-cookie",
+          do: "RELEASE_COOKIE",
+          else: "MALACHI_" <> (key |> String.upcase() |> String.replace("-", "_"))
+
+      assert text =~ ~r|- name: #{var}_FILE\n\s+value: /etc/malachi/secrets/#{key}$|m
+      refute text =~ ~r/- name: #{var}$/m
+    end
+
+    refute text =~ "secretKeyRef"
+    assert text =~ ~r|- name: secrets\n\s+mountPath: /etc/malachi/secrets\n\s+readOnly: true|
+    # readable by the pod's group and by nobody else
+    assert text =~ ~r/- name: secrets\n\s+secret:\n\s+secretName: malachi-secrets\n\s+defaultMode: 0440/
   end
 
   test "the cookie placeholder is one a clustered node refuses", %{docs: docs} do

@@ -45,7 +45,8 @@ EVIDENCE_KEPT=""
 EVIDENCE_SEQ=0
 # The log of the checker window opened last (`start_checker`), which `close_window` reads.
 CHECKER_LOG="$WORK/checker-window.log"
-# Extra `docker compose run` arguments for the next checker_run (mounts, --no-deps). Callers set and reset it.
+# Extra `docker compose run` arguments for the next checker_run and start_traffic (mounts, --no-deps). Callers set
+# and reset it.
 CHECKER_RUN_ARGS=()
 # Images this run built for itself (the upgrade drill's OLD and NEW), removed by `finish` once no container
 # uses them. Images a compose build tagged for the project are not listed: every drill shares those.
@@ -70,6 +71,11 @@ FAILURES=()
 # as `{{topic, range}, segment}` (`SEGMENT_ID`), which tells one segment logged twice from two.
 ORPHANED_FENCE='reconciled [0-9]+ segment\(s\) whose store was fenced while the control plane still called them active|could not record the seal for [0-9]+ fenced segment\(s\)'
 SEAL_RECORD_FAILED='Segment .* was fenced but recording its seal failed'
+# A roll fences a segment and then records its seal, milliseconds apart. A heal pass on another node that asks in
+# between, or judges by a view of the control plane from before the seal, logs the segment as reconciled although the
+# roll had closed it. `SEAL_RECORDED_BY_ROLL` is the roll's own line for it, which tells the two apart, and only when the
+# cache it read back has the segment sealed: the line of a seal that did not stick says something else there.
+SEAL_RECORDED_BY_ROLL='roll of segment .*: seal recorded through .*; the cache now says \{:sealed, [0-9]+\}'
 SEGMENT_ID='\{\{"[^"]*", [0-9]+\}, [0-9]+\}'
 
 say() { printf '\n== %s ==\n' "$1"; }
@@ -125,11 +131,34 @@ start_cluster() {
 
 # Ends a run that cannot go on, recording $1 as its failure. A drill that named its certification in
 # CHAOS_CERTIFICATION goes through `finish`, so its result is still written (a nightly job then publishes that
-# the run failed rather than nothing) and the images it built are removed; any other drill just stops.
+# the run failed rather than nothing) and the images it built are removed; any other drill prints the node
+# postmortem and keeps the evidence `finish` would have, and stops: a cluster that never converged says why in
+# its logs.
 abort_run() {
   fail "$1"
   [ -n "${CHAOS_CERTIFICATION:-}" ] && finish "$CHAOS_CERTIFICATION"
+  node_postmortem
+  capture_failed_cluster
+  keep_evidence
   exit 1
+}
+
+# Each node's state (a node that restarts in a loop is up but never healthy) and the lines of its log that say
+# what went wrong. Only for a cluster this run started: a run that stopped before (a refused preflight, an image
+# that did not build) would print another cluster's logs as its own.
+node_postmortem() {
+  [ "$OWN_CLUSTER" = "1" ] || return 0
+  say "postmortem: node state and logs (matching lines with their following context)"
+  for c in malachi-cluster-1 malachi-cluster-2 malachi-cluster-3; do
+    echo "--- $c: $(docker inspect "$c" --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}} exit={{.State.ExitCode}}' 2>&1) ---"
+    # -A 20, and it is the whole point of this line. An Erlang crash report puts the reason and
+    # the stack trace on the lines AFTER the one that matches, and not one of those lines contains
+    # error, warn, crash or terminating. Filtering line by line printed the first two lines of a
+    # MatchError and swallowed the trace that says where it came from, which cost a diagnosis
+    # round on a failure that then did not reproduce. The wider --tail is so a trace near the end
+    # of the window is not cut off before grep ever sees it.
+    docker logs --tail 200 "$c" 2>&1 | grep -iE -A 20 "error|warn|crash|terminat" | tail -80
+  done
 }
 
 # Runs the checker/topology script inside the compose network (the cluster publishes no host
@@ -227,6 +256,14 @@ capture_logs() {
   docker logs "$1" >"$WORK/logs/$seq-$1.log" 2>&1 || echo "could not read the log of $1"
 }
 
+# Saves the whole log of every node of a failed run. The postmortem prints only the end of each and the lines that
+# look like errors, and what went wrong can be neither: a formation that stopped halfway shows in the first lines of
+# a node that has restarted since. Only for a cluster this run started, as the postmortem.
+capture_failed_cluster() {
+  [ "$OWN_CLUSTER" = "1" ] || return 0
+  for n in 1 2 3; do capture_logs "malachi-cluster-$n" "the run failed"; done
+}
+
 # Replaces compose service $1 (malachiN) with whatever the compose files now say for it, image and environment
 # alike, and certifies the step named $2: the replaced container's log is kept, the cluster served while it was
 # down, it is back to 3/3 healthy, and it serves again. Returns non-zero, after recording the failure, when any
@@ -269,15 +306,27 @@ roll_node() {
   fi
 }
 
-# Runs an operator mix task inside node $1, targeting that same node. The cluster uses short names, so
-# the task has to run from a VM that is itself short-named with the same cookie; a separate long-named
-# container could not connect to it at all.
-node_task() {
-  idx=$1
-  shift
-  docker exec "malachi-cluster-$idx" sh -c \
-    "cd /app && elixir --sname chaoscli --cookie \"\$MALACHI_COOKIE\" -S mix $* --node malachi@malachi$idx" 2>&1
+# The operator helpers of scripts/cluster_lib.sh on this cluster: node_task <node> <task>, node_eval <node>
+# <expression>, node_atom <node>.
+node_task() { cluster_node_task malachi-cluster "$@"; }
+node_eval() { cluster_node_eval malachi-cluster "$@"; }
+node_atom() { cluster_node_atom "$1"; }
+
+# Polls command $1 (a function name and arguments) until its output is $2, up to $3 tries two seconds apart.
+await_value() {
+  want=$1
+  tries=$2
+  shift 2
+  for _ in $(seq 1 "$tries"); do
+    got=$("$@")
+    [ "$got" = "$want" ] && return 0
+    sleep 2
+  done
+  return 1
 }
+
+# Switches cluster flag $1 on through node 1. Returns 1 when it is refused, with the reason in FLAG_PROBLEM.
+switch_flag_on() { FLAG_PROBLEM=$(cluster_enable_flag malachi-cluster "$1"); }
 
 # Switches the producer_streams cluster flag on through node 1. A build of this tree serves the stream keys
 # whatever the flag says (it is a retired no-op here); a release that predates that serves them only while
@@ -286,11 +335,41 @@ node_task() {
 # flag ends the run there rather than certify nothing. Each node learns of the flag on its own next
 # refresh; the checker waits for the node it asks to serve the keys before it starts.
 enable_stream_keys() {
-  out=$(node_task 1 "malachi.flag enable producer_streams")
-  echo "$out" | grep -q "cluster flag enabled: producer_streams" ||
-    abort_run "the producer_streams flag could not be enabled: $(echo "$out" | tail -2 | tr '\n' ' ')"
+  switch_flag_on producer_streams || abort_run "$FLAG_PROBLEM"
   echo "the stream keys are on"
 }
+
+# Switches on the cluster flags that change how records are stored and replicated, through node 1, and then waits
+# until every node sees them: verbatim_replication unless VERBATIM_REPLICATION=0, and batch_format when
+# BATCH_FORMAT=1. Each node learns of a flag on its own next refresh, up to half a minute later, and until then it
+# works as before: traffic that started earlier would certify a mix nobody can name. The result records which ones
+# were on, in `details`; a drill that writes `details` of its own takes them from VERBATIM_MODE and BATCH_MODE, which
+# stay null until every node was seen to have what they say. Returns 1 with the reason in FLAG_PROBLEM.
+VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-1}"
+BATCH_FORMAT="${BATCH_FORMAT:-0}"
+VERBATIM_MODE=null
+BATCH_MODE=null
+enable_storage_flags() {
+  verbatim_wanted=$(flag_mode "$VERBATIM_REPLICATION") ||
+    { FLAG_PROBLEM="VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'"; return 1; }
+  batch_wanted=$(flag_mode "$BATCH_FORMAT") ||
+    { FLAG_PROBLEM="BATCH_FORMAT must be 0 or 1, got '$BATCH_FORMAT'"; return 1; }
+  storage_flags=""
+  [ "$verbatim_wanted" = true ] && storage_flags="verbatim_replication"
+  [ "$batch_wanted" = true ] && storage_flags="$storage_flags batch_format"
+  # All of them first, then one wait: a node reads them in the same refresh.
+  for flag in $storage_flags; do switch_flag_on "$flag" || return 1; done
+  for flag in $storage_flags; do
+    FLAG_PROBLEM=$(cluster_await_flag malachi-cluster "$flag") || return 1
+    echo "$flag is on, and every node sees it"
+  done
+  VERBATIM_MODE=$verbatim_wanted BATCH_MODE=$batch_wanted
+  CHAOS_DETAILS="{\"verbatim_replication\":$VERBATIM_MODE,\"batch_format\":$BATCH_MODE}"
+  echo "storage flags: verbatim_replication=$VERBATIM_MODE batch_format=$BATCH_MODE"
+}
+
+# The JSON boolean of a 0 or 1 knob, or status 1 for anything else.
+flag_mode() { case "$1" in 0) echo false ;; 1) echo true ;; *) return 1 ;; esac; }
 
 # Re-sharding is lease-gated and the lease is elected, so an operator has to issue it on the node that
 # currently holds it; refusing elsewhere with "try another node" is the task's documented behaviour.
@@ -355,9 +434,10 @@ start_checker() {
   CHECKER=$!
 }
 
-# Starts background multi-topic produce traffic for $1 seconds; sets TRAFFIC (pid).
+# Starts background multi-topic produce traffic for $1 seconds; sets TRAFFIC (pid). It takes CHECKER_RUN_ARGS too,
+# so a drill that keeps a run from starting the nodes keeps this one from it as well.
 start_traffic() {
-  $COMPOSE run --rm loadtest \
+  $COMPOSE run --rm ${CHECKER_RUN_ARGS[@]+"${CHECKER_RUN_ARGS[@]}"} loadtest \
     --host "$CHAOS_HOSTS" --scenario produce --connections 24 --batch 10 --topics 12 \
     --duration "$1" --warmup 5 --record-size 256 --json \
     >"$WORK/traffic.log" 2>&1 &
@@ -387,10 +467,11 @@ verify_acked() {
   # never converges is still reported, by check_convergence, which owns that invariant.
   wait_healthy || echo "cluster not fully healthy before the scan; verifying anyway"
 
-  checker_run "verify $CHAOS_HOSTS $CHAOS_TOPIC /chaos/acked.log" >"$WORK/verify.log" 2>&1
+  # VERIFY_ALLOW (allow=/chaos/<file>) names acknowledged values a seal declared lost, which no read can find.
+  checker_run "verify $CHAOS_HOSTS $CHAOS_TOPIC /chaos/acked.log${VERIFY_ALLOW:+ $VERIFY_ALLOW}" >"$WORK/verify.log" 2>&1
   # The counts line comes before the verdict, so a fixed tail of 3 used to cut it off exactly when it
   # mattered most.
-  grep -E "^(acked=|VERIFY|[0-9]+ values not visible|missing |first missing)" "$WORK/verify.log" | tail -6
+  grep -E "^(declared lost=|acked=|VERIFY|[0-9]+ values not visible|missing |first missing)" "$WORK/verify.log" | tail -7
   # The checker dumps the page trace and the segment map on any non-OK verdict. Printed separately
   # from the tail above so neither can push the verdict itself out of view, and only when there is
   # one: this is the evidence a rerun cannot recover, because by then the cluster has moved on.
@@ -599,7 +680,7 @@ skip_run() {
 }
 
 # Copies what only the scratch dir holds out of it before the EXIT trap removes it: the logs `capture_logs`
-# saved, which belong to containers that no longer exist, and each checker window's log. Never the rest of
+# saved, of containers that no longer exist or are about to be removed, and each checker window's log. Never the rest of
 # WORK: `dist` holds this run's cookie and certificates. A failed run names the evidence in its result
 # (`EVIDENCE_KEPT`); a passing one kept with CHAOS_KEEP_EVIDENCE=always leaves it for the upload only, so the
 # published record of a pass stays as it was.
@@ -632,22 +713,8 @@ keep_evidence() {
 # postmortem to the teardown cost a diagnosis round once.
 finish() {
   if [ "$FAILED" != "0" ]; then
-    # The nodes of the compose project are this run's only once it started them: a run that stopped before (a
-    # refused preflight, an image that did not build) would print another cluster's logs as its own.
-    if [ "$OWN_CLUSTER" = "1" ]; then
-      say "postmortem: node logs (matching lines with their following context)"
-      for c in malachi-cluster-1 malachi-cluster-2 malachi-cluster-3; do
-        echo "--- $c ---"
-        # -A 20, and it is the whole point of this line. An Erlang crash report puts the reason and
-        # the stack trace on the lines AFTER the one that matches, and not one of those lines contains
-        # error, warn, crash or terminating. Filtering line by line printed the first two lines of a
-        # MatchError and swallowed the trace that says where it came from, which cost a diagnosis
-        # round on a failure that then did not reproduce. The wider --tail is so a trace near the end
-        # of the window is not cut off before grep ever sees it.
-        docker logs --tail 200 "$c" 2>&1 | grep -iE -A 20 "error|warn|crash|terminat" | tail -80
-      done
-    fi
-
+    node_postmortem
+    capture_failed_cluster
   fi
   if [ "$FAILED" != "0" ] || [ "${CHAOS_KEEP_EVIDENCE:-}" = always ]; then
     keep_evidence

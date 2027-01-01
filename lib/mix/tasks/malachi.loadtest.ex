@@ -21,6 +21,9 @@ defmodule Mix.Tasks.Malachi.Loadtest do
     * `--scenario` produce | fetch | mixed | stream | user | acl (default produce)
     * `--connections` concurrent connections (128)
     * `--duration` measured seconds (10), `--warmup` seconds excluded (2)
+    * `--records` ends the measured window once this many records were acknowledged in it, across every
+      connection, instead of after `--duration`, which becomes the longest it may take; produce only. The
+      report's `target_reached` says whether the count was met
     * `--batch` records per produce (10), `--record-size` bytes (256), `--keys` cardinality (1000)
     * `--pipeline` the appends each range's stream keeps in flight, produce only (1 = closed-loop),
       further capped by the window the broker grants
@@ -93,6 +96,7 @@ defmodule Mix.Tasks.Malachi.Loadtest do
     connections: :integer,
     duration: :integer,
     warmup: :integer,
+    records: :integer,
     batch: :integer,
     record_size: :integer,
     keys: :integer,

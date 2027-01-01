@@ -3,6 +3,7 @@ defmodule Malachi.Console.SamplerTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Console.Sampler
+  alias Malachi.Test.PollingHelper
 
   setup do
     Sampler.clear()
@@ -28,6 +29,61 @@ defmodule Malachi.Console.SamplerTest do
     assert {:ok, %{value: 1}} = Sampler.fetch(:old, read, interval_ms: 0)
     assert {:ok, %{value: 2}} = Sampler.fetch(:old, read, interval_ms: 0)
     assert calls.() == 2
+  end
+
+  test "a row that expires goes once nobody read it again for that long, and one that does not stays" do
+    keys = fn -> :malachi_console_samples |> :ets.tab2list() |> Enum.map(&elem(&1, 0)) |> Enum.sort() end
+    read = fn -> {:ok, :value} end
+
+    {:ok, _sample} = Sampler.fetch(:kept, read)
+    {:ok, _sample} = Sampler.fetch({:group, 1}, read, expire_ms: 1)
+    {:error, :unavailable} = Sampler.fetch({:group, 2}, fn -> {:error, :down} end, expire_ms: 1)
+    {:ok, _sample} = Sampler.fetch({:group, 3}, read, expire_ms: 60_000)
+    Process.sleep(5)
+    {:ok, _sample} = Sampler.fetch({:group, 4}, read, expire_ms: 60_000)
+    assert keys.() == [:kept, {:group, 3}, {:group, 4}]
+  end
+
+  test "a read that names its value may say it is the same one, which is then as young as a new one" do
+    parent = self()
+
+    read = fn known ->
+      send(parent, {:known, known})
+      if known == :first, do: :unchanged, else: {:ok, :value, :first}
+    end
+
+    assert {:ok, %{value: :value, version: :first, sampled_at: at}} = Sampler.fetch(:named, read, interval_ms: 0)
+    assert_received {:known, nil}
+    Process.sleep(5)
+
+    assert {:ok, %{value: :value, version: :first, stale: false, sampled_at: later}} =
+             Sampler.fetch(:named, read, interval_ms: 0)
+
+    assert_received {:known, :first}
+    assert later > at
+    assert {:ok, %{version: :first, sampled_at: ^later}} = Sampler.fetch(:named, read, interval_ms: 60_000)
+    refute_received {:known, _version}
+  end
+
+  test "a sample built from another is current while its version is, whatever its age" do
+    {read, calls} = counting_read()
+    versioned = fn version -> fn _known -> with({:ok, value} <- read.(), do: {:ok, value, version}) end end
+    assert {:ok, %{value: 1}} = Sampler.fetch(:built, versioned.(:a), version: :a, interval_ms: 0)
+    assert {:ok, %{value: 1}} = Sampler.fetch(:built, versioned.(:a), version: :a, interval_ms: 0)
+    assert {:ok, %{value: 2, version: :b}} = Sampler.fetch(:built, versioned.(:b), version: :b, interval_ms: 0)
+    assert calls.() == 2
+  end
+
+  test "the head of a sample is everything but its value, and is read like it" do
+    {read, calls} = counting_read()
+    assert {:ok, head} = Sampler.head(:headed, read, interval_ms: 60_000)
+    assert {:ok, sample} = Sampler.fetch(:headed, read, interval_ms: 60_000)
+    assert head == Map.delete(sample, :value) and calls.() == 1
+
+    failing = fn -> {:error, :down} end
+    assert {:ok, %{stale: true, version: version}} = Sampler.head(:headed, failing, interval_ms: 0)
+    assert version == head.version
+    assert Sampler.head(:never, failing) == {:error, :unavailable}
   end
 
   test "callers that ask at once share one read, however many they are" do
@@ -91,6 +147,9 @@ defmodule Malachi.Console.SamplerTest do
       assert Sampler.fetch(:never_taken, fn -> {:ok, :new} end, timeout_ms: 10) == {:error, :unavailable}
     after
       :sys.resume(Sampler)
+      # The reads it was asked for while suspended run now, and would store their samples after the next test has
+      # cleared the table.
+      PollingHelper.wait_until!(fn -> :sys.get_state(Sampler).inflight == %{} end)
     end
   end
 

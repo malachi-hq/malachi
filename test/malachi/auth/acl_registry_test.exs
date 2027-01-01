@@ -34,6 +34,19 @@ defmodule Malachi.Auth.AclRegistryTest do
     end
   end
 
+  test "count_covering counts every grant that covers the topic, by name or by prefix, of any user and operation" do
+    state =
+      Reg.new()
+      |> grant("alice", :produce, {:literal, "orders.eu"})
+      |> grant("alice", :consume, {:prefix, "orders."})
+      |> grant("bob", :consume, {:prefix, ""})
+      |> grant("bob", :produce, {:literal, "orders"})
+
+    assert Reg.count_covering(state, "orders.eu") == 3
+    assert Reg.count_covering(state, "orders") == 2
+    assert Reg.count_covering(Reg.new(), "orders") == 0
+  end
+
   describe "revoke" do
     test "revoke removes a single grant, leaving others; empties the user when last is gone" do
       state =

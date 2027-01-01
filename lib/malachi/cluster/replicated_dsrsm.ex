@@ -120,7 +120,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   **copy-first**: `insert_topic` into the new vnode, then `extract_topic` from the source (which lifts the
   fence), so no single failure loses a topic (a crash after the insert leaves a harmless duplicate the new
   ring routes past). Returns the grown state on full success; propagates a ring/start error, or
-  `{:error, {:fence | :migrate, topic, reason}}` or `{:error, {:cede, {vnode_id, arc}, reason}}` on failure: a
+  `{:error, {:fence | :migrate, topic, reason}}`, `{:error, {:floors, vnode_id, reason}}` or
+  `{:error, {:cede, {vnode_id, arc}, reason}}` on failure: a
   partial split leaves its remaining fences up (writes to those topics stay blocked) for the
   caller/coordinator to reconcile.
 
@@ -191,7 +192,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   A pass that cannot bring the cluster up returns `{:error, {:not_ready, new_vnode_id}}`, or
   `{:error, {:resume_failed, node, reason}}` when a registered member failed to restart, and the split
   stays pending. So does a pass whose insert into the new vnode found its members unreachable after the
-  cluster answered ready. The migration addresses the new vnode by the nodes
+  cluster answered ready, and one whose new vnode cannot take the floors yet because a member of it has still
+  to report the machine version they need. The migration addresses the new vnode by the nodes
   `Malachi.Cluster.VnodeLocation.resolve/3` finds for it, never by its first seed node alone.
 
   Seams in `opts`: `:probe` (see `Malachi.Cluster.VnodeRegistrations.probe/3`), `:resume`
@@ -269,10 +271,19 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  # An insert into the new vnode whose members could not be reached at all, after it answered ready, is the
-  # new vnode not being ready, not a failed migration: the split stays pending and is driven again.
+  # An insert (or the floors sent before any) into the new vnode whose members could not be reached at all,
+  # after it answered ready, is the new vnode not being ready, not a failed migration: the split stays pending
+  # and is driven again.
   defp unreached_new_vnode({:error, {:migrate, _name, {:insert_unreached, _reason}}}, new_vnode_id),
     do: {:error, {:not_ready, new_vnode_id}}
+
+  defp unreached_new_vnode({:error, {:floors, _source_id, {:unreached, _reason}}}, new_vnode_id),
+    do: {:error, {:not_ready, new_vnode_id}}
+
+  # A new cluster starts below the floors' version and rises once every member has answered, so this refusal
+  # ends by itself, or never while one of them stays down, which is what the stuck warning is for.
+  defp unreached_new_vnode({:error, {:floors, _source_id, {:ok, reply}}} = refused, new_vnode_id),
+    do: if(MachineVersion.refusal?(reply), do: {:error, {:not_ready, new_vnode_id}}, else: refused)
 
   defp unreached_new_vnode(result, _new_vnode_id), do: result
 
@@ -539,6 +550,73 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     end
   end
 
+  @doc """
+  The binding of `topic` (`Malachi.Metadata.binding/2`: its root range and the policy it is bound to), read
+  linearizably from the vnode the ring routes `topic` to, or `nil` when that vnode holds no record of it.
+
+  What a compare and set on the binding must be planned from: the vnode's own state, never a node's cached
+  copy, which misses a bind made through another node since its last refresh. Only the owner by the ring is
+  asked, because the bind is routed to it and nowhere else: a record that lives on a vnode the ring does not
+  route to (see `known_segments/3`) is one the bind cannot reach, so it reads as `nil` here as well, and the
+  plan and the commit answer the same. A pending split is refused as `{:error, :split_in_progress}`, for the
+  reason `topics_bound_to/3` gives, and an owner that does not answer fails the call as
+  `{:error, {:vnodes_unreachable, [owner]}}`.
+
+  The owner is asked for `topics` and `topic_ranges` only, projected inside the leader with a standard
+  library function (`Malachi.Cluster.RaCluster.project/3`), and the binding is computed here.
+  """
+  @spec topic_binding(RingTopology.t() | nil, Metadata.topic_name(), pos_integer()) ::
+          {:ok, Metadata.binding() | nil}
+          | {:error, :no_topology | :split_in_progress | {:vnodes_unreachable, [vnode_id()]}}
+  def topic_binding(%RingTopology{pending: %{}}, _topic, _timeout), do: {:error, :split_in_progress}
+
+  def topic_binding(%RingTopology{ring: %HashRing{sorted: [_ | _]} = ring, placements: placements}, topic, timeout) do
+    {:ok, owner} = HashRing.route(ring, topic)
+
+    case binding_on(locate(owner, placements), topic, timeout) do
+      {:ok, binding} -> {:ok, binding}
+      :unreachable -> {:error, {:vnodes_unreachable, [owner]}}
+    end
+  end
+
+  def topic_binding(_no_ring, _topic, _timeout), do: {:error, :no_topology}
+
+  @doc """
+  The vnode `topology` routes `topic` to and the servers to try for it, best first. A pending split is refused as
+  `{:error, :split_in_progress}`: the topic may be on its way to another vnode, and a decision taken on this one could
+  be about a copy of the record that is leaving.
+  """
+  @spec topic_vnode(RingTopology.t() | nil, Metadata.topic_name()) ::
+          {:ok, {vnode_id(), RaCluster.location()}} | {:error, :no_topology | :split_in_progress}
+  def topic_vnode(%RingTopology{pending: %{}}, _topic), do: {:error, :split_in_progress}
+
+  def topic_vnode(%RingTopology{ring: %HashRing{sorted: [_ | _]} = ring, placements: placements}, topic) do
+    {:ok, owner} = HashRing.route(ring, topic)
+    {:ok, {owner, locate(owner, placements)}}
+  end
+
+  def topic_vnode(_no_ring, _topic), do: {:error, :no_topology}
+
+  @doc """
+  `topic_binding/3` over the topology `read_topology` returns, read again once the vnodes answered, refused
+  as `{:topology_changed, before, after}` when it moved in between, for the reason
+  `known_segments_stable/3` gives.
+  """
+  @spec topic_binding_stable(
+          (-> {:ok, RingTopology.t() | nil} | {:error, term()}),
+          Metadata.topic_name(),
+          pos_integer()
+        ) :: {:ok, Metadata.binding() | nil} | {:error, term()}
+  def topic_binding_stable(read_topology, topic, timeout) when is_function(read_topology, 0) do
+    with {:ok, before} <- read_topology.(),
+         {:ok, binding} <- topic_binding(before, topic, timeout),
+         {:ok, now} <- read_topology.() do
+      if version(before) == version(now),
+        do: {:ok, binding},
+        else: {:error, {:topology_changed, version(before), version(now)}}
+    end
+  end
+
   @doc "The ids of the vnodes."
   @spec vnode_ids(t()) :: [vnode_id()]
   def vnode_ids(%__MODULE__{} = state), do: HashRing.vnode_ids(state.ring)
@@ -642,6 +720,24 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     first_answer(location, timeout, &MetadataServer.segments/2, fn segments ->
       for(id <- ids, Map.has_key?(segments, id), into: MapSet.new(), do: id)
     end)
+  end
+
+  # The binding of `topic` on its vnode, from the first node that answers, as in `known_on/3`.
+  defp binding_on(location, topic, timeout) do
+    first_answer(location, timeout, &topic_state/2, fn %{topics: topics} = state ->
+      case Map.fetch(topics, topic) do
+        {:ok, record} -> Metadata.topic_binding(record, state |> Map.get(:topic_ranges, %{}) |> Map.get(topic, []))
+        :error -> nil
+      end
+    end)
+  end
+
+  defp topic_state(server_id, timeout) do
+    case RaCluster.project(server_id, {:maps, :with, [[:topics, :topic_ranges]]}, timeout) do
+      {:ok, %{topics: topics} = state} when is_map(topics) -> {:ok, state}
+      {:ok, other} -> {:error, {:unexpected_state, other}}
+      {:error, _reason} = error -> error
+    end
   end
 
   # The vnode's topic records from the first node that answers, as in `known_on/3`.
@@ -808,7 +904,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         with {:ok, metadata} <- cede_arc(source_id, source_server, metadata, state, new_ring, new_vnode_id, budget),
              displaced = displaced_topics(metadata, new_ring, new_vnode_id),
              :ok <- fence_topics(source_server, displaced, budget),
-             {:ok, snapshot} <- budgeted_read(source_server, {:read, source_id}, budget) do
+             {:ok, snapshot} <- budgeted_read(source_server, {:read, source_id}, budget),
+             :ok <- carry_floors(source_id, snapshot, new_server, budget) do
           migrate_topics(source_server, new_server, snapshot, displaced, budget)
         end
 
@@ -819,6 +916,26 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         {:unread, source_id, unread}
     end
   end
+
+  # A topic the source deleted leaves nothing to move, but its name may be created again on the new vnode, which
+  # has to number it above the deleted one (`Malachi.Metadata`'s floors). They are sent before any topic, from a
+  # read taken after the arc was ceded and its topics fenced, so no delete of the arc comes after them. A source
+  # that retired no topic has nothing to send, which is every source below the command's version. Sending them
+  # twice, or to a vnode the rollback then deletes, changes nothing.
+  defp carry_floors(_source_id, %Metadata{range_seq_floor: 0}, _new_server, _budget), do: :ok
+
+  defp carry_floors(source_id, snapshot, new_server, budget) do
+    with {:ok, timeout} <- step_timeout(budget, {:floors, source_id}) do
+      case MetadataServer.command(new_server, Metadata.floors_command(snapshot), timeout) do
+        {:ok, :ok} -> :ok
+        {:error, reason} -> {:error, {:floors, source_id, unreached_or_error(reason)}}
+        refused -> {:error, {:floors, source_id, refused}}
+      end
+    end
+  end
+
+  defp unreached_or_error(reason),
+    do: if(RaCluster.unreached?(reason), do: {:unreached, reason}, else: {:error, reason})
 
   defp displaced_topics(metadata, new_ring, new_vnode_id) do
     for name <- Map.keys(metadata.topics), HashRing.route(new_ring, name) == {:ok, new_vnode_id}, do: name
@@ -896,7 +1013,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         {:error, {:migrate, name, {:refused, reason}}}
 
       {:error, reason} = error ->
-        if Enum.member?(RaCluster.unreached_errors(), reason),
+        if RaCluster.unreached?(reason),
           do: {:error, {:migrate, name, {:insert_unreached, reason}}},
           else: {:error, {:migrate, name, error}}
 

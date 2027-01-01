@@ -44,12 +44,62 @@ defmodule Malachi.HTTP.ProblemTest do
   end
 
   describe "from_error/1" do
+    test "record search refusals" do
+      for kind <- [:unknown_parameter, :repeated_parameter, :missing_parameter, :invalid_parameter] do
+        assert {400, "errors.records.invalid_parameter", %{"parameter" => "limit", "reason" => reason}} =
+                 Problem.from_error({:records, {kind, "limit"}})
+
+        assert reason == Atom.to_string(kind)
+      end
+
+      assert {400, "errors.records.invalid_parameter",
+              %{"parameter" => "key", "conflicts_with" => "key_prefix", "reason" => "conflicting_parameters"}} =
+               Problem.from_error({:records, {:conflicting_parameters, "key", "key_prefix"}})
+
+      for reason <- [:too_many_active_ranges, :too_many_ranges] do
+        assert {400, "errors.records.too_many_ranges", %{"reason" => text}} = Problem.from_error({:records, reason})
+        assert text == Atom.to_string(reason)
+      end
+
+      for reason <- [:busy, :user_busy] do
+        assert {429, "errors.records.busy", %{"retry_after_ms" => 1_000}} = Problem.from_error({:records, reason})
+      end
+
+      for {reason, status} <- [
+            forbidden: 403,
+            invalid_cursor: 400,
+            invalid_next: 400,
+            unknown_range: 400,
+            unsupported_node: 503,
+            node_unavailable: 503,
+            audit_unavailable: 503,
+            unavailable: 503,
+            read_failed: 503,
+            not_found: 404
+          ] do
+        type = "errors.records.#{reason}"
+        assert {^status, ^type, %{}} = Problem.from_error({:records, reason})
+      end
+
+      assert {410, "errors.records.gone", %{"reason" => "purged"}} = Problem.from_error({:records, {:gone, :purged}})
+
+      for reason <- [:no_such_topic, :metadata_unavailable] do
+        assert {503, "errors.records.unavailable", %{}} = Problem.from_error({:records, reason})
+      end
+    end
+
+    test "a console change that failed while checking what changed" do
+      assert {500, "errors.http.internal", %{}} = Problem.from_error(:internal_error)
+    end
+
     test "session and role refusals" do
       assert {401, "errors.auth.unauthenticated", %{}} = Problem.from_error(:authentication_required)
       assert {401, "errors.auth.invalid_credentials", _} = Problem.from_error(:invalid_credentials)
       assert {401, "errors.auth.session_expired", _} = Problem.from_error(:session_expired)
       assert {401, "errors.auth.session_rejected", _} = Problem.from_error(:session_hijack_attempt)
       assert {401, "errors.auth.session_invalid", _} = Problem.from_error(:invalid_session)
+      assert {401, "errors.auth.token_invalid", _} = Problem.from_error(:invalid_api_token)
+      assert {401, "errors.auth.token_expired", _} = Problem.from_error(:api_token_expired)
       assert {503, "errors.auth.unavailable", _} = Problem.from_error(:principal_unavailable)
 
       assert {403, "errors.auth.missing_role", %{"required_role" => "viewer", "role" => nil}} =
@@ -61,6 +111,9 @@ defmodule Malachi.HTTP.ProblemTest do
       assert {404, "errors.http.not_found", _} = Problem.from_error(:not_found)
       assert {405, "errors.http.method_not_allowed", _} = Problem.from_error(:method_not_allowed)
       assert {431, "errors.http.header_fields_too_large", _} = Problem.from_error(:header_fields_too_large)
+      assert {413, "errors.http.payload_too_large", _} = Problem.from_error(:payload_too_large)
+      assert {411, "errors.http.length_required", _} = Problem.from_error(:length_required)
+      assert {408, "errors.http.request_timeout", _} = Problem.from_error(:request_timeout)
       assert {429, "errors.http.rate_limited", %{"retry_after_ms" => 5}} = Problem.from_error({:rate_limited, 5})
     end
 
@@ -93,8 +146,18 @@ defmodule Malachi.HTTP.ProblemTest do
       assert {400, "errors.policies.invalid_policy", _} = Problem.from_error(:invalid_policy)
       assert {503, "errors.policies.timeout", _} = Problem.from_error(:timeout)
 
-      assert {409, "errors.policies.policy_in_use", %{"topics" => ["a", "b"]}} =
-               Problem.from_error({:policy_in_use, ["a", "b"]})
+      assert {409, "errors.policies.policy_in_use", %{"topics" => %{"count" => 2, "names" => ["a", "b"]}}} =
+               Problem.from_error({:policy_in_use, ["b", "a"]})
+
+      many = for i <- 1..101, do: "t#{String.pad_leading(Integer.to_string(i), 3, "0")}"
+
+      assert {409, "errors.policies.policy_in_use", %{"topics" => %{"count" => 101, "names" => names}}} =
+               Problem.from_error({:policy_in_use, Enum.reverse(many)})
+
+      assert names == Enum.take(many, 100)
+
+      assert {503, "errors.policies.bindings_unavailable", %{}} =
+               Problem.from_error({:bindings_unavailable, :nodedown})
 
       assert {409, "errors.policies.unsupported_policy_field", %{"field" => "f", "introduced" => 4, "effective" => 3}} =
                Problem.from_error({:unsupported_policy_field, "f", 4, 3})
@@ -106,7 +169,7 @@ defmodule Malachi.HTTP.ProblemTest do
     end
 
     test "anything else is a 503 the same request may pass later" do
-      assert {503, "errors.http.unavailable", %{}} = Problem.from_error({:bindings_unavailable, :nodedown})
+      assert {503, "errors.http.unavailable", %{}} = Problem.from_error({:nodedown, :other@host})
       assert {503, "errors.http.unavailable", %{}} = Problem.from_error(:noproc)
     end
 

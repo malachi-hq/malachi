@@ -1,5 +1,5 @@
 defmodule Malachi.DashboardApiRateLimitTest do
-  # Authenticated dashboard requests spend their own session keyed `:dashboard_api` bucket, not the login
+  # Authenticated HTTP requests spend their own session keyed `:dashboard_api` bucket, not the login
   # bucket `:dashboard_auth`, which stays keyed by IP and is spent only by logins and by tokens that do not
   # validate. async: false: the limiter, the audit log and the application env are node global.
   use ExUnit.Case, async: false
@@ -19,10 +19,10 @@ defmodule Malachi.DashboardApiRateLimitTest do
   @env_keys [
     :dashboard_api_rate_limit,
     :dashboard_api_rate_window_ms,
+    :api_token_rate_limit,
     :dashboard_auth_rate_limit,
     :dashboard_auth_rate_window_ms,
     :session_ua_binding,
-    :dashboard_update_interval_ms,
     :dashboard_cors_enabled,
     :dashboard_cors_origins,
     :publish_bytes_rate_limit,
@@ -95,18 +95,17 @@ defmodule Malachi.DashboardApiRateLimitTest do
       limit_api(1)
       token = session(@producer)
 
-      assert status(get(token, "/")) == 403
+      assert status(get(token, "/rate_limits")) == 403
       assert status(get(token, "/metrics")) == 429
     end
 
-    test "/stream spends one token when it opens and none per event" do
+    test "the event stream spends one token when it opens" do
       limit_api(2)
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
       token = session(@admin)
 
       {:ok, socket} = DashboardHelper.connect()
-      :ok = :gen_tcp.send(socket, "GET /stream HTTP/1.1\r\nHost: localhost\r\nCookie: malachi_token=#{token}\r\n\r\n")
-      assert read_events(socket, 3, "") >= 3
+      :ok = DashboardHelper.send_request(socket, :GET, "/api/v1/stream", headers: cookie(token))
+      assert read_events(socket, 1, "") >= 1
       :gen_tcp.close(socket)
 
       assert status(get(token, "/metrics")) == 200
@@ -131,7 +130,7 @@ defmodule Malachi.DashboardApiRateLimitTest do
       assert status(response) == 429
       assert %{"type" => "errors.http.rate_limited", "status" => 429, "retry_after_ms" => retry} = json_body(response)
       assert is_integer(retry) and retry > 0
-      assert response =~ ~r/\r\nRetry-After: \d+\r\n/
+      assert response =~ ~r/\r\nretry-after: \d+\r\n/
       assert String.downcase(response) =~ "access-control-allow-origin: #{@origin}"
     end
 
@@ -152,7 +151,7 @@ defmodule Malachi.DashboardApiRateLimitTest do
 
       assert Enum.any?(
                AuditLog.get_events_by_type(:dashboard_api_rate_limited, 50),
-               &(&1.username == @admin and &1.metadata.session == digest)
+               &(&1.username == @admin and match?(%{session: ^digest, via: :login}, &1.metadata))
              )
     end
 
@@ -190,6 +189,39 @@ defmodule Malachi.DashboardApiRateLimitTest do
     end
   end
 
+  describe "a request made with an API token" do
+    test "spends the token's own bucket, counted, configured and listed apart from sessions" do
+      Application.put_env(:malachi, :api_token_rate_limit, 1)
+      {:ok, %{secret: secret, digest: digest}} = Auth.create_api_token(@admin, "limited", nil, "test")
+      before = Metrics.get_system_metrics().rate_limiting
+
+      assert status(get(secret, "/metrics")) == 200
+      assert status(get(secret, "/metrics")) == 429
+
+      now = Metrics.get_system_metrics().rate_limiting
+      assert now.api_token_blocked == before.api_token_blocked + 1
+      assert now.dashboard_api_blocked == before.dashboard_api_blocked
+
+      response = get(session(@admin), "/rate_limits")
+      rate_limits = json_body(response)
+      assert %{"identifier" => digest, "count" => 1} in rate_limits["top_blocked"]["api_token"]
+      assert rate_limits["config"]["api_token"] == %{"limit" => 1, "window_ms" => 60_000}
+      refute response =~ secret
+    end
+
+    test "that is unknown or expired is a 401 that says which" do
+      {:ok, %{secret: expired}} = Auth.create_api_token(@admin, "expired", 1, "test")
+      Process.sleep(5)
+
+      for {token, type} <- [{"mlc_" <> String.duplicate("a", 43), "token_invalid"}, {expired, "token_expired"}] do
+        response = get(token, "/metrics")
+        assert status(response) == 401
+        assert %{"type" => "errors.auth." <> ^type} = json_body(response)
+        assert response =~ ~s(www-authenticate: Bearer realm="Malachi")
+      end
+    end
+  end
+
   describe "a token that does not validate" do
     test "still spends the login bucket, and is refused once the address is out of it" do
       exhaust_login_bucket()
@@ -217,10 +249,10 @@ defmodule Malachi.DashboardApiRateLimitTest do
       statuses = for _ <- 1..25, do: status(get(token, "/metrics", %{"User-Agent" => "ua-replayed"}))
 
       :ok = AuditLog.flush()
-      prefix = String.slice(token, 0, 8)
+      session = Malachi.Console.Access.session_digest(token)
 
       hijacks =
-        Enum.count(AuditLog.get_events_by_type(:session_hijack_attempt, 1_000), &(&1.metadata.token_prefix == prefix))
+        Enum.count(AuditLog.get_events_by_type(:session_hijack_attempt, 1_000), &(&1.metadata.session == session))
 
       assert hijacks <= 6, "#{hijacks} hijack events for 25 replays with a login budget of 5"
       assert Enum.count(statuses, &(&1 == 429)) >= 19
@@ -256,16 +288,11 @@ defmodule Malachi.DashboardApiRateLimitTest do
   # /rate_limits and in the audit event.
   defp digest(token), do: :sha256 |> :crypto.hash(token) |> binary_part(0, 16) |> Base.url_encode64(padding: false)
 
+  defp cookie(token), do: %{"Cookie" => "malachi_token=#{token}"}
+
   defp get(token, path, headers \\ %{}) do
     {:ok, socket} = DashboardHelper.connect()
-    header_lines = Enum.map_join(headers, fn {k, v} -> "#{k}: #{v}\r\n" end)
-
-    :ok =
-      :gen_tcp.send(
-        socket,
-        "GET #{path} HTTP/1.1\r\nHost: localhost\r\nCookie: malachi_token=#{token}\r\n#{header_lines}\r\n"
-      )
-
+    :ok = DashboardHelper.send_request(socket, :GET, path, headers: Map.merge(headers, cookie(token)))
     read_until_closed(socket, "")
   end
 
@@ -282,7 +309,7 @@ defmodule Malachi.DashboardApiRateLimitTest do
     if events >= wanted do
       events
     else
-      case :gen_tcp.recv(socket, 0, 2_000) do
+      case :gen_tcp.recv(socket, 0, 10_000) do
         {:ok, data} -> read_events(socket, wanted, acc <> data)
         {:error, _} -> events
       end

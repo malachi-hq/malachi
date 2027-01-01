@@ -61,6 +61,13 @@ defmodule Malachi.Cluster.SealedOverrunTest do
       assert SealedOverrun.plan(metadata, [{id, :a}], 10) == []
     end
 
+    test "a single copy sealed with lost stretches is never cut or fenced" do
+      {metadata, [id]} = topic_with([{0, [:a], 0, nil}])
+      {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, id, 10, 1, 1, 0, [{4, 2, :exact}]})
+
+      assert SealedOverrun.plan(metadata, [{id, :a}], 10) == []
+    end
+
     test "a segment retention dropped between the probe and this call is skipped" do
       {metadata, [id]} = topic_with([{0, [:a, :b], 0, 4}])
       gone = {elem(id, 0), 99}
@@ -316,7 +323,7 @@ defmodule Malachi.Cluster.SealedOverrunTest do
       for replica <- [a, b], do: {:ok, 2} = ReplicationServer.follow(replica, segment_id, 0, records(["x", "y", "z"]))
 
       # `a` is sealed the way a primary's roll seals it, so the recorded size is the trimmed one.
-      {:ok, 3, bytes} = ReplicationServer.seal(a, segment_id, 0)
+      {:ok, 3, %{logical: bytes}} = ReplicationServer.seal(a, segment_id, 0)
       {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, segment_id, 3, bytes, 0})
 
       kill_broker(b)
@@ -918,7 +925,7 @@ defmodule Malachi.Cluster.SealedOverrunTest do
 
       segment = Metadata.get_segment(metadata, segment_id)
       assert segment.state == :sealed
-      assert segment.byte_size == bytes
+      assert segment.byte_size == Metadata.logical_bytes(bytes)
 
       {source, apply} = metadata_store(metadata)
       coordinator = start_coordinator(live_brokers: fn -> [a, b, c] end, metadata_source: source, apply_command: apply)

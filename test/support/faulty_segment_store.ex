@@ -17,7 +17,7 @@ defmodule Malachi.Test.FaultySegmentStore do
       FaultySegmentStore.count(directory, :flushing_sync)
 
   Failable operations: `:open`, `:recover`, `:open_read`, `:append`, `:sync`, `:seal`, `:truncate_to`,
-  `:read`, `:verify`, `:rebuild_index`. Counted ones are the same, plus `:flushing_sync`, a sync that actually
+  `:read`, `:verify`, `:measure`, `:rebuild_index`. Counted ones are the same, plus `:flushing_sync`, a sync that actually
   had buffered records to write (a sync with nothing buffered is a no-op in the real store, and counting
   it would make a coalescing assertion meaningless).
 
@@ -32,7 +32,7 @@ defmodule Malachi.Test.FaultySegmentStore do
   @table __MODULE__
   @owner Module.concat(__MODULE__, Owner)
 
-  @failable [:open, :recover, :open_read, :append, :sync, :seal, :truncate_to, :read, :verify, :rebuild_index]
+  @failable [:open, :recover, :open_read, :append, :sync, :seal, :truncate_to, :read, :verify, :measure, :rebuild_index]
 
   @doc "Creates the rules table on this node. Idempotent."
   @spec start() :: :ok
@@ -133,6 +133,10 @@ defmodule Malachi.Test.FaultySegmentStore do
     do: intercept(directory_of(handle), :append, fn -> ElixirStore.append_encoded(handle, validated) end)
 
   @impl true
+  def append_frames(handle, format, framed),
+    do: intercept(directory_of(handle), :append, fn -> ElixirStore.append_frames(handle, format, framed) end)
+
+  @impl true
   def sync(handle) do
     directory = directory_of(handle)
     if ElixirStore.pending?(handle), do: bump(directory, :flushing_sync)
@@ -140,20 +144,16 @@ defmodule Malachi.Test.FaultySegmentStore do
   end
 
   @impl true
-  def read(handle, offset, max_records) do
-    case read_failure_from(directory_of(handle), offset) do
-      # A reply of `{:delay, ms, reply}` answers after `ms`, which makes a caller with a shorter bound give up.
-      {:ok, {:delay, ms, reply}} ->
-        Process.sleep(ms)
-        reply
+  def read(handle, offset, max_records),
+    do: intercept_read(handle, offset, fn -> ElixirStore.read(handle, offset, max_records) end)
 
-      {:ok, reply} ->
-        reply
+  @impl true
+  def read_frames(handle, offset, to_offset, max_bytes),
+    do: intercept_read(handle, offset, fn -> ElixirStore.read_frames(handle, offset, to_offset, max_bytes) end)
 
-      :none ->
-        intercept(directory_of(handle), :read, fn -> ElixirStore.read(handle, offset, max_records) end)
-    end
-  end
+  @impl true
+  def read_batches(handle, offset, max_records, limits),
+    do: intercept_read(handle, offset, fn -> ElixirStore.read_batches(handle, offset, max_records, limits) end)
 
   @impl true
   def seal(handle), do: intercept(directory_of(handle), :seal, fn -> ElixirStore.seal(handle) end)
@@ -182,6 +182,10 @@ defmodule Malachi.Test.FaultySegmentStore do
     do: intercept(directory, :verify, fn -> ElixirStore.verify(directory, segment_id, opts) end)
 
   @impl true
+  def measure(directory, segment_id, opts),
+    do: intercept(directory, :measure, fn -> ElixirStore.measure(directory, segment_id, opts) end)
+
+  @impl true
   def rebuild_index(directory, segment_id, opts),
     do: intercept(directory, :rebuild_index, fn -> ElixirStore.rebuild_index(directory, segment_id, opts) end)
 
@@ -193,6 +197,9 @@ defmodule Malachi.Test.FaultySegmentStore do
 
   @impl true
   def logical_hash(handle), do: ElixirStore.logical_hash(handle)
+
+  @impl true
+  def expiry(handle), do: ElixirStore.expiry(handle)
 
   @impl true
   def stored_bytes(handle), do: ElixirStore.stored_bytes(handle)
@@ -225,8 +232,31 @@ defmodule Malachi.Test.FaultySegmentStore do
     bump(directory, operation)
 
     case rule_for(directory, operation) do
-      {:ok, reply} -> reply
-      :none -> run.()
+      # `{:delay, ms, :run}` runs the operation after `ms`, which keeps the caller inside it that long.
+      {:ok, {:delay, ms, :run}} ->
+        Process.sleep(ms)
+        run.()
+
+      {:ok, reply} ->
+        reply
+
+      :none ->
+        run.()
+    end
+  end
+
+  defp intercept_read(handle, offset, run) do
+    case read_failure_from(directory_of(handle), offset) do
+      # A reply of `{:delay, ms, reply}` answers after `ms`, which makes a caller with a shorter bound give up.
+      {:ok, {:delay, ms, reply}} ->
+        Process.sleep(ms)
+        reply
+
+      {:ok, reply} ->
+        reply
+
+      :none ->
+        intercept(directory_of(handle), :read, run)
     end
   end
 

@@ -29,6 +29,7 @@ what the broker runs, which is off above RF 1 whatever the setting says.
 |---|---|---|---|---|
 | `docker-cluster.sh` | each node's 1g tmpfs | no | off | on at RF 1, off at RF 3 |
 | `docker-cluster.sh` with `REAL_DISK=1` | each node's named volume | yes | 64MB | on at RF 1, off at RF 3 |
+| `verbatim-replication-ab.sh` | each node's 1g tmpfs for produce, its named volume for the backfill | backfill only | off; 64MB for the backfill | off (RF 3) |
 | `docker-compare.sh`, `docker-pipeline.sh`, `docker-shards.sh` (`docker-compose.bench.yml`) | the node's 1g tmpfs | no | off | on |
 | `docker-ratelimit.sh` | each node's 1g tmpfs | no | off | on (RF 1 by default) |
 | `docker-scrub.sh` | each node's named volume | yes | off | on (RF 1 by default) |
@@ -53,12 +54,13 @@ REAL_DISK=1 OUT=results/docker-cluster.jsonl benchmark/docker-cluster.sh   # the
 
 - **Real disk.** `REAL_DISK=1` puts each node's data on its named volume, with preallocation at the
   production 64MB. A case fails unless the volume is a real filesystem (not tmpfs) and the preallocated
-  bytes are on it afterward, because the store quietly falls back to an unpreallocated segment when
+  room is on it afterward (one 4MB step per segment copy, and that many segments still ending in
+  unwritten zeros), because the store quietly falls back to an unpreallocated segment when
   preallocation fails. A case whose host disk cannot hold TOPICS x RF x 64MB (plus a 1GB margin) is
   refused before it runs.
 - **Segment creation stays out of the window.** Every topic's segment is created during setup
-  (`--prepopulate`, one batch per topic), in both modes, so the 64MB preallocation (about 249ms, see
-  below) is not paid inside the warmup or the measured window.
+  (`--prepopulate`, one batch per topic), in both modes, so the first step of its preallocation is not
+  paid inside the warmup or the measured window. The steps after it are, as they are in production.
 - **RF 3 is the case most likely to struggle.** Group commit is off there and every batch waits on a
   quorum fsync, which is free on tmpfs and paid in full on a disk. Generator errors are reported as a
   lower number (`err=N`), not as a failure. A generator that runs past `CASE_TIMEOUT` (300s) is killed
@@ -93,6 +95,64 @@ effect lands on one mode every time, on a 4-core runner (servers on cores 1-3, t
 between the modes is claimed only when their min to max ranges do not overlap, and never from a single
 run of either mode; the job summary states which, for rec/s, request p99, and the servers' flush p50
 and p99, and lists any measured case that has no flush latency with the reason.
+
+### dist-buffer.sh
+
+Chooses the default of `MALACHI_DIST_BUF_BUSY_LIMIT_KB`, through `docker-cluster.sh` at RF 3 on a real disk
+with TLS distribution. Every case is a fresh cluster. In `SCENARIO=select`, the default, each one acknowledges one
+million 256-byte records after the warmup (`RECORDS`), and a case that does not reach them within `DUR` fails.
+`SCENARIO=stalled` measures a fixed window instead, and takes neither.
+
+- **Arms.** `A` and `A2` both run 1 MB, so their distance is what the runner does on its own; `8m`, `32m`
+  and `128m`; and `base`, the server of the commit the branch departs from, at 1 MB. The order moves one
+  place per repetition.
+- **The rule** is at the top of `benchmark/dist-buffer-summary.jq` and was written before the first run:
+  the smallest size whose range clears both 1 MB arms, in rec/s or in p99, without being clear of either
+  for the worse in the other, unless a larger size clears them the same way and beats it too. Without one the
+  default is 1 MB, and the summary says whether the load reached the limit at all: from the senders the VM
+  suspended on the 1 MB arms, and from the pushes replication refused when the server counts them.
+- **What is read on each node** (`DIST_PROBE=1`): the limit its VM applies, checked before the load; the
+  processes the VM suspended during the window, counted on a trace session of its own so the node's
+  system monitor is left alone; the pushes replication had refused, on a server that counts them; and the VM's
+  resident memory when the
+  window opened and at its peak. Resident memory does not count page cache, which the container's own
+  figure does.
+- **`SCENARIO=stalled`** freezes node 3 for 40 seconds of a 55-second window at the limit in force, beside
+  runs without the freeze, and reports the memory the two other nodes grew by. It runs at RF 3 only, and its
+  disk check counts the two other nodes alone: the cluster seals the segments node 3 led and opens their
+  successors elsewhere, so node 3 may hold no copy with room left.
+
+```bash
+gh workflow run benchmark.yml --ref <branch> -f dist_buffer=select -f dist_buffer_base=<target branch>
+gh workflow run benchmark.yml --ref <branch> -f dist_buffer=stalled
+```
+
+### verbatim-replication-ab.sh
+
+What the `verbatim_replication` cluster flag changes (see `docs/ARCHITECTURE.md`, "Records or frames"), against the
+release it goes into:
+
+```bash
+benchmark/verbatim-replication-ab.sh <baseline checkout> <output directory>
+```
+
+- **Produce, RF 3, four arms**: the baseline, the baseline again, this checkout with the flag off, and with it on.
+  Each runs both segment formats through `docker-cluster.sh` in every repetition (5 by default), the order of the
+  arms rotating. Data is on tmpfs, so CPU and network decide rather than the fsync. All arms share one load
+  generator image and wait the same time before it starts (`SETTLE_S`); the flag-on arm fails its case unless all
+  three nodes see the flag by then. The payload is `json` only: nothing on this path compresses, so `random` values
+  of the same size would be the same number of bytes.
+- **One push, in bytes**: the external size of the message a primary sends a follower for a batch of 100 records,
+  as records and as frames, taken from a real push.
+- **Backfill, on a real disk** (`verbatim-backfill.sh`, which also runs alone): a 64MB segment copied to a replica
+  as records, as records again, and as frames, with 256 byte and 1 KiB values. The target syncs once per round
+  trip, and a frame copy moves at most 256 KiB per trip where a record copy moves 1000 records, so the number of
+  trips differs with the record size.
+
+The rule was fixed before the first run: a difference is claimed only when the ranges of two arms do not overlap
+and their medians are further apart than those of the two arms that run the same code. It runs on request, as the
+`verbatim_replication_ab` input of the `Performance Benchmarks` workflow, with `baseline_ref` naming the release
+branch.
 
 ## Mechanism investigations
 
@@ -435,10 +495,60 @@ quarter of the bytes and flushes in a quarter of the time at a thousand. Every p
 zstd one at a thousand records stayed inside its noise floor. These are per-flush costs on one segment; the
 end-to-end comparison through the cluster, where the single-process loops are, is #208's to publish.
 
+### `batch_format_ab.sh`
+
+What the `batch_format` cluster flag changes on one node, end to end: this checkout with the flag off and on, against a
+baseline checkout from before it. Every run is one point of `scripts/loadtest-ceiling.sh` (Elixir generator, 128
+connections, 15 s after 3 s of warmup) against a server booted for it alone, and the order of the arms rotates. A
+difference is claimed only when the ranges of two arms do not overlap **and** their medians are further apart than two
+sets of runs of the same code; more than 5% between those two leaves every comparison held to them inconclusive.
+In CI it is the `batch_format` choice of the `record_scan_ab` input of the benchmark workflow.
+
+```
+benchmark/batch_format_ab.sh <baseline checkout> <output directory>
+```
+
+Measured on 2026-12-24 on a GitHub hosted runner (4 cores: three for the server, one for the generator), replication
+factor 1, 7 runs per arm, medians with the range in parentheses:
+
+| arm | records per request | rec/s | p50 ms | p99 ms |
+| --- | --- | --- | --- | --- |
+| baseline | 10 | 45865 (43374 to 47005) | 25.27 | 52.77 |
+| baseline, again | 10 | 45684 (44777 to 47481) | 25.27 | 52.77 |
+| flag off | 10 | 44703 (41236 to 47558) | 25.27 | 52.77 |
+| baseline, in batches | 10 | 45684 (23231 to 50313) | 25.27 | 55.11 |
+| flag on | 10 | 47543 (43031 to 50590) | 24.20 | 52.77 |
+| flag off | 1 | 5530 (4761 to 5835) | 22.19 | 38.97 |
+| flag off, again | 1 | 5378 (5139 to 5426) | 22.19 | 42.49 |
+| flag on | 1 | 5295 (3688 to 5666) | 23.17 | 37.32 |
+
+No difference is claimed in any comparison: not between the baseline and the flag off, not between the two ways of
+asking for batches, and not between the two formats at 1 or 10 records per request. The medians of the same code moved
+by 0.4% at 10 records and 2.7% at 1, but single runs of one arm spread by about 8% and more, so what this rules out is a
+large effect, not a small one. One run of the baseline in batches fell to half the rate of its others.
+
+### `record_scan_ab.sh` / `record_scan_ab.exs`
+
+A paired A/B of what reading the cluster costs the node that serves it: record searches, the consumer group lag and
+the web console, each against the same node with nobody asking, and the release's own code against the branch with
+nobody connected. The cases and the limit each was given before any number existed are at the top of
+`record_scan_ab.exs`. The `console` case holds 8 tabs open (live stream, topics, a topic's
+segments, consumer groups, signals, and `/ready` every second) over 4000 sealed segments and 100 groups, and fails when produce, consume or segment flushes
+get more than 5% slower. One node only: it does not measure the calls between the nodes of a cluster. Only a Linux run
+counts; in CI it is the `record_scan_ab` input of the benchmark workflow (`all`, `group_lag`,
+`console`, which also runs `routes`, the publish quotas of `quota` and the header's checks of `serving`, `console_parts`, which runs the streams, the lists, the groups in view and `/ready` of those tabs apart, each
+on a runner of its own, to tell which one a cost comes from, or `console_50k`, the same tabs over 50,000 segments, with
+what the console's mirror of the metadata asks of the broker timed against a copy of all of it). `AB_SEGMENTS` sets the
+number of segments.
+
+```bash
+AB_CASES="routes console" benchmark/record_scan_ab.sh /path/to/baseline-checkout . /tmp/record-scan-ab
+```
+
 ### `dashboard_security_benchmark.exs`
 
 Measures the overhead that authentication, security headers, and audit logging add
-to the dashboard HTTP endpoints (`/login`, `/metrics`, `/stream`). Acceptance
+to the HTTP endpoints (`/`, `/token`, `/metrics`, `/api/v1/stream`). Acceptance
 criterion: under 25% latency increase. Requires a running server.
 
 ```bash
@@ -480,6 +590,46 @@ what this measures. Only a Linux run counts.
 AB_REPS=5 benchmark/integrity_probe_ab.sh /path/to/main-checkout . /tmp/integrity-probe-ab
 ```
 
+### `heal_pass_ab.sh` / `heal_pass_ab.exs`
+
+A paired A/B of a heal pass that finds nothing to do, the branch tree against a baseline tree, with an A-A
+control and arms interleaved by run, at 1,000 and 10,000 active segments on three replication servers in one
+VM. It reports the wall clock of a pass and the longest a call queued at a replica waited during one, which is
+what a produce queued there waits, with every log open and with none open (a node that has just restarted).
+Up to 250% slower than the baseline is allowed, fixed before any run: asking the followers which segments are
+fenced is three times the work of asking the primaries. Needs `ulimit -n` above three times the largest size.
+Only a Linux run counts; in CI it is the `heal_pass` choice of the benchmark workflow's `record_scan_ab` input.
+
+```bash
+AB_REPS=7 benchmark/heal_pass_ab.sh /path/to/baseline-checkout . /tmp/heal-pass-ab
+```
+
+### `serve_batches_ab.sh` / `serve_batches_ab.exs`
+
+A paired A/B of what serving consumers costs a broker, the branch tree against a baseline tree, each with its own server
+and its own client in processes and CPUs apart, with an A-A control and arms interleaved by run. One and five consumers
+read sealed history, or the live edge, in both segment formats, while a producer writes at a fixed rate. It reports the
+time and the broker's CPU per 1,000 records, the p99 of produce and of delivery, the bytes sent and the broker's peak
+memory; the cases, the measures and what they cannot say are at the top of the `.exs`. Needs four CPUs. Only a Linux run
+counts; in CI it is the `serve_batches` choice of the benchmark workflow's `record_scan_ab` input, a runner per case.
+
+```bash
+AB_REPS=15 AB_CASES=hist_batch_c5 benchmark/serve_batches_ab.sh /path/to/baseline-checkout . /tmp/serve-batches-ab
+```
+
+### `ttl_ab.sh` / `ttl_ab.exs`
+
+A paired A/B of what per-message TTL costs, the branch tree against a baseline from before it, with an A-A control
+and arms interleaved by run, in both segment formats: appends, consume reads (a split range's share of its ancestor
+included) and the recovery of a log, on records without TTL, where no regression is allowed, and on records with it,
+where up to 100% is, fixed before any run. Point `AB_DIR` at memory, so an fsync does not hide what the code costs.
+Only a Linux run counts; in CI it is the `ttl` choice of the benchmark workflow's `record_scan_ab` input, which also runs
+`read_consume_ab.sh` and `restart_recovery_ab.sh` against the same baseline.
+
+```bash
+AB_REPS=10 AB_DIR=/dev/shm/ttl-ab benchmark/ttl_ab.sh /path/to/baseline-checkout . /tmp/ttl-ab
+```
+
 ### `restart_recovery_ab.sh` / `restart_recovery_ab.exs`
 
 A paired A/B of what learning where the active ranges end costs a node (issue #283), the branch tree
@@ -502,7 +652,7 @@ AB_CELLS="restart:100:67108864:volume:10 burst:12:67108864:volume:10" \
 
 A paired A/B of how long a node's broker loop keeps a client waiting while one peer is frozen (issue
 #283, Part 2). One sample is a fresh three-node cluster (`loop_stall_cluster.sh`, through
-`scripts/chaos_lib.sh`): single-range topics are seeded, node 1's `GET /ready` is sampled every 20ms
+`scripts/chaos_lib.sh`): single-range topics are seeded, node 1's `GET /topic` is sampled every 20ms
 (`support/ready_probe.exs`), and node 3 is frozen with `docker pause` for 40s, under the distribution
 tick. The frozen window's latencies are judged by `support/paired_stats.exs`. It brings a cluster up,
 so it is serial with every chaos drill: check `docker ps` first.

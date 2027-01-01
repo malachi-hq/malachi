@@ -1,0 +1,22 @@
+# Override for scripts/docker-grow-chaos.sh: node 1 starts as a single node and is later configured with the other
+# two, as an operator growing a single node into a cluster would. Nodes 2 and 3 keep the three-node list of the base
+# file from their first start.
+#
+# GROW_NODES_1 is the node list node 1 runs with: itself alone, or all three. GROW_RESTART_1 lets the drill read the
+# first exit of a boot that must be refused, which `on-failure` would restart forever.
+#
+#   docker compose -f docker-compose.cluster.yml -f docker-compose.grow.yml up malachi1
+#
+# MALACHI_HEAL_MAX_SEGMENTS_PER_PASS reaches every node, so the drill can set the cap below what it seals.
+services:
+  malachi1:
+    restart: ${GROW_RESTART_1:-on-failure}
+    environment:
+      MALACHI_LOG_NODES: ${GROW_NODES_1:?set by scripts/docker-grow-chaos.sh}
+      MALACHI_HEAL_MAX_SEGMENTS_PER_PASS: ${MALACHI_HEAL_MAX_SEGMENTS_PER_PASS:-128}
+  malachi2:
+    environment:
+      MALACHI_HEAL_MAX_SEGMENTS_PER_PASS: ${MALACHI_HEAL_MAX_SEGMENTS_PER_PASS:-128}
+  malachi3:
+    environment:
+      MALACHI_HEAL_MAX_SEGMENTS_PER_PASS: ${MALACHI_HEAL_MAX_SEGMENTS_PER_PASS:-128}

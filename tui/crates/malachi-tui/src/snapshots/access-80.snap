@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  9 Access                                  ● live  ana (admin)
+ [Users]  Grants   Sessions   Lockouts
+┌ Users ──────────────────────────────────────────────────────────────────── 2 ┐
+│   User     Console role  Wire permissions  Grants  Created                   │
+│ ▸ ana      admin         admin                  0  2026-12-01T09:00:00Z      │
+│   billing  -             consume                1  2026-12-02T09:00:00Z      │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  [ ] view  / filter  s sort  p pause  : command  ? help  q quit
+ read 2 s ago                                                2/3 nodes answered

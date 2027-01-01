@@ -1,3 +1,71 @@
+# The web console's bundle. Its output is the same on every platform, so it is built once, on the builder's own.
+# Nothing of Node reaches the image: only the files under dist do.
+FROM --platform=$BUILDPLATFORM node:22.24.0-alpine3.25@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS console
+
+WORKDIR /console
+
+COPY assets/package.json assets/package-lock.json assets/.npmrc ./
+RUN npm ci --no-audit --no-fund
+
+COPY assets ./
+RUN npm run build
+
+# The terminal interface, one static binary. It is compiled on the builder's own platform for the image's, so neither
+# architecture is built under emulation. The toolchain is the one tui/rust-toolchain.toml names.
+FROM --platform=$BUILDPLATFORM rust:1.101.0-alpine3.25@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS tui
+
+RUN apk add --no-cache clang23 lld23 llvm23 musl-dev
+ENV PATH="${PATH}:/usr/lib/llvm23/bin"
+
+# Writes the list of crates into the binary, where image scanners read it.
+COPY tui/tools.sha256 /tools/
+RUN set -eu; cd /tools; \
+    grep "/cargo-auditable-$(apk --print-arch)-" tools.sha256 | { read -r digest url; \
+      wget -q -O archive "$url"; \
+      echo "$digest  archive" | sha256sum -c -; }; \
+    tar -xf archive; \
+    find . -type f -name cargo-auditable -exec mv {} /usr/local/bin/ \;; \
+    rm -rf /tools
+
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-musl ;; \
+      arm64) target=aarch64-unknown-linux-musl ;; \
+      *) echo "malachi-tui is not built for '$TARGETARCH'" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "$target"; \
+    echo "$target" > /target
+
+WORKDIR /src/tui
+
+# The crates it depends on, from the manifests alone and around empty sources, so a change to a screen or a text
+# compiles only this project's own.
+COPY tui/Cargo.toml tui/Cargo.lock ./
+COPY tui/.cargo .cargo
+COPY tui/crates/malachi-client/Cargo.toml crates/malachi-client/
+COPY tui/crates/malachi-tui-core/Cargo.toml crates/malachi-tui-core/
+COPY tui/crates/malachi-tui/Cargo.toml crates/malachi-tui/
+RUN set -eu; \
+    mkdir crates/malachi-client/src crates/malachi-tui-core/src crates/malachi-tui/src; \
+    touch crates/malachi-client/src/lib.rs crates/malachi-tui-core/src/lib.rs; \
+    echo 'fn main() {}' > crates/malachi-tui/src/main.rs; \
+    cargo auditable build --release --locked --package malachi-tui --target "$(cat /target)"
+
+COPY tui/licenses.sh ./
+RUN ./licenses.sh "$(cat /target)" > /THIRD-PARTY-LICENSES.txt
+
+# What the sources read at compile time: the keys and the texts are the web console's.
+COPY assets/src/keymap.json /src/assets/src/
+COPY assets/src/generated/i18n /src/assets/src/generated/i18n
+COPY tui/crates crates
+ARG APP_VERSION
+# cargo compares times, and a copied file may be older than the empty one it replaces.
+RUN find crates -name '*.rs' -exec touch {} + && \
+    MALACHI_TUI_VERSION="$APP_VERSION" \
+      cargo auditable build --release --locked --package malachi-tui --target "$(cat /target)" && \
+    mv "target/$(cat /target)/release/malachi-tui" /malachi-tui
+
 FROM elixir:1.19-otp-28-alpine@sha256:ae6fe457b11a76dfe8cb182d4414002352ba7371b1d45dfc6ddd56b1fc55ad4b AS builder
 
 WORKDIR /app
@@ -29,8 +97,10 @@ COPY priv/static priv/static
 # The release bakes a cookie into releases/COOKIE when it is built without one: every container of the published image
 # would share it, and anyone who pulls the image could read it. The image ships none; rel/env.sh.eex gives a single
 # node a random one per start, and a clustered node refuses to start without its own RELEASE_COOKIE.
-RUN mix compile && \
-    mix release && \
+# The console comes after the compile, so a change to it alone does not compile the broker again.
+RUN mix compile
+COPY --from=console /console/dist priv/static/console
+RUN mix release && \
     rm _build/prod/rel/malachi/releases/COOKIE
 
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runner
@@ -95,6 +165,10 @@ RUN addgroup -g 1000 malachi && \
 RUN mkdir -p /app/data && \
     chown -R malachi:malachi /app/data
 
+# The terminal interface: `docker exec -it <container> malachi-tui http://127.0.0.1:4041`.
+COPY --from=tui /malachi-tui /usr/local/bin/malachi-tui
+COPY --from=tui /THIRD-PARTY-LICENSES.txt /usr/share/licenses/malachi-tui/THIRD-PARTY-LICENSES.txt
+
 COPY --from=builder --chown=malachi:malachi /app/_build/prod/rel/malachi ./
 
 USER malachi
@@ -108,17 +182,20 @@ ENV MALACHI_LOCALE=en_US
 # MALACHI_AUDIT_LOG_OUTPUT=both (or file) with MALACHI_AUDIT_LOG_FILE under it to keep a file as well.
 ENV MALACHI_AUDIT_LOG_OUTPUT=stdout
 
-# 4040 is the wire protocol, 4041 the dashboard (health, metrics) and 4042 the operator console.
-EXPOSE 4040 4041 4042
+# 4040 is the wire protocol and 4041 everything the node serves over HTTP: the operator console, its API, health and
+# metrics.
+EXPOSE 4040 4041
 
 # Uses busybox wget (already in the image) instead of curl, so the image does not ship the curl
 # package and its CVEs just for a liveness probe. -q silences output, -O /dev/null discards the body, and a
 # non-2xx response or a refused connection makes wget exit non-zero, which marks the container unhealthy.
-# 127.0.0.1 rather than localhost: inside the container localhost resolves to ::1 first, and the dashboard
-# listens on IPv4 only, so probing localhost is refused while the node serves fine (#282).
+# 127.0.0.1 rather than localhost: inside the container localhost resolves to ::1 first, and the endpoint
+# listens on IPv4 only, so probing localhost is refused while the node serves fine.
+# HTTP first, then HTTPS, which is what the port serves on a node with TLS (MALACHI_DASHBOARD_TLS). The certificate
+# names the host clients use and not 127.0.0.1, so it is not checked: the probe sends nothing, to this container only.
 # scripts/docker-image-health-check.sh holds CI to this probe.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:4041/health || exit 1
+  CMD wget -q -O /dev/null http://127.0.0.1:4041/health || wget -q --no-check-certificate -O /dev/null https://127.0.0.1:4041/health || exit 1
 
 # Security hardening recommendations:
 #   docker run --security-opt=no-new-privileges:true \

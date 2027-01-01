@@ -4,6 +4,18 @@ import Config
 # that is not the whole value of a number stops the node at boot. See `Malachi.Config.integer/3` for why
 # a lenient parse is worse than either, and why this is not the rule `Malachi.Config.checked/4` follows.
 parse_int = fn var, default -> Malachi.Config.integer(var, System.get_env(var), default) end
+
+# At most 256 MiB, the ceiling a stored batch frame is judged by (Malachi.Log.BatchFrame.max_stored_inflated/0):
+# a larger setting would accept batches the disk would then read as damage. Lowering it later is safe.
+max_inflated_batch_bytes =
+  case parse_int.("MALACHI_MAX_INFLATED_BATCH_BYTES", 16_777_216) do
+    bytes when bytes <= 268_435_456 ->
+      bytes
+
+    bytes ->
+      raise "MALACHI_MAX_INFLATED_BATCH_BYTES #{bytes} is above 268435456 (256 MiB), the most a stored batch may hold"
+  end
+
 parse_float = fn var, default -> Malachi.Config.float(var, System.get_env(var), default) end
 
 # Helper function to parse TLS versions from comma-separated string
@@ -81,6 +93,13 @@ log_nodes =
   |> String.split(",", trim: true)
   |> Enum.map(&String.to_atom(String.trim(&1)))
 
+# The storage format of new segments is a cluster flag, not a setting of one node. A deployment that still asks for
+# batch segments here stops at boot rather than quietly going back to record ones.
+if System.get_env("MALACHI_SEGMENT_FORMAT") == "batch" do
+  raise "MALACHI_SEGMENT_FORMAT is no longer read. Unset it, start the cluster, and switch the batch format on " <>
+          "for every node with: mix malachi.flag enable batch_format"
+end
+
 # Data-plane shards, read once because it also decides whether there is a control plane cluster at all
 # (Malachi.Config.log_cluster/2): more than one shard is the in-memory measurement mode.
 data_shards = parse_int.("MALACHI_DATA_SHARDS", 1)
@@ -107,6 +126,8 @@ config :malachi,
   max_auth_frame_size: parse_int.("MALACHI_MAX_AUTH_FRAME_SIZE", 65_536),
   enable_tls: enable_tls,
   require_tls: require_tls,
+  # The console's port follows the node's TLS, with the same certificate (Malachi.Config.dashboard_tls/2).
+  dashboard_tls: Malachi.Config.dashboard_tls(System.get_env("MALACHI_DASHBOARD_TLS"), enable_tls),
   tls_certfile: System.get_env("MALACHI_TLS_CERTFILE"),
   tls_keyfile: System.get_env("MALACHI_TLS_KEYFILE"),
   tls_cacertfile: System.get_env("MALACHI_TLS_CACERTFILE"),
@@ -146,7 +167,7 @@ config :malachi,
   cluster_topology: %{
     strategy: cluster_strategy,
     gossip_port: parse_int.("MALACHI_CLUSTER_GOSSIP_PORT", 45_892),
-    gossip_secret: System.get_env("MALACHI_CLUSTER_GOSSIP_SECRET"),
+    gossip_secret: Malachi.Config.secret!("MALACHI_CLUSTER_GOSSIP_SECRET"),
     gossip_multicast_addr: System.get_env("MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR"),
     kubernetes_selector: System.get_env("MALACHI_CLUSTER_KUBERNETES_SELECTOR"),
     kubernetes_node_basename: System.get_env("MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME"),
@@ -193,6 +214,35 @@ config :malachi,
   # per-tick count, to verify a large dataset more often.
   scrub_interval_ms: parse_int.("MALACHI_SCRUB_INTERVAL_MS", 60_000),
   scrub_segments_per_tick: parse_int.("MALACHI_SCRUB_SEGMENTS_PER_TICK", 1),
+  # Heal pacing (`Malachi.Cluster.SelfHealing.heal_sealed/4`, "Pacing"): the most under-replicated sealed segments
+  # one heal pass backfills, and the milliseconds past which a pass starts no new integrity repair or backfill. The
+  # rest is taken by the next pass, the fewest live copies first. The budget stays below the heal interval (5 s),
+  # since the failover plan runs after the heal in the same pass.
+  # A value below 1 would stop the heal, so it takes the default instead.
+  heal_max_segments_per_pass:
+    Malachi.Config.checked(
+      parse_int.("MALACHI_HEAL_MAX_SEGMENTS_PER_PASS", 128),
+      :heal_max_segments_per_pass,
+      128,
+      &(is_integer(&1) and &1 > 0)
+    ),
+  heal_pass_budget_ms:
+    Malachi.Config.checked(
+      parse_int.("MALACHI_HEAL_PASS_BUDGET_MS", 4_000),
+      :heal_pass_budget_ms,
+      4_000,
+      &(is_integer(&1) and &1 > 0)
+    ),
+  # How often each node measures the backlog of the topics whose policy sets backlog_max_bytes, so how far
+  # behind a topic's refusal (or its return to taking appends) can trail its consumer groups, on top of the
+  # metadata refresh (a second by default). With no such
+  # policy a pass is one read of this node's policy replica. The suite asks for its passes one by one.
+  backlog_interval_ms: parse_int.("MALACHI_BACKLOG_INTERVAL_MS", if(config_env() == :test, do: 3_600_000, else: 5_000)),
+  # How often the records each consumer group is behind are measured for the metrics, and how many
+  # {topic, group} pairs keep a series of their own on a node. The suite asks for its passes one by one.
+  group_lag_interval_ms:
+    parse_int.("MALACHI_GROUP_LAG_INTERVAL_MS", if(config_env() == :test, do: 3_600_000, else: 15_000)),
+  group_metrics_max_groups: parse_int.("MALACHI_GROUP_METRICS_MAX_GROUPS", 1_000),
   # Internal roll of a segment's own log: when its file reaches this many bytes or this age, the store
   # seals that file (writing the sparse-index sidecar) and opens the next one inside the same segment
   # directory. Distinct from MALACHI_SEGMENT_MAX_BYTES below, which is the broker sealing a SEGMENT in
@@ -230,16 +280,10 @@ config :malachi,
   stream_max_window_bytes: parse_int.("MALACHI_STREAM_MAX_WINDOW_BYTES", 16_777_216),
   stream_inflight_soft: parse_int.("MALACHI_STREAM_INFLIGHT_SOFT", 50_000),
   stream_inflight_hard: parse_int.("MALACHI_STREAM_INFLIGHT_HARD", 200_000),
-  # At most 256 MiB, the ceiling a stored batch frame is judged by (Malachi.Log.BatchFrame.max_stored_inflated/0):
-  # a larger setting would accept batches the disk would then read as damage. Lowering it later is safe.
-  max_inflated_batch_bytes:
-    (case parse_int.("MALACHI_MAX_INFLATED_BATCH_BYTES", 16_777_216) do
-       bytes when bytes <= 268_435_456 ->
-         bytes
-
-       bytes ->
-         raise "MALACHI_MAX_INFLATED_BATCH_BYTES #{bytes} is above 268435456 (256 MiB), the most a stored batch may hold"
-     end),
+  max_inflated_batch_bytes: max_inflated_batch_bytes,
+  # What the consumers of the node may hold at once (Malachi.ConsumeLimits): MALACHI_CONSUME_SEALED_FILES, the sealed
+  # segment files kept open, and MALACHI_CONSUME_LARGE_FRAME_BYTES, the memory of the frames above 1 MiB being read.
+  consume_limits: Malachi.ConsumeLimits.from_env(&System.get_env/1, max_inflated_batch_bytes),
   # Consumer groups (Malachi.Consumer.GroupCoordinator): how long a member may go without a heartbeat or a
   # commit before it is evicted and its ranges are handed to the others (the eviction runs on a tick of a
   # third of it, at most 10 s). A positive count below 2^32: a whole number outside that is the default,
@@ -289,20 +333,6 @@ config :malachi,
        "hard" -> :hard
        _soft_or_absent -> :soft
      end),
-  # How new segments frame their records on disk (#202): "record" (default, one frame per record) or
-  # "batch" (one frame per batch, one CRC per batch). Read only where a segment is registered, so every
-  # replica writes what the control plane recorded. For development and the chaos drills until a cluster
-  # flag replaces it (#207); not supported in production. Set it only when every node runs this release
-  # and the control plane is at machine version 10 (no MALACHI_RA_MACHINE_VERSION pin below 10): a frontend
-  # set to batch cannot register any segment under such a pin, and a broker on an older release cannot
-  # take a batch segment's replication. Anything else than record or batch stops the node at boot.
-  segment_format:
-    (case System.get_env("MALACHI_SEGMENT_FORMAT") do
-       nil -> :record
-       "record" -> :record
-       "batch" -> :batch
-       other -> raise "invalid MALACHI_SEGMENT_FORMAT #{inspect(other)} (expected record or batch)"
-     end),
   # Log retention. The coordinator always runs, so a topic's own storage policy can expire with neither
   # of these set; with both unset and no policy bound anywhere, the sweep finds nothing and segments are
   # kept forever. Set either to expire sealed segments older than an age and/or over a per-range byte
@@ -320,8 +350,9 @@ config :malachi,
   # Retention metrics. A consumer moved past data no longer stored is counted once per distinct skip: the
   # skip reporter beside each broker remembers up to MALACHI_RETENTION_SKIP_LEDGER_MAX skips (and as many
   # readers) and logs one reader at most once per MALACHI_RETENTION_SKIP_LOG_WINDOW_MS. The exported
-  # skip series name the group for at most MALACHI_RETENTION_METRICS_MAX_GROUPS topic and group pairs
-  # per node; the rest are folded into reader="other", which carries no name.
+  # skip series and the gauges of the groups a policy lists name the group for at most
+  # MALACHI_RETENTION_METRICS_MAX_GROUPS topic and group pairs per node, first come and shared between them;
+  # the rest are folded into reader="other", which carries no name.
   retention_skip_ledger_max: parse_int.("MALACHI_RETENTION_SKIP_LEDGER_MAX", 10_000),
   retention_skip_log_window_ms: parse_int.("MALACHI_RETENTION_SKIP_LOG_WINDOW_MS", 600_000),
   retention_metrics_max_groups: parse_int.("MALACHI_RETENTION_METRICS_MAX_GROUPS", 1_000),
@@ -378,6 +409,10 @@ config :malachi,
   vnode_stray_sweep_interval_ms: parse_int.("MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS", 60_000),
   vnode_stray_dir_min_age_ms: parse_int.("MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS", 600_000)
 
+positive_int = fn var, setting, default ->
+  Malachi.Config.checked(parse_int.(var, default), setting, default, &(is_integer(&1) and &1 > 0))
+end
+
 # Everything in this block is owned by config/test.exs when running tests. runtime.exs is evaluated after
 # the environment file, so setting any of it unconditionally would silently overwrite the test values,
 # which for the rate limits are deliberately permissive (integration tests make many connections), and
@@ -387,18 +422,20 @@ if config_env() != :test do
   config :malachi,
     tcp_port: String.to_integer(System.get_env("MALACHI_TCP_PORT") || "4040"),
     dashboard_port: String.to_integer(System.get_env("MALACHI_DASHBOARD_PORT") || "4041"),
-    console_port: String.to_integer(System.get_env("MALACHI_CONSOLE_PORT") || "4042"),
-    # Off starts no console listener; the dashboard and the broker are unaffected either way.
+    # Off takes away the console, its API and the browser login; the probes, the metrics and the scripts' login stay.
     console_enabled: System.get_env("MALACHI_CONSOLE_ENABLED") != "false",
     # How old a sample of costly state the console reads may be before it is taken again
     # (`Malachi.Console.Sampler`): the most each such read costs is one per interval, however many look.
-    console_sample_ms:
-      Malachi.Config.checked(
-        parse_int.("MALACHI_CONSOLE_SAMPLE_MS", 1_000),
-        :console_sample_ms,
-        1_000,
-        &(is_integer(&1) and &1 > 0)
-      ),
+    console_sample_ms: positive_int.("MALACHI_CONSOLE_SAMPLE_MS", :console_sample_ms, 1_000),
+    # What one address and one user may hold of the console's listener (`Malachi.Console.ConnectionCap`,
+    # `Malachi.Console.Stream`), and the proxies whose address stands for many clients.
+    console_max_connections_per_ip:
+      positive_int.("MALACHI_CONSOLE_MAX_CONN_PER_IP", :console_max_connections_per_ip, 128),
+    console_proxy_addresses:
+      Malachi.Config.addresses("MALACHI_CONSOLE_PROXY_ADDRESSES", System.get_env("MALACHI_CONSOLE_PROXY_ADDRESSES")),
+    console_max_streams_per_user:
+      positive_int.("MALACHI_CONSOLE_MAX_STREAMS_PER_USER", :console_max_streams_per_user, 8),
+    console_max_streams: positive_int.("MALACHI_CONSOLE_MAX_STREAMS", :console_max_streams, 256),
     # Rate limiting configuration
     auth_rate_limit: parse_int.("MALACHI_AUTH_RATE_LIMIT", 10),
     auth_rate_window_ms: parse_int.("MALACHI_AUTH_RATE_WINDOW_MS", 60_000),
@@ -472,11 +509,11 @@ config :malachi,
   # Authenticated dashboard requests, per session. 0 turns the limit off; the login bucket above has no off switch.
   dashboard_api_rate_limit: parse_int.("MALACHI_DASHBOARD_API_RATE_LIMIT", 300),
   dashboard_api_rate_window_ms: parse_int.("MALACHI_DASHBOARD_API_RATE_WINDOW_MS", 60_000),
-  # Whether the session cookie is marked Secure. Off by default because `Malachi.Dashboard` listens with
-  # `:gen_tcp.listen` and has no TLS path, so the transport it actually serves is plain HTTP, and a browser
-  # refuses to store a Secure cookie from a non-trustworthy origin. Turn it on when a TLS-terminating proxy
-  # sits in front, which is the only shape where the dashboard is reached over HTTPS. This deliberately does
-  # not read `enable_tls`: that switch describes the broker listener on another port.
+  api_token_rate_limit: parse_int.("MALACHI_API_TOKEN_RATE_LIMIT", 300),
+  api_token_rate_window_ms: parse_int.("MALACHI_API_TOKEN_RATE_WINDOW_MS", 60_000),
+  # Says that a proxy which terminates TLS stands in front of a console served in plain HTTP: the session cookie is
+  # then marked Secure and HSTS is sent, as they are by themselves when the console serves HTTPS
+  # (Malachi.HTTP.Scheme.https?/0). Never set it otherwise: a browser refuses to store a Secure cookie over HTTP.
   dashboard_secure_cookie: System.get_env("MALACHI_DASHBOARD_SECURE_COOKIE") == "true",
   # CORS configuration
   dashboard_cors_enabled: System.get_env("MALACHI_DASHBOARD_CORS_ENABLED") == "true",
@@ -485,7 +522,7 @@ config :malachi,
        nil -> ["*"]
        str -> String.split(str, ",") |> Enum.map(&String.trim/1)
      end),
-  # Security headers. Unset (or blank) means Malachi.Dashboard.SecurityHeaders.default_csp/0, the one place the
+  # Security headers. Unset (or blank) means Malachi.HTTP.SecurityHeaders.default_csp/0, the one place the
   # default policy is written.
   dashboard_csp: System.get_env("MALACHI_DASHBOARD_CSP"),
   # Header limits; see config/config.exs for what happens past each.
@@ -499,11 +536,8 @@ config :malachi,
        nil -> true
      end),
   hsts_max_age: parse_int.("MALACHI_HSTS_MAX_AGE", 31_536_000),
-  hsts_include_subdomains:
-    (case System.get_env("MALACHI_HSTS_INCLUDE_SUBDOMAINS") do
-       "false" -> false
-       _ -> true
-     end),
+  # Off by default: it would commit every subdomain of the node's name to HTTPS, which is not the node's to decide.
+  hsts_include_subdomains: System.get_env("MALACHI_HSTS_INCLUDE_SUBDOMAINS") == "true",
   # Audit logging configuration
   audit_log_output:
     (case System.get_env("MALACHI_AUDIT_LOG_OUTPUT") do
@@ -523,14 +557,16 @@ config :malachi,
 # BREAKING CHANGE: Production requires explicit password configuration
 # Default passwords removed for security
 
-default_users_env = System.get_env("MALACHI_DEFAULT_USERS")
+# Each of these secrets can come from a file instead, named by the same variable with _FILE at the end
+# (Malachi.Config.fetch_secret/3).
+default_users_env = Malachi.Config.secret!("MALACHI_DEFAULT_USERS")
 disable_default_users = System.get_env("MALACHI_DISABLE_DEFAULT_USERS") == "true"
 
-# Per-user passwords from individual env vars (work in any environment, including prod).
-admin_pass = System.get_env("MALACHI_ADMIN_PASS")
-producer_pass = System.get_env("MALACHI_PRODUCER_PASS")
-consumer_pass = System.get_env("MALACHI_CONSUMER_PASS")
-app_pass = System.get_env("MALACHI_APP_PASS")
+# Per-user passwords, one variable each (work in any environment, including prod).
+admin_pass = Malachi.Config.secret!("MALACHI_ADMIN_PASS")
+producer_pass = Malachi.Config.secret!("MALACHI_PRODUCER_PASS")
+consumer_pass = Malachi.Config.secret!("MALACHI_CONSUMER_PASS")
+app_pass = Malachi.Config.secret!("MALACHI_APP_PASS")
 # The standard users whose password is set explicitly (a nil password is skipped). Producer/consumer/app
 # are optional; the admin is *generated* (see `generate_admin` below) when it has no explicit password.
 explicit_standard_users =
@@ -580,6 +616,8 @@ config :malachi,
   # sit alongside this one and was the only variant the README documented, but nothing ever read it, so
   # setting it silently left the TTL at the default. It is gone; this is the knob.
   session_timeout_seconds: parse_int.("MALACHI_SESSION_TIMEOUT_SEC", 3600),
+  # How long this node may be without the majority of the user store before it stops admitting anyone. 0: never.
+  isolated_node_cutoff_ms: parse_int.("MALACHI_ISOLATED_NODE_CUTOFF_MS", 0),
   session_ip_binding: System.get_env("MALACHI_SESSION_IP_BINDING") != "false",
   session_ua_binding: System.get_env("MALACHI_SESSION_UA_BINDING") == "true",
 
@@ -599,6 +637,14 @@ config :malachi,
          |> Enum.map(&String.trim/1)
          |> Enum.reject(&(&1 == ""))
      end)
+
+# ============================================================
+# Record search (Malachi.RecordScan.Limits)
+# ============================================================
+# What a record search on the console may cost a node: MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC,
+# _READERS, _SEARCHES, _SEARCHES_PER_USER, _RECORD_READS, _RECORD_READS_PER_USER, _REQUEST_BYTES and
+# _REQUEST_MS. Each is a positive whole number; anything else stops the node at boot.
+config :malachi, record_scan: Malachi.RecordScan.Limits.from_env(&System.get_env/1)
 
 # ============================================================
 # Atom & Memory Monitoring Configuration

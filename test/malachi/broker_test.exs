@@ -8,7 +8,9 @@ defmodule Malachi.BrokerTest do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Placement
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.SegmentRoll
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Keyspace
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -147,6 +149,35 @@ defmodule Malachi.BrokerTest do
   # across nodes can drop a middle segment while its neighbours survive, and `delete_segment/2` is
   # exposed to operators. Shared by the read, consume and history tests rather than rebuilt in each,
   # so a change to how segments roll is edited once.
+  # A topic whose root holds one single-copy segment of `produced` records, sealed at `length` offsets with
+  # `lost` declared lost, as the heal pass seals a copy whose tail rotted.
+  defp sealed_with_lost(store, length, lost, produced \\ nil) do
+    {broker, root_id} = broker_with_topic()
+    produced = produced || length
+
+    broker =
+      produce_durable(broker, store, "events", for(i <- 0..(produced - 1), do: record("v#{i}", "k#{i}")))
+
+    {broker, :ok} = Broker.apply_heal_reply(broker, [{:seal_segment, {root_id, 0}, length, 1, 1, 9, lost}])
+    {broker, root_id}
+  end
+
+  # What a copy whose seal declared `lost` serves: a read stops where a lost stretch starts, and one that starts
+  # inside it starts past it.
+  defp holed_read_fun(store, lost) do
+    lost? = fn offset -> Enum.any?(lost, fn {from, count, _bound} -> offset >= from and offset < from + count end) end
+
+    fn ref, segment, offset, max ->
+      case FakeSegmentStore.read(store, ref, segment, offset, max) do
+        {:ok, records} ->
+          {:ok, records |> Enum.drop_while(&lost?.(&1.offset)) |> Enum.take_while(&(not lost?.(&1.offset)))}
+
+        other ->
+          other
+      end
+    end
+  end
+
   defp range_with_hole(store) do
     # Measured from the record shape produced here, so each record fills a segment and rolls the next:
     # a threshold taken from a larger record would quietly never be crossed.
@@ -164,6 +195,284 @@ defmodule Malachi.BrokerTest do
     assert Enum.map(segments(broker, root_id), & &1.start_offset) == [0, 2, 3]
 
     {broker, root_id}
+  end
+
+  describe "read_source/5 and read_source_before/5 (one physical range, for a record search)" do
+    defp source(broker, range_id, offset, max, read_fun),
+      do: Broker.read_source(ReadView.new(broker, [range_id]), range_id, offset, max, read_fun)
+
+    defp source_before(broker, range_id, before, max, read_fun),
+      do: Broker.read_source_before(ReadView.new(broker, [range_id]), range_id, before, max, read_fun)
+
+    defp offsets(%{records: records}), do: Enum.map(records, & &1.offset)
+
+    # A range of segments two records long: [0, 2), [2, 4) and so on, the last one active.
+    defp small_segments(store, count) do
+      one_record = Record.encoded_size(record("v0", "k0"))
+      {broker, root_id} = broker_with_topic("events", 4, segment_max_bytes: 2 * one_record)
+      # One record at a time: a batch lands in one segment whatever its size, and a roll comes after it.
+      broker =
+        Enum.reduce(0..(count - 1), broker, fn index, broker ->
+          {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v#{index}", "k#{index}")])
+          broker
+        end)
+
+      {broker, root_id}
+    end
+
+    test "reads an active range forwards page by page, within one segment, and is caught up at its end", %{store: store} do
+      {broker, root_id} = small_segments(store, 5)
+
+      assert {:ok, %{next: 2, status: :more, skips: []} = first} = source(broker, root_id, 0, 10, read_fun(store))
+      assert offsets(first) == [0, 1]
+      assert {:ok, %{next: 3, status: :more} = page} = source(broker, root_id, 2, 1, read_fun(store))
+      assert offsets(page) == [2]
+      assert {:ok, %{next: 5, status: :caught_up} = last} = source(broker, root_id, 4, 10, read_fun(store))
+      assert offsets(last) == [4]
+      assert {:ok, %{records: [], next: 5, status: :caught_up}} = source(broker, root_id, 5, 10, read_fun(store))
+    end
+
+    test "a retired range ends at its sealed end, with or without records", %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+
+      assert {:ok, %{next: 3, status: :end} = page} = source(broker, root_id, 2, 10, read_fun(store))
+      assert offsets(page) == [2]
+      assert {:ok, %{records: [], next: 3, status: :end}} = source(broker, root_id, 3, 10, read_fun(store))
+    end
+
+    test "a scan view ends a retired range where it was sealed, though this frontend's end for it lags",
+         %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+      # a node that learned of the split from a reconcile, before its probe pass moved its end
+      broker = %{broker | offsets: Map.put(broker.offsets, root_id, 1)}
+
+      {:ok, view} = Broker.scan_view(broker, "events")
+      assert ReadView.fetch_end(view, root_id) == {:ok, 3}
+
+      assert {:ok, %{next: 2, status: :more, skips: []} = page} =
+               Broker.read_source(view, root_id, 1, 10, read_fun(store))
+
+      assert offsets(page) == [1]
+
+      assert {:ok, %{next: 3, status: :end, skips: []} = page} =
+               Broker.read_source(view, root_id, 2, 10, read_fun(store))
+
+      assert offsets(page) == [2]
+    end
+
+    test "a scan view ends a retired range where it was sealed, though this frontend has no end for it",
+         %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+      # a node that has not probed the parent at all yet
+      broker = %{broker | offsets: Map.delete(broker.offsets, root_id)}
+
+      {:ok, view} = Broker.scan_view(broker, "events")
+      assert ReadView.fetch_end(view, root_id) == {:ok, 3}
+    end
+
+    test "steps over a missing segment and a purge, and reports each as a skip", %{store: store} do
+      {broker, root_id} = range_with_hole(store)
+
+      assert {:ok, %{next: 3, skips: [skip]} = page} = source(broker, root_id, 1, 10, read_fun(store))
+      assert offsets(page) == [2]
+
+      assert %Skip{range_id: ^root_id, source_range_id: ^root_id, from: 1, offsets: 1, cause: :expired, source: :self} =
+               skip
+
+      {broker, {:ok, _moved}} = Broker.set_range_starts(broker, "events", %{root_id => 3})
+      assert {:ok, %{next: 4, skips: [purged]} = page} = source(broker, root_id, 0, 10, read_fun(store))
+      assert offsets(page) == [3]
+      assert %Skip{from: 0, offsets: 3, cause: :purged} = purged
+    end
+
+    test "a zero-length seal met after a hole moves the range past the hole without reading", %{store: store} do
+      {broker, root_id} = range_with_hole(store)
+      view = ReadView.new(broker, [root_id])
+
+      # A seal that closed a segment nothing was written to, registered at the start of the next one: what
+      # a split or a failover can leave. Listed first, so stepping over the hole lands on it.
+      [s0, s2 | rest] = ReadView.segments(view, root_id)
+      empty_seal = %{s2 | id: {root_id, 99}, length: 0}
+      view = %{view | segments: Map.put(view.segments, root_id, [s0, empty_seal, s2 | rest])}
+
+      assert {:ok, %{records: [], next: 2, status: :more, skips: [%Skip{from: 1, offsets: 1, cause: :expired}]}} =
+               Broker.read_source(view, root_id, 1, 10, read_fun(store))
+
+      assert {:ok, %{next: 3} = page} = Broker.read_source(view, root_id, 2, 10, read_fun(store))
+      assert offsets(page) == [2]
+    end
+
+    test "a retired range whose segments are all gone ends at once, owing the rest as a skip", %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+      broker = Enum.reduce(segments(broker, root_id), broker, &elem(Broker.delete_segment(&2, &1.id), 0))
+
+      assert {:ok, %{records: [], next: 3, status: :end, skips: [%Skip{from: 1, offsets: 2, cause: :expired}]}} =
+               source(broker, root_id, 1, 10, read_fun(store))
+    end
+
+    test "an empty page from a sealed copy fails the read; the active head answering nothing is caught up", %{
+      store: store
+    } do
+      {broker, root_id} = small_segments(store, 3)
+      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
+      nothing = fn _ref, _segment, _offset, _max -> :eof end
+      failing = fn _ref, _segment, _offset, _max -> {:error, :disk} end
+
+      assert {:error, :sealed_segment_unreadable} = source(broker, root_id, 0, 10, empty)
+      assert {:error, :disk} = source(broker, root_id, 0, 10, failing)
+      assert {:ok, %{records: [], next: 2, status: :caught_up}} = source(broker, root_id, 2, 10, nothing)
+    end
+
+    test "refuses a range the view does not hold, and one whose end is not known yet", %{store: store} do
+      {broker, root_id} = small_segments(store, 1)
+      view = ReadView.new(broker, [root_id])
+
+      assert {:error, :no_such_range} = Broker.read_source(view, {"events", 99}, 0, 1, read_fun(store))
+      assert {:error, :no_such_range} = Broker.read_source_before(view, {"events", 99}, 1, 1, read_fun(store))
+
+      pending = %{view | unrecovered: MapSet.new([root_id])}
+      assert {:error, :metadata_unavailable} = Broker.read_source(pending, root_id, 0, 1, read_fun(store))
+      assert {:error, :metadata_unavailable} = Broker.read_source_before(pending, root_id, 1, 1, read_fun(store))
+    end
+
+    test "reads backwards newest first, one segment at a time, to the first offset served", %{store: store} do
+      {broker, root_id} = small_segments(store, 5)
+
+      assert {:ok, %{next: 4, status: :more} = page} = source_before(broker, root_id, 5, 10, read_fun(store))
+      assert offsets(page) == [4]
+      assert {:ok, %{next: 2, status: :more} = page} = source_before(broker, root_id, 4, 10, read_fun(store))
+      assert offsets(page) == [3, 2]
+      assert {:ok, %{next: 1, status: :more} = page} = source_before(broker, root_id, 2, 1, read_fun(store))
+      assert offsets(page) == [1]
+      assert {:ok, %{next: 0, status: :end} = page} = source_before(broker, root_id, 1, 10, read_fun(store))
+      assert offsets(page) == [0]
+      assert {:ok, %{records: [], next: 0, status: :end}} = source_before(broker, root_id, 0, 10, read_fun(store))
+      assert {:ok, %{next: 4} = page} = source_before(broker, root_id, 99, 10, read_fun(store))
+      assert offsets(page) == [4]
+    end
+
+    test "backwards, a copy that answers only up to its log file's end is read again until the page is whole",
+         %{store: store} do
+      {broker, root_id} = broker_with_topic("events")
+      records = for i <- 0..9, do: record("v#{i}", "k#{i}")
+      {broker, {:ok, _placements}} = produce(broker, store, "events", records)
+
+      # A copy's log rolls its file at offset 6: one read stops there, as a file of the store does.
+      boundary = fn ref, seg, offset, max ->
+        max = if offset < 6, do: min(max, 6 - offset), else: max
+        FakeSegmentStore.read(store, ref, seg, offset, max)
+      end
+
+      assert {:ok, %{next: 2, status: :more} = page} = source_before(broker, root_id, 10, 8, boundary)
+      assert offsets(page) == [9, 8, 7, 6, 5, 4, 3, 2]
+    end
+
+    test "backwards, a missing segment is stepped over as a skip and a purge is where the range ends", %{store: store} do
+      {broker, root_id} = range_with_hole(store)
+
+      assert {:ok, %{records: [], next: 1, status: :more, skips: [%Skip{from: 1, offsets: 1, cause: :expired}]}} =
+               source_before(broker, root_id, 2, 10, read_fun(store))
+
+      assert {:ok, %{next: 0, status: :end} = page} = source_before(broker, root_id, 1, 10, read_fun(store))
+      assert offsets(page) == [0]
+
+      {broker, {:ok, _moved}} = Broker.set_range_starts(broker, "events", %{root_id => 3})
+
+      assert {:ok, %{records: [], next: 3, status: :end, skips: []}} =
+               source_before(broker, root_id, 3, 10, read_fun(store))
+    end
+
+    test "forwards, a stretch declared lost is a page of its own with a lost skip, and the next page reads past it",
+         %{store: store} do
+      lost = [{2, 2, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, %{next: 2, status: :more, skips: []} = page} = source(broker, root_id, 0, 10, reader)
+      assert offsets(page) == [0, 1]
+
+      assert {:ok, %{records: [], next: 4, status: :more, skips: [skip]}} = source(broker, root_id, 2, 10, reader)
+
+      assert %Skip{range_id: ^root_id, source_range_id: ^root_id, from: 2, offsets: 2, cause: :lost, source: :self} =
+               skip
+
+      assert Skip.span(skip) == :exact
+
+      assert {:ok, %{records: [], next: 4, skips: [%Skip{from: 3, offsets: 1, cause: :lost}]}} =
+               source(broker, root_id, 3, 10, reader)
+
+      assert {:ok, %{next: 6, skips: []} = page} = source(broker, root_id, 4, 10, reader)
+      assert offsets(page) == [4, 5]
+    end
+
+    test "forwards, a lost stretch counted as a ceiling is reported as one", %{store: store} do
+      lost = [{4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+
+      assert {:ok, %{records: [], next: 14, skips: [skip]}} =
+               source(broker, root_id, 4, 10, holed_read_fun(store, lost))
+
+      assert %Skip{from: 4, offsets: 10, cause: :lost, bound: :upper_bound} = skip
+      assert Skip.span(skip) == :upper_bound
+    end
+
+    test "backwards, a page stops above a stretch declared lost, and the next one steps over it as lost",
+         %{store: store} do
+      lost = [{2, 2, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, %{next: 4, status: :more, skips: []} = page} = source_before(broker, root_id, 6, 10, reader)
+      assert offsets(page) == [5, 4]
+
+      assert {:ok, %{records: [], next: 2, status: :more, skips: [skip]}} =
+               source_before(broker, root_id, 4, 10, reader)
+
+      assert %Skip{range_id: ^root_id, from: 2, offsets: 2, cause: :lost, bound: :exact, source: :self} = skip
+
+      assert {:ok, %{next: 0, status: :end, skips: []} = page} = source_before(broker, root_id, 2, 10, reader)
+      assert offsets(page) == [1, 0]
+    end
+
+    test "backwards, a lost stretch at the end of a seal is a ceiling, and one a purge reached into ends the range",
+         %{store: store} do
+      lost = [{4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, %{records: [], next: 4, status: :more, skips: [skip]}} =
+               source_before(broker, root_id, 14, 10, reader)
+
+      assert %Skip{from: 4, offsets: 10, cause: :lost, bound: :upper_bound} = skip
+
+      assert {:ok, %{next: 0, status: :end} = page} = source_before(broker, root_id, 4, 10, reader)
+      assert offsets(page) == [3, 2, 1, 0]
+
+      purged = purge(broker, "events", %{root_id => 6})
+
+      assert {:ok, %{records: [], next: 6, status: :end, skips: [%Skip{from: 6, offsets: 8, cause: :lost}]}} =
+               source_before(purged, root_id, 14, 10, reader)
+    end
+
+    test "backwards, an empty page from a sealed copy fails, and an error is passed on", %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
+      failing = fn _ref, _segment, _offset, _max -> {:error, :disk} end
+      nothing = fn _ref, _segment, _offset, _max -> :eof end
+
+      assert {:error, :sealed_segment_unreadable} = source_before(broker, root_id, 2, 10, empty)
+      assert {:error, :disk} = source_before(broker, root_id, 2, 10, failing)
+      assert {:ok, %{records: [], next: 2, status: :more}} = source_before(broker, root_id, 3, 10, nothing)
+      assert {:ok, %{records: [], next: 2, status: :more}} = source_before(broker, root_id, 3, 10, empty)
+    end
   end
 
   describe "create_topic / produce / read" do
@@ -395,19 +704,94 @@ defmodule Malachi.BrokerTest do
       {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
 
       # the segment spans only two racks (a, b) but min_domains is 3 → one violation for the topic
-      assert Broker.domain_violations(broker) == %{"events" => 1}
+      assert Broker.domain_violations(broker) == {:ok, %{"events" => 1}}
     end
 
     test "domain_violations is empty when the segment meets the target", %{store: store} do
       {broker, _root} = broker_with_topic("events", 4, hardening_opts(2, :soft))
       {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
 
-      assert Broker.domain_violations(broker) == %{}
+      assert Broker.domain_violations(broker) == {:ok, %{}}
+    end
+
+    test "domain_violations counts over the attribute the topic's own policy spreads by", %{store: store} do
+      # both on rack a, in two zones; one zone and two racks for the cluster-wide attribute to disagree with
+      policies = %{"by-zone" => %{spread_by: "zone"}, "anywhere" => %{spread_by: nil}}
+      zones = %{a1: %{"rack" => "a", "zone" => "x"}, a2: %{"rack" => "a", "zone" => "y"}}
+
+      opts = [
+        brokers: [:a1, :a2],
+        replication_factor: 2,
+        spread_by: "rack",
+        broker_attributes: zones,
+        min_domains: 2,
+        placement_policy: :soft,
+        policy_fun: &{:ok, policies[&1]}
+      ]
+
+      {broker, _root} = broker_with_topic("events", 4, opts)
+      {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
+      assert Broker.domain_violations(broker) == {:ok, %{"events" => 1}}
+
+      # two zones, and with no attribute two brokers, are what those policies ask for
+      for name <- ["by-zone", "anywhere"] do
+        {bound, _reply} = Broker.bind_topic_policy(broker, "events", name)
+        assert Broker.domain_violations(bound) == {:ok, %{}}, name
+      end
+
+      # and a policy's attribute can fail where the cluster's is met
+      flipped = %{
+        broker
+        | broker_attributes: %{a1: %{"rack" => "a", "zone" => "x"}, a2: %{"rack" => "b", "zone" => "x"}}
+      }
+
+      assert Broker.domain_violations(flipped) == {:ok, %{}}
+      {bound, _reply} = Broker.bind_topic_policy(flipped, "events", "by-zone")
+      assert Broker.domain_violations(bound) == {:ok, %{"events" => 1}}
+      # with no attribute anywhere the domains are the brokers, as a placement counts them
+      assert Broker.domain_violations(%{broker | spread_by: nil, min_domains: 3}) == {:ok, %{"events" => 1}}
+    end
+
+    test "domain_violations is an error, never 0, when a policy a topic is bound to cannot be read", %{store: store} do
+      asked = :counters.new(1, [])
+
+      policy_fun = fn
+        nil ->
+          {:ok, nil}
+
+        _unreadable ->
+          :counters.add(asked, 1, 1)
+          {:error, :noproc}
+      end
+
+      opts = [
+        brokers: [:a1, :a2],
+        replication_factor: 2,
+        broker_attributes: %{a1: %{"zone" => "x"}, a2: %{"zone" => "x"}},
+        min_domains: 2,
+        placement_policy: :soft,
+        policy_fun: policy_fun
+      ]
+
+      {broker, _root} = broker_with_topic("events", 4, opts)
+      {broker, _reply} = Broker.bind_topic_policy(broker, "events", "by-zone")
+
+      # the produce goes on without the policy; only the count refuses to guess
+      assert {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
+      assert Broker.domain_violations(broker) == {:error, :noproc}
+
+      # and the store is not asked again for the next policy once it did not answer
+      {broker, {:ok, _root}} = Broker.create_topic(broker, "others", 4)
+      {broker, _reply} = Broker.bind_topic_policy(broker, "others", "by-rack")
+      {broker, {:ok, _}} = produce(broker, store, "others", [record("v", "k")])
+      before = :counters.get(asked, 1)
+      assert Broker.domain_violations(broker) == {:error, :noproc}
+      assert :counters.get(asked, 1) == before + 1
     end
 
     test "domain_violations is empty when spread/min_domains are unconfigured" do
       {broker, _root} = broker_with_topic()
-      assert Broker.domain_violations(broker) == %{}
+      assert Broker.domain_violations(broker) == {:ok, %{}}
     end
   end
 
@@ -477,41 +861,13 @@ defmodule Malachi.BrokerTest do
 
   describe "cross-epoch history" do
     test "a hole is stepped over once, not re-delivered on every page", %{store: store} do
-      # The symmetry `consume_page/8` got and `read_history_page/6` did not. Since `read/5` steps over a
-      # hole, a read can start ABOVE the offset asked for, and a cursor advanced by "where I asked plus
-      # how many came back" lands back inside the hole, so the same page is served again and again. The
-      # consume path was fixed for this; the history path kept the old arithmetic and duplicated.
+      # A read steps over a hole, so it can start ABOVE the offset asked for, and a cursor advanced by
+      # "where I asked plus how many came back" lands back inside the hole, so the same page is served
+      # again and again.
       {broker, root_id} = range_with_hole(store)
 
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
+      {values, _cursor} = consume(broker, store, root_id, :start)
       assert Enum.map(values, & &1.value) == ["v0", "v2", "v3"]
-    end
-
-    test "an empty page ends the source instead of asking the same question forever", %{store: store} do
-      # A read that answers `{:ok, []}` used to match the records clause, which returned the cursor
-      # unchanged, so `read_history/3` looped on it with no way out: a hang rather than a wrong answer.
-      # `Malachi.Storage.ElixirStore.read/3` makes no non-empty guarantee and `read_fun` is caller
-      # supplied, so this is improbable rather than impossible, and a hang is the worst shape to debug.
-      {broker, root_id} = range_with_hole(store)
-      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
-
-      assert Broker.stream_history(broker, root_id, :start, 100, empty) == {:ok, [], :done}
-      assert Broker.read_history(broker, root_id, empty) == {:ok, []}
-    end
-
-    test "with a store that assigns no offsets, a history page past a hole moves on from where it began",
-         %{store: store} do
-      # The read asked for offset 1, inside the hole, and began at 2; counting the cursor from the request
-      # put it back at 2, and the next history page returned v2 a second time.
-      {broker, root_id} = range_with_hole(store)
-
-      unassigned = fn ref, segment, offset, max ->
-        with {:ok, records} <- FakeSegmentStore.read(store, ref, segment, offset, max),
-             do: {:ok, Enum.map(records, &%{&1 | offset: nil})}
-      end
-
-      assert {:ok, [%{value: "v2"}], cursor} = Broker.stream_history(broker, root_id, {0, 1}, 1, unassigned)
-      assert {:ok, [%{value: "v3"}], _cursor} = Broker.stream_history(broker, root_id, cursor, 1, unassigned)
     end
 
     test "a read error is surfaced, never taken for the end of a source", %{store: store} do
@@ -520,7 +876,7 @@ defmodule Malachi.BrokerTest do
       {broker, root_id} = range_with_hole(store)
       failing = fn _ref, _segment, _offset, _max -> {:error, :unreachable} end
 
-      assert Broker.stream_history(broker, root_id, :start, 100, failing) == {:error, :unreachable}
+      assert Broker.read_consume(broker, root_id, :start, 100, failing) == {:error, :unreachable}
     end
 
     test "a child's history is the parent's slice then the child's own records", %{store: store} do
@@ -534,8 +890,8 @@ defmodule Malachi.BrokerTest do
       child_records = for index <- 20..39, do: record("v#{index}", "k#{index}")
       {broker, {:ok, _placements}} = produce(broker, store, "events", child_records)
 
-      {:ok, left_history} = Broker.read_history(broker, left_id, read_fun(store))
-      {:ok, right_history} = Broker.read_history(broker, right_id, read_fun(store))
+      {left_history, _cursor} = consume(broker, store, left_id, :start)
+      {right_history, _cursor} = consume(broker, store, right_id, :start)
 
       # together the children histories reconstruct every record exactly once
       all_values = Enum.map(left_history ++ right_history, & &1.value)
@@ -549,11 +905,6 @@ defmodule Malachi.BrokerTest do
         {_parents, rest} = Enum.split_while(origins, &(&1 == :parent))
         assert Enum.all?(rest, &(&1 == :child)), "a child-epoch record appeared before a parent one"
       end
-    end
-
-    test "read_history of an unknown range fails", %{store: store} do
-      {broker, _root_id} = broker_with_topic()
-      assert Broker.read_history(broker, {"events", 999}, read_fun(store)) == {:error, :no_such_range}
     end
   end
 
@@ -668,6 +1019,45 @@ defmodule Malachi.BrokerTest do
 
       recovered = in_flight |> Broker.seed_range_state(root_id, 0, 1) |> Broker.await_horizon(root_id, 0)
       refute Broker.horizon_pending?(recovered, root_id)
+    end
+  end
+
+  describe "range_ends/2" do
+    defp committed(broker, range_id) do
+      {broker, :ok} = Broker.commit_offset(broker, "g", "events", %{range_id => {0, 0}}, 0)
+      broker
+    end
+
+    test "is the durable end of each range led here, once a group committed on the topic", %{store: store} do
+      {broker, root_id} = broker_with_topic()
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("a", "k1"), record("b", "k2")])
+      assert Broker.range_ends(broker, fn :primary -> true end) == %{}
+
+      broker = committed(broker, root_id)
+      assert Broker.range_ends(broker, fn :primary -> true end) == %{root_id => Broker.durable_end(broker, root_id)}
+      assert Broker.range_ends(broker, fn :primary -> false end) == %{}
+
+      # with the segment sealed and none opened after it, the control plane already says where the range ends
+      rolled = seal_active(broker, store, root_id)
+      assert Broker.range_ends(rolled, fn :primary -> true end) == %{}
+      {reopened, {:ok, _placements}} = produce(rolled, store, "events", [record("c", "k1")])
+      # what is not durable yet is nobody's to read
+      assert Broker.range_ends(reopened, fn :primary -> true end) == %{root_id => 2}
+      durable = Broker.mark_durable(reopened, %{root_id => {3, 2}})
+      assert Broker.range_ends(durable, fn :primary -> true end) == %{root_id => 3}
+    end
+
+    test "is unknown while a recovery has yet to learn it", %{store: store} do
+      {broker, root_id} = broker_with_topic()
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("a", "k1"), record("b", "k2")])
+      restarted = %{committed(broker, root_id) | offsets: %{}, segment_seq: %{}, durable: %{}}
+
+      unrecovered = Broker.seed_unrecovered_range(restarted, root_id, 1)
+      assert Broker.range_ends(unrecovered, fn :primary -> true end) == %{root_id => :unknown}
+
+      waiting = restarted |> Broker.seed_range_state(root_id, 2, 1) |> Broker.await_horizon(root_id, 2)
+      assert Broker.range_ends(waiting, fn :primary -> true end) == %{root_id => :unknown}
+      assert waiting |> Broker.seed_durable(root_id, 2) |> Broker.range_ends(fn _ -> true end) == %{root_id => 2}
     end
   end
 
@@ -1132,17 +1522,6 @@ defmodule Malachi.BrokerTest do
       assert {:ok, _records, {1, 0}, []} = Broker.read_consume(broker, left_id, :start, 100, read_fun(store))
     end
 
-    test "the history read keeps its shape and still steps over expired data", %{store: store} do
-      {broker, root_id} = one_record_segments(store, 3)
-      [s0 | _] = segments(broker, root_id)
-      broker = delete_segments(broker, [s0])
-
-      # One segment per page, and the first page starts at the earliest record still stored.
-      assert {:ok, [%{value: "v1"}], {0, 2}} = Broker.stream_history(broker, root_id, {0, 0}, 100, read_fun(store))
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
-      assert Enum.map(values, & &1.value) == ["v1", "v2"]
-    end
-
     property "every offset of a range is either delivered or reported as skipped, exactly once" do
       check all(
               count <- integer(2..10),
@@ -1263,14 +1642,6 @@ defmodule Malachi.BrokerTest do
                Broker.read_consume(broker, root_id, {0, 1}, 100, read_fun(store))
     end
 
-    test "the history read is clamped too", %{store: store} do
-      {broker, root_id} = one_record_segments(store, 4)
-      broker = purge(broker, "events", %{root_id => 2})
-
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
-      assert Enum.map(values, & &1.value) == ["v2", "v3"]
-    end
-
     test "a child's read of a purged ancestor is clamped there, and the skip is an upper bound",
          %{store: store} do
       {broker, root_id} = one_record_segments(store, 4)
@@ -1294,6 +1665,82 @@ defmodule Malachi.BrokerTest do
 
       assert {:ok, [], {1, 0}, [%Skip{source_range_id: ^root_id, from: 0, offsets: 3, cause: :purged}]} =
                Broker.read_consume(broker, left_id, :start, 100, read_fun(store))
+    end
+
+    test "a stretch a seal declared lost is stepped over and reported as lost", %{store: store} do
+      {broker, root_id} = sealed_with_lost(store, 6, [{2, 1, :exact}])
+      reader = holed_read_fun(store, [{2, 1, :exact}])
+
+      assert {:ok, records, {0, 6}, [skip]} = Broker.read_consume(broker, root_id, {0, 0}, 100, reader)
+      assert Enum.map(records, & &1.value) == ~w(v0 v1 v3 v4 v5)
+
+      assert skip == %Skip{
+               range_id: root_id,
+               source_range_id: root_id,
+               from: 2,
+               offsets: 1,
+               origin: :cursor,
+               source: :self,
+               cause: :lost,
+               bound: :exact
+             }
+
+      assert Skip.span(skip) == :exact
+    end
+
+    test "a cursor inside a lost stretch moves past it with a skip from where it stood", %{store: store} do
+      lost = [{1, 3, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+
+      assert {:ok, [%{value: "v4"}, %{value: "v5"}], {0, 6}, [skip]} =
+               Broker.read_consume(broker, root_id, {0, 2}, 100, holed_read_fun(store, lost))
+
+      assert %Skip{from: 2, offsets: 2, cause: :lost} = skip
+    end
+
+    test "a page full before a lost stretch stops there, and the next one reports it", %{store: store} do
+      lost = [{2, 1, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, [_, _], {0, 2}, []} = Broker.read_consume(broker, root_id, {0, 0}, 2, reader)
+
+      assert {:ok, [%{value: "v3"}], {0, 4}, [%Skip{from: 2, cause: :lost}]} =
+               Broker.read_consume(broker, root_id, {0, 2}, 1, reader)
+    end
+
+    test "a lost stretch counted as a ceiling is reported as one", %{store: store} do
+      lost = [{4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+
+      assert {:ok, records, {0, 14}, [skip]} =
+               Broker.read_consume(broker, root_id, {0, 0}, 100, holed_read_fun(store, lost))
+
+      assert Enum.map(records, & &1.value) == ~w(v0 v1 v2 v3)
+      assert %Skip{from: 4, offsets: 10, cause: :lost, bound: :upper_bound} = skip
+      assert Skip.span(skip) == :upper_bound
+    end
+
+    test "the backlog does not count a stretch declared lost", %{store: store} do
+      lost = [{1, 2, :exact}, {4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+      view = ReadView.new(broker, [root_id])
+
+      assert Broker.consume_backlog(view, root_id, {0, 0}) == 2
+      assert Broker.consume_backlog(view, root_id, {0, 2}) == 1
+      assert Broker.consume_backlog(view, root_id, {0, 3}) == 1
+      assert Broker.consume_backlog(view, root_id, {0, 5}) == 0
+    end
+
+    test "an ancestor that ends in a lost stretch reports it before the reader moves on", %{store: store} do
+      lost = [{3, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 13, lost, 3)
+      {broker, {:ok, left_id, _right_id}} = Broker.split_range(broker, root_id)
+
+      assert {:ok, _records, _cursor, skips} =
+               Broker.read_consume(broker, left_id, :start, 100, holed_read_fun(store, lost))
+
+      assert [%Skip{source_range_id: ^root_id, source: :ancestor, from: 3, offsets: 10, cause: :lost}] = skips
     end
 
     test "the backlog does not count what a reader is never served", %{store: store} do
@@ -2006,6 +2453,47 @@ defmodule Malachi.BrokerTest do
       assert broker.offsets[root_id] == 1
     end
 
+    test "a heal seal that declares lost offsets evicts the active segment and seats the counter at its end",
+         %{store: store} do
+      {broker, root_id, store} = one_record_topic(store)
+      {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
+      assert Map.has_key?(broker.segments, root_id)
+
+      lost = [{1, 4, :upper_bound}]
+      {broker, :ok} = Broker.apply_heal_reply(broker, [{:seal_segment, {root_id, 0}, 5, 3, 3, 500, lost}])
+
+      refute Map.has_key?(broker.segments, root_id)
+      assert broker.offsets[root_id] == 5
+      assert [%{state: :sealed, length: 5, lost: ^lost}] = segments(broker, root_id)
+
+      # Any other command of a heal goes to the control plane as it is.
+      assert {broker, :ok} = Broker.apply_heal_reply(broker, [{:delete_segment, {root_id, 0}}])
+      assert segments(broker, root_id) == []
+    end
+
+    test "a heal's seal that a control plane cannot take yet lands without the expiry", %{store: store} do
+      older = fn dsrsm, topic, command ->
+        shape = {elem(command, 0), tuple_size(command)}
+
+        if shape in [seal_segment: 8, seal_blocked_segment: 9],
+          do: {dsrsm, {:error, {:unsupported_command, shape, 21, 20}}},
+          else: DSRSM.command(dsrsm, topic, command)
+      end
+
+      {broker, root_id} = broker_with_topic("events", 4, command_fun: older)
+      {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
+      [open] = segments(broker, root_id)
+      sizes = %{logical: 3, stored: 3, expiry: {:all, 9}}
+      by_operator = Metadata.seal_blocked_command(open, hd(open.replica_set), 1, 1, sizes, 500)
+      assert tuple_size(by_operator) == 9
+
+      for seal <- [{:seal_segment, {root_id, 0}, 1, 3, 3, 500, [], {:all, 9}}, by_operator] do
+        assert {broker, :ok} = Broker.apply_heal_reply(broker, [seal])
+        assert [%{state: :sealed, length: 1, sealed_at: 500} = segment] = segments(broker, root_id)
+        assert Metadata.expiry(segment) == :some
+      end
+    end
+
     test "record_seal/5 leaves the broker untouched when the command fails, and a retry succeeds", %{store: store} do
       failing =
         fn dsrsm, topic, command ->
@@ -2386,11 +2874,12 @@ defmodule Malachi.BrokerTest do
       assert {:ok, [%{value: "v2"}]} = Broker.read(broker, root_id, 1, 1, read_fun(store))
     end
 
-    test "a frontend whose offset lags a seal is refused rather than allowed to overlap", %{store: store} do
+    test "a frontend whose offset lags a seal opens where the range ends, never over a sealed segment", %{store: store} do
       # The state a failover seal leaves on a frontend that has not caught up: the range's segments are
       # all sealed, and this frontend still thinks the range ends earlier than it does. Opening a
       # segment at that stale offset would hand out offsets the sealed one already owns, which is how
-      # one acknowledged record quietly replaces another, so the control plane refuses it.
+      # one acknowledged record quietly replaces another, so the control plane refuses it, and the refusal says
+      # where the range ends.
       one_record = Record.encoded_size(record("value", "key"))
       {broker, root_id} = broker_with_topic("events", 4, segment_max_bytes: one_record)
 
@@ -2406,10 +2895,11 @@ defmodule Malachi.BrokerTest do
       # plane does with the stale offset, not how the frontend came to hold one.
       stale = %{broker | offsets: %{root_id => 1}, segments: %{}}
 
-      assert {stale, {:error, :segment_overlap}} = produce(stale, store, "events", [record("v", "k")])
+      assert {caught_up, {:ok, %{^root_id => {3, 3}}}} = produce(stale, store, "events", [record("value", "k")])
 
-      # Refused, and nothing half-registered: the range still holds exactly the segments it did.
-      assert Enum.map(segments(stale, root_id), & &1.id) == Enum.map(before, & &1.id)
+      # The segments it lagged behind are untouched, and the one after them starts where they end.
+      assert [%{start_offset: 3}] = segments(caught_up, root_id) -- before
+      assert before -- segments(caught_up, root_id) == []
     end
 
     test "a consumer below the earliest available offset skips retention-expired data", %{store: store} do
@@ -2623,7 +3113,7 @@ defmodule Malachi.BrokerTest do
     test "a failed register command aborts the produce instead of crashing", %{store: store} do
       # a command_fun that fails register_segment (as a Raft timeout would), passing others through
       failing = fn
-        dsrsm, _topic, {:register_segment, _range, _seg, _replicas, _offset} -> {dsrsm, {:error, :ra_down}}
+        dsrsm, _topic, command when elem(command, 0) == :register_segment -> {dsrsm, {:error, :ra_down}}
         dsrsm, topic, command -> DSRSM.command(dsrsm, topic, command)
       end
 
@@ -2825,6 +3315,63 @@ defmodule Malachi.BrokerTest do
       assert Enum.sort(racks) == ["a", "b", "c"]
     end
 
+    test "a new segment is led by a broker that serves, never by a joiner that does not yet", %{store: store} do
+      waiting = ServingRole.attributes(:target)
+
+      # Each broker in turn is the only one that serves: whatever placement ranks first, that one leads.
+      for serving <- [:a1, :a2, :b1] do
+        attributes = Map.new([:a1, :a2, :b1] -- [serving], &{&1, waiting})
+
+        {broker, root_id} =
+          broker_with_topic("events", 4, brokers: [:a1, :a2, :b1], replication_factor: 3, broker_attributes: attributes)
+
+        {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
+        assert [%{replica_set: [^serving | followers]}] = segments(broker, root_id)
+        assert Enum.sort([serving | followers]) == [:a1, :a2, :b1]
+      end
+    end
+
+    # Rendezvous ranks :x2 then :x1 then :s1 for this segment, so the set is placed on the two joiners alone.
+    test "a set placed only on joiners that do not serve takes a broker that does, in place of its last", %{
+      store: store
+    } do
+      waiting = ServingRole.attributes(:target)
+
+      {broker, root_id} =
+        broker_with_topic("events", 4,
+          brokers: [:x1, :x2, :s1],
+          replication_factor: 2,
+          broker_attributes: %{x1: waiting, x2: waiting}
+        )
+
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
+      assert [%{replica_set: [:s1, :x2]}] = segments(broker, root_id)
+    end
+
+    test "the broker that comes in to lead keeps the failure domains a :hard policy requires", %{store: store} do
+      waiting = ServingRole.attributes(:target)
+
+      # The set is placed on the two joiners, :x2 first; :s1 shares a rack with :x2, the one that gives way.
+      attributes = %{
+        x1: Map.put(waiting, "rack", "b"),
+        x2: Map.put(waiting, "rack", "a"),
+        s1: %{"rack" => "a"}
+      }
+
+      {broker, root_id} =
+        broker_with_topic("events", 4,
+          brokers: [:x1, :x2, :s1],
+          replication_factor: 2,
+          spread_by: "rack",
+          min_domains: 2,
+          placement_policy: :hard,
+          broker_attributes: attributes
+        )
+
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
+      assert [%{replica_set: [:s1, :x1]}] = segments(broker, root_id)
+    end
+
     test "set_broker_attributes updates the attributes used for the next placement", %{store: store} do
       # start with no attributes: placement can't spread (everything is one nil group)
       {broker, _root} =
@@ -2854,8 +3401,8 @@ defmodule Malachi.BrokerTest do
         opts
         |> Keyword.put(:dsrsm, DSRSM.single(metadata))
         |> Keyword.put(:policy_fun, fn
-          "p" -> policy
-          _other -> nil
+          "p" -> {:ok, policy}
+          _other -> {:ok, nil}
         end)
 
       {open_broker(opts), {"events", 0}}
@@ -2935,7 +3482,9 @@ defmodule Malachi.BrokerTest do
 
       {commands, drained} = Broker.take_journal(broker)
 
-      assert [{:commit_offset, "billing", "events", _, 0}, {:create_topic, "orders", 4}] = commands
+      assert [{:commit_offset, "billing", "events", _, 0}, {:created, {:create_topic, "orders", 4}, {"orders", 0}}] =
+               commands
+
       assert Broker.take_journal(drained) == {[], drained}
     end
 
@@ -2955,6 +3504,151 @@ defmodule Malachi.BrokerTest do
       assert Broker.active_range_ids(Broker.replay_journal(reseeded, commands), "orders") != []
     end
 
+    test "a replayed commit leaves the positions of a read that carries it, the split after it included" do
+      {broker, root} = broker_with_topic("events")
+      {before, broker} = {broker.dsrsm, Broker.journal(broker)}
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root)
+
+      # The log keeps the position in the range that split until the group commits again.
+      assert Broker.committed_offsets(broker, "billing", "events") == %{root => {0, 7}}
+      fence = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_fence("billing", "events"))
+      replayed = reseed(broker, broker.dsrsm)
+      assert Broker.committed_offsets(replayed, "billing", "events") == %{root => {0, 7}}
+      assert Map.delete(fence.(replayed), :last_commit_at) == Map.delete(fence.(broker), :last_commit_at)
+
+      # and a read from before both takes both
+      assert Broker.committed_offsets(reseed(broker, before), "billing", "events") == %{root => {0, 7}}
+    end
+
+    test "a position committed again keeps the time of the later commit over a read from between the two" do
+      # A retention sweep judges the group's pin by this time: an earlier one could let go of unread segments.
+      active_at = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_active_at("billing", "events"))
+
+      for split? <- [false, true] do
+        {broker, root} = broker_with_topic("events")
+        {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+        broker = if split?, do: broker |> Broker.split_range(root) |> elem(0), else: broker
+        {between, broker} = {broker.dsrsm, Broker.journal(broker)}
+        Process.sleep(5)
+        {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+        assert active_at.(broker) > active_at.(%{broker | dsrsm: between})
+        assert active_at.(reseed(broker, between)) >= active_at.(broker)
+      end
+    end
+
+    # The topic of that name as this broker knows it, which is what an operator would have been shown.
+    defp delete_topic(broker, topic),
+      do: Broker.delete_topic(broker, topic, broker.dsrsm |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq())
+
+    # A broker that deleted "orders" and created it again, and the caches a read may find: before both, between
+    # them, and after both.
+    defp recreated do
+      {broker, old_root} = broker_with_topic("orders")
+      before = broker.dsrsm
+      broker = Broker.journal(broker)
+      {broker, :ok} = delete_topic(broker, "orders")
+      between = broker.dsrsm
+      {broker, {:ok, new_root}} = Broker.create_topic(broker, "orders", 4)
+      %{broker: broker, old_root: old_root, new_root: new_root, reads: [before, between, broker.dsrsm]}
+    end
+
+    defp reseed(broker, read) do
+      {entries, broker} = Broker.take_journal(broker)
+      broker |> Broker.put_cache(read, []) |> Broker.replay_journal(entries)
+    end
+
+    test "a delete and a create replay to the topic the log has, whenever the read was taken" do
+      %{broker: broker, old_root: old_root, new_root: new_root, reads: reads} = recreated()
+      assert new_root != old_root
+
+      for read <- reads do
+        replayed = reseed(broker, read)
+        assert Broker.active_range_ids(replayed, "orders") == [new_root]
+        {_broker, reply} = Broker.create_topic(replayed, "next", 4)
+        assert reply == {:ok, {"next", 1}}
+      end
+    end
+
+    test "a replayed create keeps what the read knows of that topic, a segment or a split included", %{store: store} do
+      %{broker: broker, new_root: new_root} = recreated()
+      {ahead, {:ok, _placements}} = produce_only(broker, store, "orders", [record("v0", "k0")])
+      assert [_segment] = segments(reseed(broker, ahead.dsrsm), new_root)
+
+      {ahead, {:ok, left, right}} = Broker.split_range(broker, new_root)
+      assert Enum.sort(Broker.active_range_ids(reseed(broker, ahead.dsrsm), "orders")) == [left, right]
+    end
+
+    test "a replayed delete leaves a topic another node created since, and a replayed create one it deleted" do
+      {broker, _old_root} = broker_with_topic("orders")
+      journaling = Broker.journal(broker)
+      {deleted, :ok} = delete_topic(journaling, "orders")
+      {elsewhere, {:ok, new_root}} = Broker.create_topic(deleted, "orders", 4)
+      assert Broker.active_range_ids(reseed(deleted, elsewhere.dsrsm), "orders") == [new_root]
+
+      {created, {:ok, _root}} = Broker.create_topic(journaling, "bills", 4)
+      {elsewhere, :ok} = delete_topic(created, "bills")
+      assert Broker.active_range_ids(reseed(created, elsewhere.dsrsm), "bills") == []
+    end
+
+    test "what was done to a topic before its delete is not replayed onto the one created after" do
+      {broker, _old_root} = broker_with_topic("orders")
+      broker = Broker.journal(broker)
+      {broker, :ok} = Broker.bind_topic_policy(broker, "orders", "short")
+      {broker, :ok} = delete_topic(broker, "orders")
+      {broker, {:ok, _root}} = Broker.create_topic(broker, "orders", 4)
+
+      assert DSRSM.get_topic(reseed(broker, broker.dsrsm).dsrsm, "orders").policy == nil
+    end
+
+    test "nor when the log refused the delete as one it no longer needed" do
+      # the log had already taken a delete of this topic, so it refuses this one, which the cache still follows
+      for refusal <- [:no_such_topic, :topic_changed] do
+        {broker, root} = broker_with_topic("orders")
+        broker = Broker.journal(broker)
+        {broker, :ok} = Broker.bind_topic_policy(broker, "orders", "short")
+        command_fun = broker.command_fun
+
+        refusing = fn dsrsm, topic, command ->
+          {dsrsm, :ok} = command_fun.(dsrsm, topic, command)
+          {dsrsm, {:error, refusal}}
+        end
+
+        {broker, {:error, ^refusal}} =
+          Broker.delete_topic(%{broker | command_fun: refusing}, "orders", elem(root, 1))
+
+        broker = %{broker | command_fun: command_fun}
+        {broker, {:ok, _root}} = Broker.create_topic(broker, "orders", 4)
+
+        assert DSRSM.get_topic(reseed(broker, broker.dsrsm).dsrsm, "orders").policy == nil
+      end
+    end
+
+    test "two deletes of one name replay over a read from before either" do
+      %{broker: broker, reads: [before | _later]} = recreated()
+      {broker, :ok} = delete_topic(broker, "orders")
+      assert Broker.active_range_ids(reseed(broker, before), "orders") == []
+    end
+
+    test "a delete is replayed over a read that holds the topic even when this cache never heard of it" do
+      {elsewhere, {"orders", root}} = broker_with_topic("orders")
+      # the log took the delete, and this cache had nothing to lose
+      unaware = Broker.journal(%{open_broker() | command_fun: fn dsrsm, _topic, _command -> {dsrsm, :ok} end})
+      {unaware, :ok} = Broker.delete_topic(unaware, "orders", root)
+      assert Broker.active_range_ids(reseed(unaware, elsewhere.dsrsm), "orders") == []
+    end
+
+    test "a replayed delete goes through a legal hold the read still shows" do
+      {broker, _root} = broker_with_topic("orders")
+      {broker, _placed} = Broker.set_topic_hold(broker, "orders", %{reason: "r", actor: "a"})
+      held = broker.dsrsm
+      assert DSRSM.get_topic(held, "orders").legal_hold
+      broker = Broker.journal(broker)
+      {broker, _released} = Broker.set_topic_hold(broker, "orders", nil)
+      {broker, :ok} = delete_topic(broker, "orders")
+      assert Broker.active_range_ids(reseed(broker, held), "orders") == []
+    end
+
     test "a replayed registration opens at a real clock, so the age roll does not take it for unknown", %{store: store} do
       # A registration with no opening time is due for an age roll at once (`Malachi.Cluster.SegmentRoll`),
       # so a replay that dropped the clock would have the next sweep seal a head that just opened.
@@ -2964,7 +3658,7 @@ defmodule Malachi.BrokerTest do
 
       {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
       {commands, broker} = Broker.take_journal(broker)
-      assert Enum.any?(commands, &match?({:register_segment, _, _, _, _}, &1))
+      assert Enum.any?(commands, &(elem(&1, 0) == :register_segment))
 
       replayed = broker |> Broker.put_cache(stale, []) |> Broker.replay_journal(commands)
 
@@ -2994,6 +3688,74 @@ defmodule Malachi.BrokerTest do
       replayed = Broker.replay_journal(later, commands)
       assert Broker.committed_offsets(replayed, "billing", "events") == %{root_id => {0, 3}}
       assert fence.(replayed).generations == %{root_id => g8}
+
+      # a read that has the position from an earlier generation takes the later one
+      {again, :ok} = Broker.commit_offset(broker, "billing", "events", %{root_id => {0, 10}}, g8)
+      {commands, _drained} = Broker.take_journal(again)
+      assert fence.(broker).generations == %{root_id => g5}
+      assert fence.(Broker.replay_journal(broker, commands)).generations == %{root_id => g8}
+
+      # and so does each range of the commit, when the read has only some of them at the later generation
+      {broker, {:ok, left, right}} = Broker.split_range(broker, root_id)
+      both = %{left => {0, 10}, right => {0, 10}}
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", both, g5)
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{left => {0, 10}}, g8)
+      {_earlier, read} = Broker.take_journal(broker)
+      assert fence.(read).generations == %{left => g8, right => g5}
+      {again, :ok} = Broker.commit_offset(read, "billing", "events", both, g8)
+      {commands, _drained} = Broker.take_journal(again)
+      assert fence.(Broker.replay_journal(read, commands)).generations == %{left => g8, right => g8}
+    end
+
+    test "a group opened while a read was under way is still known after it, or a sweep would take what it holds" do
+      {broker, _root} = broker_with_topic("events")
+      broker = Broker.journal(broker)
+      before = broker.dsrsm
+      now = System.system_time(:millisecond)
+      metadata = fn broker -> DSRSM.merged_metadata(broker.dsrsm) end
+
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "events")
+      # opened again by a coordinator that restarted: no epoch above the log's either
+      {broker, {:ok, 2}} = Broker.open_group(broker, "billing", "events")
+      replayed = reseed(broker, before)
+
+      assert Metadata.group_known?(metadata.(replayed), "billing", "events")
+      assert Metadata.group_active_at(metadata.(replayed), "billing", "events") >= now
+      assert Metadata.group_fence(metadata.(replayed), "billing", "events").epoch <= 2
+    end
+
+    test "a group opened of a topic the read no longer holds is not brought back" do
+      {broker, _root} = broker_with_topic("events")
+      broker = Broker.journal(broker)
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "events")
+      # deleted through another node: this broker's journal does not say so
+      {gone, :ok} = delete_topic(broker, "events")
+
+      refute reseed(broker, gone.dsrsm).dsrsm |> DSRSM.merged_metadata() |> Metadata.group_known?("billing", "events")
+
+      # and created again there: the group was of the one before
+      {another, {:ok, _root}} = Broker.create_topic(gone, "events", 4)
+
+      refute reseed(broker, another.dsrsm).dsrsm
+             |> DSRSM.merged_metadata()
+             |> Metadata.group_known?("billing", "events")
+    end
+
+    test "a group opened after another topic was deleted is still known to a read from before both" do
+      {broker, _root} = broker_with_topic("events")
+      {broker, {:ok, _root}} = Broker.create_topic(broker, "scratch", 4)
+      {broker, {:ok, 1}} = Broker.open_group(broker, "any", "scratch")
+      read = broker.dsrsm
+
+      # opened first through another node, which this broker's journal does not say
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "events")
+      broker = Broker.journal(broker)
+      {broker, :ok} = delete_topic(broker, "scratch")
+      {broker, {:ok, 2}} = Broker.open_group(broker, "billing", "events")
+
+      metadata = DSRSM.merged_metadata(reseed(broker, read).dsrsm)
+      assert Metadata.group_known?(metadata, "billing", "events")
+      assert Metadata.group_fence(metadata, "billing", "events").epoch == 2
     end
 
     test "a command the control plane refused or never answered is not journaled" do
@@ -3059,6 +3821,7 @@ defmodule Malachi.BrokerTest do
       {broker, _root_id} = broker_with_topic("events")
       broker = Broker.journal(broker)
       {broker, _reply} = Broker.create_topic(broker, "orders", 4)
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "orders")
       {commands, broker} = Broker.take_journal(broker)
 
       # An empty ring routes nowhere, which is what a broker adopting a topology it has no vnode for
@@ -3300,7 +4063,9 @@ defmodule Malachi.BrokerTest do
 
   describe "the segment format" do
     test "a broker set to batch registers batch segments and hands the format to every write", %{store: store} do
-      {broker, root} = broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2, segment_format: :batch)
+      {broker, root} =
+        broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2, segment_format: fn -> :batch end)
+
       records = [record("a", "k1"), record("b", "k2")]
 
       assert {_broker, {:ok, _ranges, [%{segment_id: segment_id, format: :batch}]}} =
@@ -3319,8 +4084,42 @@ defmodule Malachi.BrokerTest do
       assert elem(segment_id, 0) == root
     end
 
+    test "a segment is registered with the process of its primary, when the membership told it", %{store: store} do
+      attributes = %{a: %{ReplicaIdentity.key() => <<1::128>>}, b: %{ReplicaIdentity.key() => <<2::128>>}}
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2)
+
+      {named, {:ok, _}} =
+        broker |> Broker.set_broker_attributes(attributes) |> produce_only(store, "events", [record("a", "k")])
+
+      assert [%{replica_set: [primary | _], opened_by: identity}] = segments(named, root)
+      assert identity == attributes[primary][ReplicaIdentity.key()]
+    end
+
+    test "a control plane not finalized on the wider registration still opens the segment, unnamed", %{store: store} do
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a])
+      apply_command = broker.command_fun
+      test = self()
+
+      older = fn
+        dsrsm, _topic, {:register_segment, _, _, _, _, _, _} ->
+          send(test, :refused)
+          {dsrsm, {:error, {:unsupported_command, {:register_segment, 7}, 18, 17}}}
+
+        dsrsm, topic, command ->
+          apply_command.(dsrsm, topic, command)
+      end
+
+      broker =
+        Broker.set_broker_attributes(%{broker | command_fun: older}, %{a: %{ReplicaIdentity.key() => <<1::128>>}})
+
+      assert {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
+      assert_received :refused
+      assert [segment] = segments(broker, root)
+      refute Map.has_key?(segment, :opened_by)
+    end
+
     test "a produce roll seals a batch segment with its stored size beside its logical one", %{store: store} do
-      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: :batch)
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: fn -> :batch end)
       {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
       roll = Broker.active_roll(broker, root)
 
@@ -3330,14 +4129,78 @@ defmodule Malachi.BrokerTest do
     end
 
     test "a frontend that adopts another's batch segment writes to it as batch", %{store: store} do
-      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: :batch)
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: fn -> :batch end)
       {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
 
       # Another frontend, set to record, knows the segment only from the control plane.
-      adopter = %{broker | segments: %{}, segment_format: :record}
+      adopter = %{broker | segments: %{}, segment_format: fn -> :record end}
 
       assert {_broker, {:ok, _ranges, [%{segment_id: {^root, 0}, format: :batch}]}} =
                Broker.produce_plan(adopter, "events", [record("b", "k")])
+    end
+
+    test "the format is asked for once per segment, when it is registered", %{store: store} do
+      test = self()
+      # A flag paused between two readings of it: the file would not hold what the control plane recorded.
+      answers = :counters.new(1, [])
+
+      format = fn ->
+        :counters.add(answers, 1, 1)
+        send(test, :asked)
+        if :counters.get(answers, 1) == 1, do: :batch, else: :record
+      end
+
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: format)
+      {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
+
+      assert_received :asked
+      refute_received :asked
+      assert [%{format: :batch}] = segments(broker, root)
+
+      assert {broker, {:ok, _ranges, [%{format: :batch}]}} =
+               Broker.produce_plan(broker, "events", [record("b", "k")])
+
+      # The open segment keeps its format, and the next one takes what the flag says by then.
+      refute_received :asked
+      {broker, :ok} = Broker.record_seal(broker, Broker.active_roll(broker, root), 1, %{logical: 9, stored: 7}, 1_000)
+      {broker, {:ok, _}} = produce_only(broker, store, "events", [record("c", "k")])
+      assert_received :asked
+
+      assert [%{format: :batch, state: :sealed}, sealed_next] = broker |> segments(root) |> Enum.sort_by(& &1.id)
+      assert Metadata.segment_format(sealed_next) == :record
+    end
+
+    for {named?, attributes} <- [{true, %{a: %{ReplicaIdentity.key() => <<1::128>>}}}, {false, %{}}] do
+      test "a vnode too old for batch segments opens a record one, and producing goes on (primary named: #{named?})", %{
+        store: store
+      } do
+        {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: fn -> :batch end)
+        apply_command = broker.command_fun
+
+        older = fn
+          dsrsm, _topic, command when elem(command, 0) == :register_segment and tuple_size(command) > 5 ->
+            {dsrsm, {:error, {:unsupported_command, {:register_segment, tuple_size(command)}, 10, 9}}}
+
+          dsrsm, topic, command ->
+            apply_command.(dsrsm, topic, command)
+        end
+
+        broker =
+          Broker.set_broker_attributes(%{broker | command_fun: older}, unquote(Macro.escape(attributes)))
+
+        parent = self()
+
+        replicate = fn ref, seg, rs, base, recs, format ->
+          send(parent, {:format, format})
+          FakeSegmentStore.replicate(store, ref, seg, rs, base, recs)
+        end
+
+        assert {broker, {:ok, _}} = Broker.produce(broker, "events", [record("a", "k")], replicate)
+        assert [segment] = segments(broker, root)
+        assert Metadata.segment_format(segment) == :record
+        # What was registered, not what the flag said.
+        assert_received {:format, :record}
+      end
     end
 
     test "the default registers record segments, with the shape every release applies", %{store: store} do

@@ -18,21 +18,35 @@ defmodule Malachi.Cluster.OrphanedFence do
   primary is alive, healthy and among enough replicas, while healing and retention only touch sealed
   segments.
 
-  So this is the level-triggered half. `candidates/2` names the segments to ask about, the caller asks
-  each primary which of them are already fenced, and `plan/3` turns those answers into seal commands.
+  So this is the level-triggered half. `candidates/2` names the copies to ask about, the caller asks each replica
+  which of them are already fenced, and `judge/4` says what each answer calls for: `plan/3` turns a fenced primary
+  into a seal command, and a segment with a fenced follower goes to `Malachi.Cluster.Failover.plan/7`.
   Level-triggered rather than a retry at the source, because a retry only converges while the process
   that owed the seal is alive: `Malachi.BrokerServer` seeds offsets and sequence floors on restart, not
   rolls, so a restart loses the debt for good.
 
-  ## Why no seal quorum here
+  ## What a fenced primary proves
 
-  `Malachi.Cluster.Failover` seals only once its seal quorum answered, and it has to: its primary may be
-  dead, so the committed end is only knowable from the answers every acknowledgement quorum shares a
-  replica with. Here the primary is
-  ALIVE and its store is fenced, and the end it reports is the very number the fencing node itself
-  would have recorded had its metadata write landed. The fence is a latch, so nothing can extend the
-  segment past it. That is the same rule, from the same source,
-  and it needs no new argument.
+  The primary is ALIVE and its store is fenced, and the end it reports is the very number the fencing node itself
+  would have recorded had its metadata write landed. The fence is a latch, so nothing can extend the segment past it.
+
+  That end covers every acknowledged record only if the primary never lost any, and one whose disk was replaced did.
+  So the seal waits for the quorum a failover needs (`Malachi.Cluster.Failover.seal_quorum/1`, the primary being one of
+  the answers): the other replicas are MEASURED, never fenced, and if one of them ends past the primary the segment is
+  sealed the way a failover seals it, at the furthest end.
+
+  Below that quorum the seal needs the other proof there is: the primary is still the process the segment was
+  registered with, so its own copy holds every acknowledged record (`Malachi.Cluster.BlockedRange.lossless?/4`).
+  With it the segment is sealed at the primary's end, as nothing acknowledged is past it. Without it nothing is
+  sealed. The segment is then one an operator may have fenced on the way to sealing it by hand, and sealing it here
+  would record it as if nothing had been lost.
+
+  ## A fenced follower
+
+  Only a failover and an operator's seal fence a follower of an active segment, and both do it on the way to a seal.
+  A follower found fenced is a seal that never landed, and its primary, fenced or not, can no longer be trusted to
+  close a quorum. A fenced primary with writable followers is not that case: every roll, split and merge passes
+  through it, and fencing the followers there would refuse writes of a segment that is only changing hands.
 
   ## Why the pass may not fence
 
@@ -57,6 +71,7 @@ defmodule Malachi.Cluster.OrphanedFence do
   of per-segment state that a leadership change resets anyway.
   """
 
+  alias Malachi.Cluster.Failover
   alias Malachi.Metadata
 
   @typedoc "What a fenced store reports for a segment: where it ended and its size on disk."
@@ -65,11 +80,14 @@ defmodule Malachi.Cluster.OrphanedFence do
   @typedoc "Fence answers per segment: `%{segment_id => answer}`. A segment that is not fenced is absent."
   @type answers :: %{optional(term()) => answer()}
 
-  @doc """
-  The active segments worth asking about, grouped by the primary to ask: `[{primary, [{segment_id,
-  start_offset}]}]`, sorted so a pass is deterministic.
+  @typedoc "What a segment with a fenced copy calls for (`judge/4`)."
+  @type verdict :: {:orphan, answer()} | {:failover, :fenced_follower | :copy_past_fence} | :wait
 
-  Grouped rather than flat because the question is asked in one batched call per primary
+  @doc """
+  The copies worth asking about, grouped by the replica to ask: `[{replica, [{segment_id, start_offset}]}]`, one entry
+  per live replica of the active segments whose primary is live, sorted so a pass is deterministic.
+
+  Grouped rather than flat because the question is asked in batches per replica
   (`Malachi.Cluster.ReplicationServer.fenced_segments/3`): this runs over every active segment on every
   pass, so a call per segment would make the poll's cost scale with the number of ranges.
 
@@ -87,9 +105,71 @@ defmodule Malachi.Cluster.OrphanedFence do
     metadata.segments
     |> Map.values()
     |> Enum.filter(&active_primary_live?(&1, live))
-    |> Enum.group_by(fn %{replica_set: [primary | _]} -> primary end, &{&1.id, &1.start_offset})
-    |> Enum.map(fn {primary, segments} -> {primary, Enum.sort(segments)} end)
+    |> Enum.flat_map(fn segment ->
+      for replica <- segment.replica_set, replica in live, do: {replica, {segment.id, segment.start_offset}}
+    end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.map(fn {replica, segments} -> {replica, Enum.sort(segments)} end)
     |> Enum.sort()
+  end
+
+  @doc """
+  Whether the primary of `segment` is the only one of its replicas that answered `fenced` (`%{replica => answer}`), so
+  `judge/4` needs its followers measured.
+  """
+  @spec primary_alone?(Metadata.segment_meta(), %{Metadata.broker() => answer()}) :: boolean()
+  def primary_alone?(%{replica_set: [primary | followers]}, fenced),
+    do: Map.has_key?(fenced, primary) and not Enum.any?(followers, &Map.has_key?(fenced, &1))
+
+  @doc """
+  What an active `segment` calls for, given the copies of it that answered `fenced`, where the followers that answered
+  end (`measured`, `%{replica => end_offset}`, without fencing them) when `primary_alone?/2`, and whether the primary
+  proves that nothing acknowledged is past its end (`lossless?`), which has to be asked only when `needs_proof?/3`:
+
+    * `{:failover, :fenced_follower}` when a follower is fenced, whatever the primary is;
+    * `{:orphan, answer}` when the primary is, no copy ends past it, and the seal quorum answered or the primary has
+      that proof;
+    * `{:failover, :copy_past_fence}` when the quorum answered and a copy does;
+    * `:wait` otherwise, or when no replica of the segment's present set is fenced.
+  """
+  @spec judge(
+          Metadata.segment_meta(),
+          %{Metadata.broker() => answer()},
+          %{Metadata.broker() => non_neg_integer()},
+          boolean()
+        ) :: verdict()
+  def judge(%{replica_set: [primary | followers] = replica_set}, fenced, measured, lossless?) do
+    cond do
+      Enum.any?(followers, &Map.has_key?(fenced, &1)) -> {:failover, :fenced_follower}
+      Map.has_key?(fenced, primary) -> judge_primary(replica_set, Map.fetch!(fenced, primary), measured, lossless?)
+      true -> :wait
+    end
+  end
+
+  @doc "Whether `judge/4` turns on the primary's own proof: it alone is fenced, below the quorum, and no copy ends past it."
+  @spec needs_proof?(Metadata.segment_meta(), %{Metadata.broker() => answer()}, %{
+          Metadata.broker() => non_neg_integer()
+        }) :: boolean()
+  def needs_proof?(%{replica_set: [primary | _followers] = replica_set} = segment, fenced, measured) do
+    primary_alone?(segment, fenced) and not quorum?(replica_set, measured) and
+      not past_fence?(Map.fetch!(fenced, primary), measured)
+  end
+
+  defp quorum?(replica_set, measured), do: Failover.seal_quorum?(1 + map_size(measured), replica_set)
+
+  defp past_fence?({end_offset, _sizes}, measured),
+    do: Enum.any?(measured, fn {_replica, held} -> held > end_offset end)
+
+  defp judge_primary(replica_set, answer, measured, lossless?) do
+    quorum? = quorum?(replica_set, measured)
+    past_fence? = past_fence?(answer, measured)
+
+    cond do
+      quorum? and past_fence? -> {:failover, :copy_past_fence}
+      quorum? -> {:orphan, answer}
+      not past_fence? and lossless? -> {:orphan, answer}
+      true -> :wait
+    end
   end
 
   @doc """

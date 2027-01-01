@@ -1,8 +1,10 @@
 defmodule Malachi.Log.FramesTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Malachi.BatchCodec
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Record
 
@@ -55,7 +57,8 @@ defmodule Malachi.Log.FramesTest do
       first_timestamp: header.first_timestamp,
       max_timestamp: header.max_timestamp,
       logical_bytes: header.logical_bytes + 1,
-      entries_crc: header.entries_crc
+      entries_crc: header.entries_crc,
+      expiry: {0, nil}
     }
 
     frame = BatchFrame.encode(bad, 0)
@@ -82,5 +85,36 @@ defmodule Malachi.Log.FramesTest do
     assert Frames.first_offset(record_frame("a", 42)) == 42
     assert Frames.first_offset(batch_frame(~w(a), 7)) == 7
     assert Frames.first_offset(<<>>) == nil
+  end
+
+  property "a frame peeked at is where and as long as one that was checked, whole or cut short" do
+    check all(
+            values <- list_of(binary(max_length: 40), min_length: 1, max_length: 5),
+            offset <- integer(0..1_000_000),
+            format <- member_of([:record, :batch]),
+            more <- binary(max_length: 20)
+          ) do
+      [{^offset, frame, size, _summary} | _] = FrameRun.build(format, Enum.map(values, &Record.new/1), offset)
+      assert {:ok, %{base_offset: ^offset, count: count}, ^size, ^more} = Frames.peek_one(format, frame <> more)
+      assert {:ok, %{count: ^count}, ^size, ^more} = Frames.summarize_one(format, frame <> more, :skip)
+
+      for cut <- 0..(size - 1) do
+        part = binary_part(frame, 0, cut)
+        assert Frames.peek_one(format, part) == Frames.summarize_one(format, part, :skip)
+      end
+    end
+  end
+
+  test "what is no frame is told as a scan tells it, and only the CRC is not looked at" do
+    for format <- [:record, :batch] do
+      [{0, frame, size, _summary}] = FrameRun.build(format, [Record.new("value")], 0)
+
+      for bytes <- [<<0::400>>, <<1, 2, 3>>, "x" <> frame],
+          do: assert(Frames.peek_one(format, bytes) == Frames.summarize_one(format, bytes, :skip))
+
+      flipped = binary_part(frame, 0, size - 1) <> <<Bitwise.bxor(:binary.last(frame), 1)>>
+      assert Frames.summarize_one(format, flipped, :skip) == {:error, :bad_crc}
+      assert {:ok, %{base_offset: 0, count: 1}, ^size, <<>>} = Frames.peek_one(format, flipped)
+    end
   end
 end

@@ -1,9 +1,9 @@
 'use strict';
 
 /**
- * The stream, consume, group and routing codecs (keys 24 to 34) and the keyspace hash against the golden
+ * The stream, consume, group and routing codecs (keys 24 to 34, 39 and 40) and the keyspace hash against the golden
  * frames and vectors the Elixir side is tested with (test/support/fixtures/wire/{route,stream,consume,
- * group}_frames.json and keyspace_vectors.json). No server needed. ExUnit runs it
+ * consume_page,group}_frames.json and keyspace_vectors.json). No server needed. ExUnit runs it
  * (test/scripts/wire_streams_js_test.exs), so a byte the two clients disagree on fails the Elixir build too.
  *
  *   node scripts/lib/wire_streams.selftest.js                 checks every frame and vector
@@ -52,13 +52,33 @@ function batch(b) {
   return wire.encodeBatch(entries, b.codec, b.layout);
 }
 
-// A page as the fixtures write it. Its batch is also encoded back from that JSON and compared byte for
-// byte, so the Node encoder of a positioned batch is held to the golden bytes too.
+// A page as the fixtures write it. Its batches are also encoded back from that JSON and compared byte for
+// byte, so the Node encoder of either layout is held to the golden bytes too.
 function pageJson(page) {
-  const { batch: encoded, ...rest } = page;
-  const json = batchJson(encoded, 'positioned');
-  assert.strictEqual(batch(json).toString('hex'), encoded.toString('hex'), 'a positioned batch encodes back');
-  return { ...rest, batch: json };
+  const batches = page.batches.map(({ base_offset: base, batch: encoded }) => {
+    const json = batchJson(encoded, page.layout === 'stored' ? 'plain' : 'positioned');
+    assert.strictEqual(batch(json).toString('hex'), encoded.toString('hex'), 'a batch encodes back');
+    return base === null ? json : { base_offset: base, ...json };
+  });
+  return { ...page, batches };
+}
+
+// What a reader takes from a page of either layout: the count without inflating, and the records past `skip`.
+function checkPages() {
+  const pages = read('consume_page_frames.json').cases.map((c) => {
+    const bytes = Buffer.from(c.hex, 'hex');
+    return c.codec === 'page' ? wire.decodePage(bytes) : wire.decodePush(bytes)[1];
+  });
+  const positions = (page) => wire.pageEntries(page, { maxInflatedBytes: 1000 }).map((e) => e.position);
+  for (const page of pages) assert.strictEqual(wire.pageCount(page), positions(page).length);
+  assert.deepStrictEqual(positions(pages[0]), [[1, 6], [1, 9]], 'stored: the first is skipped, and offsets may jump');
+  assert.deepStrictEqual(positions(pages[1]), [[0, 5], [1, 0]], 'positioned: each record says where it is');
+  assert.deepStrictEqual(positions(pages[2]), []);
+  assert.throws(() => wire.pageEntries(pages[0], { maxInflatedBytes: 1 }), /batch_too_large/);
+
+  const golden = Buffer.from(read('consume_page_frames.json').cases[2].hex, 'hex');
+  golden[golden.length - 3] = 2;
+  assert.throws(() => wire.decodePage(golden), 'an unknown layout is refused');
 }
 
 // Requests the client sends are encoded and compared byte for byte; what the server sends is decoded and
@@ -106,7 +126,7 @@ function main(args) {
   }
 
   let frames = 0;
-  for (const fixture of ['route_frames.json', 'stream_frames.json', 'consume_frames.json', 'group_frames.json']) {
+  for (const fixture of ['route_frames.json', 'stream_frames.json', 'consume_frames.json', 'consume_page_frames.json', 'group_frames.json']) {
     for (const c of read(fixture).cases) {
       const bytes = Buffer.from(c.hex, 'hex');
       if (requests[c.codec]) {
@@ -119,6 +139,8 @@ function main(args) {
       frames++;
     }
   }
+
+  checkPages();
 
   const vectors = read('keyspace_vectors.json');
   let positions = 0;

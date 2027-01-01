@@ -55,7 +55,7 @@ defmodule Malachi.Console.ReadApiMultinodeTest do
 
     Application.put_env(:malachi, :console_fanout, nodes: nodes, timeout_ms: 2_000)
     token = AccessHelper.account!("multinode_viewer", [], :viewer)
-    response = AccessHelper.call(:console, "GET", "/api/v1/producers", token, [])
+    response = AccessHelper.call("GET", "/api/v1/producers", token, [])
 
     assert %{
              status: 200,
@@ -72,7 +72,7 @@ defmodule Malachi.Console.ReadApiMultinodeTest do
 
     # the cluster view asks the same nodes what each says about itself: the node with no producer directory
     # can answer that one, the node that went away cannot
-    cluster = AccessHelper.call(:console, "GET", "/api/v1/cluster", token, [])
+    cluster = AccessHelper.call("GET", "/api/v1/cluster", token, [])
     assert %{status: 200, json: %{"unsupported_nodes" => [^unsupported]}} = cluster
     assert cluster.json["unanswered_nodes"] == [Atom.to_string(gone)]
   end
@@ -86,13 +86,55 @@ defmodule Malachi.Console.ReadApiMultinodeTest do
     assert %{uptime_seconds: uptime, format: %{state: _}, machine_versions: versions} = facts
     assert is_integer(uptime) and is_list(versions)
 
-    # a peer that runs no broker and no scrubber holds no copies and says nothing about damage
-    assert %{answers: [{^answering, %{failed: [], damaged: :not_scrubbed}}]} =
+    # a peer that runs no broker, no scrubber and no metrics holds no copies and says nothing about damage or blocks
+    assert %{answers: [{^answering, %{failed: [], damaged: :not_scrubbed, blocked: []}}]} =
              Fanout.call(:copy_health, [], nodes: [answering], timeout_ms: 2_000)
 
     # and no group coordinator, so no groups
     assert %{answers: [{^answering, %{groups: [], unanswered: 0}}]} =
              Fanout.call(:groups, [], nodes: [answering], timeout_ms: 2_000)
+  end
+
+  test "a request held on one node is read with the outcomes another node wrote for it" do
+    {_peer, holder} = answering_peer("console_audit")
+    {:ok, _pid} = :erpc.call(holder, :supervisor, :start_child, [:kernel_sup, Malachi.AuditLog.child_spec([])])
+
+    admin = %{username: "multinode_admin", ip: "127.0.0.1"}
+
+    {:ok, audit_id} =
+      Malachi.AuditLog.log_event_durably(:mutation_requested, admin, "sessions.revoke.apply", :success, %{
+        mutation: "sessions.revoke"
+      })
+
+    # The node that held the session wrote its refusal there.
+    {:ok, outcome_id} =
+      :erpc.call(holder, Malachi.AuditLog, :log_event_durably, [
+        :session_revoked,
+        admin,
+        "revoke_session",
+        :failure,
+        %{audit_id: audit_id, reason: "session_changed: the session ended", node: Atom.to_string(holder)}
+      ])
+
+    Application.put_env(:malachi, :console_fanout, nodes: [node(), holder], timeout_ms: 2_000)
+    token = AccessHelper.account!("multinode_admin", [], :admin)
+
+    assert %{status: 200, json: detail} = AccessHelper.call("GET", "/api/v1/audit/#{audit_id}", token, [])
+    holder_name = Atom.to_string(holder)
+
+    assert %{
+             "request" => %{"node" => here, "outcome" => "failure", "reason" => "errors.mutations.state_changed"},
+             "outcomes" => [%{"event_id" => ^outcome_id, "node" => ^holder_name, "status" => "failure"}],
+             "unanswered_nodes" => []
+           } = detail
+
+    assert here == Atom.to_string(node())
+
+    # The listing reads each node's own links: the request is listed, and says its outcomes may be elsewhere.
+    assert %{status: 200, json: %{"entries" => entries}} =
+             AccessHelper.call("GET", "/api/v1/audit?mutation=sessions.revoke&actor=multinode_admin", token, [])
+
+    assert [%{"audit_id" => ^audit_id, "outcomes_elsewhere" => true}] = entries
   end
 
   # The object code of a `Malachi.Console.Reads` that has no `producers/1`, compiled without loading it here.

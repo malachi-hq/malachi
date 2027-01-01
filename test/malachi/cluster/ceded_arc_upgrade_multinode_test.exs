@@ -13,12 +13,13 @@ defmodule Malachi.Cluster.CededArcUpgradeMultinodeTest do
   @moduletag :multinode
   @moduletag timeout: 180_000
 
-  import Malachi.Test.MetadataUpgradeGroup
+  import Malachi.Test.UpgradeGroup
 
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.Cluster.MetadataMachine
   alias Malachi.Metadata
-  alias Malachi.Test.MetadataUpgradeGroup
   alias Malachi.Test.RaPeers
+  alias Malachi.Test.UpgradeGroup
 
   @introduced 13
   @older @introduced - 1
@@ -36,7 +37,7 @@ defmodule Malachi.Cluster.CededArcUpgradeMultinodeTest do
     at = :erlang.phash2("events", @size)
     cede = {:cede_arc, {at - 1, at, @size}}
 
-    group = MetadataUpgradeGroup.start([nil, nil, @older], "cede_upgrade")
+    group = UpgradeGroup.start(MetadataMachine, [nil, nil, @older], "cede_upgrade")
     barrier(group)
     await_effective(group, @older)
 

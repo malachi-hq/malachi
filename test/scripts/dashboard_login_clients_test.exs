@@ -1,7 +1,7 @@
 defmodule DashboardLoginClientsTest do
   # POST /login is the browser's login: it asks for the CSRF token its page sets and answers with a cookie,
   # never with the token in its body. A script that logs in there gets a 403 and, reading no token, fails in
-  # whatever quiet way it fails (the Prometheus sidecar retried forever). Scripts log in on POST /token, so
+  # whatever quiet way it fails. Scripts log in on POST /token, so
   # this scans every script the repository ships for a path to /login. The only ones allowed are the
   # fallbacks for a node of an older release, which has no /token.
   use ExUnit.Case, async: true
@@ -51,7 +51,13 @@ defmodule DashboardLoginClientsTest do
     end
   end
 
-  test "the Prometheus sidecar logs in on /token" do
-    assert File.read!(Path.join(@root, "deploy/prometheus/refresh-token.sh")) =~ ~s(curl -sf -X POST "${1}/token")
+  test "the Prometheus stack logs in nowhere and holds no password: it scrapes with an API token" do
+    files = Path.wildcard(Path.join(@root, "deploy/prometheus/*"))
+    assert length(files) >= 5
+
+    for file <- files do
+      text = File.read!(file)
+      refute text =~ ~r/_PASS\b|-X POST/, "#{file} logs in"
+    end
   end
 end

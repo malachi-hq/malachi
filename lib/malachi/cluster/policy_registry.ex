@@ -24,7 +24,11 @@ defmodule Malachi.Cluster.PolicyRegistry do
 
   @type t :: %__MODULE__{policies: %{Policy.name() => Policy.t()}}
 
-  @type command :: {:define_policy, Policy.name(), Policy.t()} | {:delete_policy, Policy.name()}
+  @type command ::
+          {:define_policy, Policy.name(), Policy.t()}
+          | {:define_policy, Policy.name(), Policy.t(), Policy.t() | nil}
+          | {:delete_policy, Policy.name()}
+          | {:delete_policy, Policy.name(), Policy.t() | nil}
 
   @behaviour Malachi.Cluster.MachineVersion
 
@@ -34,7 +38,8 @@ defmodule Malachi.Cluster.PolicyRegistry do
 
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion
-  def command_versions, do: %{{:define_policy, 3} => 3, {:delete_policy, 2} => 3}
+  def command_versions,
+    do: %{{:define_policy, 3} => 3, {:delete_policy, 2} => 3, {:define_policy, 4} => 17, {:delete_policy, 3} => 17}
 
   @doc """
   Applies a `command` at the group's effective machine `version`, returning `{new_state, reply}`.
@@ -43,13 +48,21 @@ defmodule Malachi.Cluster.PolicyRegistry do
   The definition is validated against the fields `version` admits (`Malachi.Cluster.Policy.validate/3`),
   never against what this build knows: `version` is replicated, so every member reaches the same answer
   while some still run older code. A field above it is refused as
-  `{:unsupported_policy_field, name, since, version}`, anything else that is not a policy as
+  `{:unsupported_policy_field, name, since, version}`, one without another it requires as
+  `{:missing_policy_field, name, required}`, anything else that is not a policy as
   `:invalid_policy`.
 
   `:delete_policy` is idempotent and does **not** look for topics pointing at the name: a topic whose
   policy is undefined holds its data (see `Malachi.Cluster.Retention.effective/4`), and making the delete
   conditional on a scan of every vnode's topics is not something this registry can do. The admin facade
   checks for bound topics before it submits one (`Malachi.Policies.delete/3`).
+
+  The four-element `:define_policy` and three-element `:delete_policy` are the same commands made
+  compare-and-set (version 17): they carry the definition the caller saw, `nil` for a name it saw
+  undefined, and apply only while the stored one is still exactly that. Anything else is refused as
+  `{:error, :policy_changed}` with the state untouched, so a change previewed against one definition can
+  never land on another. The definition is compared by value, so a policy changed and changed back still
+  matches: what the caller previewed is what it replaces.
   """
   @spec apply(t(), command(), non_neg_integer()) :: {t(), term()}
   def apply(%__MODULE__{} = state, {:define_policy, name, policy}, version) do
@@ -60,9 +73,24 @@ defmodule Malachi.Cluster.PolicyRegistry do
       {true, {:error, {:unsupported_policy_field, field, since}}} ->
         {state, {:error, {:unsupported_policy_field, field, since, version}}}
 
+      {true, {:error, {:missing_policy_field, _field, _required} = reason}} ->
+        {state, {:error, reason}}
+
       _invalid ->
         {state, {:error, :invalid_policy}}
     end
+  end
+
+  def apply(%__MODULE__{} = state, {:define_policy, name, policy, expected}, version) do
+    if Map.get(state.policies, name) == expected,
+      do: __MODULE__.apply(state, {:define_policy, name, policy}, version),
+      else: {state, {:error, :policy_changed}}
+  end
+
+  def apply(%__MODULE__{} = state, {:delete_policy, name, expected}, version) do
+    if Map.get(state.policies, name) == expected,
+      do: __MODULE__.apply(state, {:delete_policy, name}, version),
+      else: {state, {:error, :policy_changed}}
   end
 
   def apply(%__MODULE__{} = state, {:delete_policy, name}, _version) do

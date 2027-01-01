@@ -28,6 +28,8 @@ on:
       - lib/malachi/cluster/scrubber.ex
       - lib/malachi/cluster/self_healing.ex
       - lib/malachi/cluster/heal_coordinator.ex
+      - lib/malachi/cluster/rotted_tail.ex
+      - lib/malachi/cluster/sealed_overrun.ex
       - .github/workflows/storage-chaos.yml
   schedule:
     - cron: '17 5 * * 1'
@@ -40,8 +42,8 @@ jobs:
   storage-chaos:
     name: Storage chaos certification
     runs-on: ubuntu-latest
-    # Two clusters, two checker windows (150s and 180s) and six node restarts: estimated at 10 to 14 minutes,
-    # to be replaced by the first measured run. Twice that is stuck rather than slow.
+    # Three clusters, three checker windows (150s, 180s and 150s) and seven node restarts: estimated at 14 to 19
+    # minutes, to be replaced by the first measured run. Well past that is stuck rather than slow.
     timeout-minutes: 30
 
     steps:
@@ -61,6 +63,10 @@ jobs:
         env:
           SRV_CPUSET: '1,2,3'
           LT_CPUSET: '0'
+          # A pull request and a dispatch certify batch segments and verbatim replication, the weekly run the shape
+          # every release knows: both stay in use for as long as a cluster can run without the flags.
+          VERBATIM_REPLICATION: ${{ github.event_name == 'schedule' && '0' || '1' }}
+          BATCH_FORMAT: ${{ github.event_name == 'schedule' && '0' || '1' }}
           CHAOS_COMMAND: scripts/docker-storage-chaos.sh
           CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
         run: |

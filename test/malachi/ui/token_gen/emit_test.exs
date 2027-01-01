@@ -16,7 +16,7 @@ defmodule Malachi.UI.TokenGen.EmitTest do
   test "names the four outputs, in a fixed order" do
     assert TokenGen.outputs() == [
              "assets/src/styles/tokens.css",
-             "tui/src/theme/generated.rs",
+             "tui/crates/malachi-tui-core/src/theme/generated.rs",
              "lib/malachi/ui/tokens.ex",
              "docs/design/tokens.snapshot.json"
            ]
@@ -91,7 +91,7 @@ defmodule Malachi.UI.TokenGen.EmitTest do
   end
 
   describe "generated.rs" do
-    setup do: %{rust: generate()["tui/src/theme/generated.rs"]}
+    setup do: %{rust: generate()["tui/crates/malachi-tui-core/src/theme/generated.rs"]}
 
     test "declares one field per terminal token and every tier per theme", %{rust: rust} do
       assert rust =~ "use ratatui::style::Color;\n"
@@ -99,7 +99,7 @@ defmodule Malachi.UI.TokenGen.EmitTest do
       assert rust =~
                "pub struct Palette {\n    pub background: Color,\n    pub foreground: Color,\n    pub state_on: Color,"
 
-      for name <- ~w(TRUECOLOR_LIGHT TRUECOLOR_DARK ANSI256_LIGHT ANSI256_DARK ANSI16) do
+      for name <- ~w(TRUECOLOR_LIGHT TRUECOLOR_DARK ANSI256_LIGHT ANSI256_DARK ANSI16 NONE) do
         assert rust =~ "pub const #{name}: Palette = Palette {\n"
       end
 
@@ -118,6 +118,14 @@ defmodule Malachi.UI.TokenGen.EmitTest do
 
       assert rust =~
                ~r/pub const PAINTED_TRUECOLOR_LIGHT: Surface = Surface \{\n    background: Color::Rgb\(\d+, \d+, \d+\),/
+    end
+
+    test "a terminal without color gets none, in any field", %{rust: rust} do
+      [_before, none] = String.split(rust, "pub const NONE: Palette = Palette {\n")
+      [fields, _after] = String.split(none, "};", parts: 2)
+      values = Regex.scan(~r/: (Color::\w+)/, fields, capture: :all_but_first)
+      assert length(values) > 2
+      assert Enum.uniq(values) == [["Color::Reset"]]
     end
 
     test "writes the 16 color tier exactly as declared", %{rust: rust} do

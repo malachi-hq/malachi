@@ -86,11 +86,90 @@ defmodule Malachi.MetadataPropertyTest do
     end
   end
 
+  # A range id is what segments, their files, read positions and checkpoints are named by, so a topic created
+  # under the name of a deleted one is another topic only while no range id is ever handed out twice.
+  property "no range id is ever used twice, whatever is deleted and created again" do
+    check all(ops <- StreamData.list_of(op(), max_length: 60), max_runs: 300) do
+      Enum.reduce(ops, {Metadata.new(), MapSet.new()}, fn op, {state, seen} ->
+        next = apply_op(state, op)
+        born = MapSet.new(Map.keys(next.ranges) -- Map.keys(state.ranges))
+        assert MapSet.disjoint?(born, seen), "#{inspect(op)} handed out #{inspect(born)} again"
+        {next, MapSet.union(seen, born)}
+      end)
+    end
+  end
+
   defp within_known_end?(state, range_id, start) do
     segments = Metadata.segments_of_range(state, range_id)
     sealed_ends = for %{length: length} = seg <- segments, is_integer(length), do: seg.start_offset + length
 
     Enum.any?(segments, &(&1.state == :active)) or sealed_ends == [] or start <= Enum.max(sealed_ends)
+  end
+
+  # The compare-and-set binding (machine version 17): from any state the operations reach, a binding that is
+  # not the topic's current one is refused and changes nothing, and the current one does what the plain bind
+  # does. The topic may have been retired and created again, which is what the root seq in the binding is for.
+  property "a compare-and-set binding applies only against the topic's current binding" do
+    check all(
+            ops <- StreamData.list_of(op(), max_length: 30),
+            topic <- StreamData.member_of(@topic_pool),
+            name <- StreamData.member_of([nil, "p1", "p2"]),
+            guessed <- binding_guess(),
+            max_runs: 200
+          ) do
+      state = run(ops)
+      current = Metadata.binding(state, topic)
+      cas = {:bind_topic_policy, topic, name, guessed}
+
+      cond do
+        current == nil ->
+          assert {^state, {:error, reply}} = Metadata.apply(state, cas)
+          assert reply in [:no_such_topic, :migrating]
+
+        guessed != current ->
+          assert {^state, {:error, reply}} = Metadata.apply(state, cas)
+          assert reply in [:binding_changed, :migrating]
+
+        true ->
+          assert Metadata.apply(state, cas) == Metadata.apply(state, {:bind_topic_policy, topic, name})
+      end
+
+      assert Metadata.apply(state, {:bind_topic_policy, topic, name, current || guessed}) ==
+               if(current,
+                 do: Metadata.apply(state, {:bind_topic_policy, topic, name}),
+                 else: Metadata.apply(state, cas)
+               )
+    end
+  end
+
+  defp binding_guess do
+    StreamData.fixed_map(%{
+      root: StreamData.one_of([StreamData.constant(nil), StreamData.integer(0..6)]),
+      policy: StreamData.member_of([nil, "p1", "p2"])
+    })
+  end
+
+  # The delete an operator orders (machine version 20): from any state the operations reach, a root that is not the
+  # topic's current one changes nothing, and the current one does what the delete by name does.
+  property "a delete that names a root range applies only to the topic that has it" do
+    check all(
+            ops <- StreamData.list_of(op(), max_length: 30),
+            topic <- StreamData.member_of(@topic_pool),
+            guessed <- StreamData.integer(0..6),
+            max_runs: 200
+          ) do
+      state = run(ops)
+      by_name = Metadata.apply(state, {:retire_topic, topic})
+
+      case state |> Metadata.ranges_of_topic(topic) |> Metadata.root_seq() do
+        ^guessed ->
+          assert Metadata.apply(state, {:retire_topic, topic, guessed}) == by_name
+
+        current ->
+          assert {^state, {:error, reply}} = Metadata.apply(state, {:retire_topic, topic, guessed})
+          assert reply in if(current, do: [:topic_changed, :legal_hold], else: [:no_such_topic])
+      end
+    end
   end
 
   property "the machine is deterministic (same ops -> same state)" do
@@ -128,7 +207,7 @@ defmodule Malachi.MetadataPropertyTest do
     StreamData.one_of([
       StreamData.tuple({StreamData.constant(:create_topic), StreamData.member_of(@topic_pool)}),
       StreamData.tuple({StreamData.constant(:seal_topic), StreamData.member_of(@topic_pool)}),
-      StreamData.tuple({StreamData.constant(:delete_topic), StreamData.member_of(@topic_pool)}),
+      StreamData.tuple({StreamData.constant(:retire_topic), StreamData.member_of(@topic_pool)}),
       StreamData.tuple({StreamData.constant(:split), StreamData.positive_integer()}),
       StreamData.tuple({StreamData.constant(:merge), StreamData.positive_integer()}),
       StreamData.tuple(
@@ -150,7 +229,7 @@ defmodule Malachi.MetadataPropertyTest do
 
   defp apply_op(state, {:create_topic, name}), do: command(state, {:create_topic, name, @keyspace_bits})
   defp apply_op(state, {:seal_topic, name}), do: command(state, {:seal_topic, name})
-  defp apply_op(state, {:delete_topic, name}), do: command(state, {:delete_topic, name})
+  defp apply_op(state, {:retire_topic, name}), do: command(state, {:retire_topic, name})
 
   defp apply_op(state, {:split, picker}) do
     case pick_active_range(state, picker) do

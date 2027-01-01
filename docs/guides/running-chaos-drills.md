@@ -1,6 +1,6 @@
 # Running the chaos drills
 
-Five harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
+Seven harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
 runs, and certify that a set of invariants held. They are the repo's version of NorthGuard's
 certification pipeline: not tests of code paths, but proof that the system as deployed survives the
 things that actually happen to it.
@@ -58,6 +58,19 @@ chaos ends: errors *during* an event are expected, errors after it are not.
 
 `CHECKER_WINDOW_S` (default 150) sets how long the durability checker runs, and so roughly how long
 the drill takes.
+
+This drill, the storage drill and the config drill can run with either storage flag on or off. They switch the flags on
+once the cluster is up, start no traffic until all three nodes see them, and the result says which ran
+(`details.verbatim_replication`, `details.batch_format`).
+
+| Drill | `VERBATIM_REPLICATION` | `BATCH_FORMAT` |
+|---|---|---|
+| node faults | 1 | 0, what a cluster writes until an operator switches the format on |
+| storage corruption | 1, and 0 on the weekly run | 1, and 0 on the weekly run |
+| config deployment | 1 | 1 |
+
+Both shapes stay in use, so CI runs both. The Publish results workflow has a `batch_format` input that runs the node
+drill with batches; that run skips the load tests.
 
 ## Storage corruption
 
@@ -168,12 +181,60 @@ This is the drill an in-process test cannot stand in for: it takes away the oper
 processes and every copy of the ring held in memory. Before the ring was durable, the second event
 came back believing the environment and orphaned the metadata the reshard had moved.
 
-> **Currently red, and not because of the ring.** The two shared closing invariants below (acked-write
-> survival and the post-chaos produce) fail on this drill today: a sharded control plane returns from a
-> full-cluster restart healthy but unable to serve metadata writes. That is
-> [#136](https://github.com/malachi-hq/malachi/issues/136), which reproduces on `main`, reproduces with
-> no reshard involved, and does not reproduce on an unsharded cluster. The two events above, which are
-> what this drill certifies, pass.
+## Batch format activation
+
+```bash
+scripts/docker-format-chaos.sh
+```
+
+What the [operations guide](operations.md#the-batch-storage-format) tells an operator to do, done under load, and the
+rollbacks it says are refused. Four builds take part, each from its own tree: the last release before the flag
+(`READER_REF`, v0.29.3), a release that cannot read a batch segment at all (`BLIND_REF`, v0.25.0), your working tree,
+and your working tree with the upgrade drill's canary applied, which stands for the release after it.
+
+- **activation**: the cluster goes from the reader release to your tree under the release's machine version pin, where
+  the flag must be refused. The pin is removed node by node. Enabling the flag without accepting the floor must change
+  nothing, and with it every data directory must rise to format 3 and new segments must be batches.
+- **the next build, deployed and rolled back**: every node goes to the canary build and back, over batch segments.
+- **refused rollbacks**: node 3 is started on each of the two releases. Each start must exit 78 with the format
+  marker's refusal and leave the data directory byte for byte what it was. The older release is then started on an
+  **empty** volume, which has no marker to refuse it: the cluster flag must.
+- **a new node on an old release**: a fourth node, with a name and an empty volume of its own, is started on each of the
+  two releases, listing itself in `MALACHI_LOG_NODES` with the other three. It must stop at boot, unable to read the
+  durable ring, and the cluster must never have counted it as a member, so no segment can have been placed on it.
+
+Every write acknowledged in any phase must be readable at the end, and the swaps are certified as in the upgrade drill
+below. What no drill covers is a node of an older release whose `MALACHI_LOG_NODES` names the cluster but not the node
+itself: that one can get in, which is why the operations guide has every broker listed.
+
+## Growing a single node
+
+```bash
+scripts/docker-grow-chaos.sh
+```
+
+What the [operations guide](operations.md#growing-a-single-node-into-a-cluster) tells an operator to do, done under
+load. Node 1 starts as a single node; the other two join it in place.
+
+- **single node**: node 1 starts alone, the storage flags are switched on, and the checker produces to it beside
+  background traffic over twelve topics, in segments of 1 MB. The run fails if node 1 sealed nothing, since the growth
+  would then have nothing to copy.
+- **growth under load**: with the checker producing through node 1, nodes 2 and 3 start with the three-node list. They
+  must not serve while node 1 is still configured alone. Node 1 is recreated with the list, and node 2 is killed with
+  SIGKILL mid-growth and started again. All three must end healthy with no refusal, and every static control-plane
+  store must count the three as voters.
+- **the replication factor**: every sealed segment, written when node 1 held the only copy, must reach three copies,
+  with the heal capped at 8 segments a pass so the pacing binds. The result records the segments sealed at the growth
+  and the seconds from node 1's reconfiguration to the last copy. The wait scales with the work: twice the heal passes
+  the segments short at the growth take at that cap, one pass every 5 seconds, and never less than 600 seconds
+  (`COPIES_TIMEOUT_S` fixes it instead, `COPIES_FLOOR_S` moves the floor).
+- **a broker lost and back**: node 3 is stopped while the others take writes and started again; every sealed segment
+  must reach three copies again. Both waits are recorded, so the heal pacing cannot slow ordinary recovery unseen.
+- **shrinking**: node 1 recreated alone must exit 78, and come back once its list names the three.
+
+Every write acknowledged in phases 1, 2 and 4 must be readable through each node, and the control plane must have
+converged. Its own workflow runs it on pull requests that change what the growth goes through, and on demand
+(`records_window_s` gives the single node more data to copy).
 
 ## Rolling upgrade and rollback
 
@@ -189,7 +250,9 @@ merge is tagged, so when your tree's code (`lib`, `config`, `mix.lock`) is the n
 on `main`, that is the newest release whose code differs (a release that only changed the docs is
 skipped); when your tree changes the code, it is the newest release. OLD must serve the stream keys, which
 the checker and the traffic speak and nothing else, and no client speaks both them and the keys before them,
-so a roll under traffic from a release that predates them cannot be measured at all. When the release chosen
+so a roll under traffic from a release that predates them cannot be measured at all. (`fetch_range` changed its key and
+page format in 0.30.0. The checker, and no other client, falls back to the older key on a node that does not know the
+new one, so the drill can roll from the releases before it.) When the release chosen
 by default predates them, OLD is your working tree itself, and that release becomes **DATA**, built from its
 own tree too, whose data phase 0 (below) carries over; an `OLD_REF` that predates them is refused. A cluster
 that starts on OLD has the stream keys switched on, as in every drill, and they stay on through every roll
@@ -226,8 +289,8 @@ node keeping its volume across every swap:
   vnode the split created. This must succeed.
 - **roll forward, finalize, flip, refused rollback**: forward again under the pin, then the pin is
   removed node by node, which moves the control plane to the new machine version, where the canary
-  command applies. The flag is switched on, which raises every data directory to format 2. Node 3 is
-  then started on OLD: it must exit 78 with the format marker's refusal, its data directory (the segment
+  command applies. The flag is switched on, which raises every data directory to format 4, and then
+  `verbatim_replication`, under the traffic of the phase. Node 3 is then started on OLD: it must exit 78 with the format marker's refusal, its data directory (the segment
   files and the control plane's state beside them) must be byte for byte what it was, and the other two
   must keep serving. It then goes back to NEW.
 
@@ -289,7 +352,9 @@ CI keeps that file current: the Publish results workflow runs the node-fault dri
 main and commits its record, failures included. The Rolling upgrade certification workflow runs the
 upgrade drill every night and on demand, and publishes the nightly record the same way to
 `benchmark/published/chaos-upgrade.json`, rendered as the
-[Rolling upgrade certification results](../generated/chaos-upgrade-results.md) page. No other drill is
+[Rolling upgrade certification results](../generated/chaos-upgrade-results.md) page. A second job of it runs the batch
+format activation drill and publishes `benchmark/published/chaos-format.json`, rendered as the
+[Batch format activation certification results](../generated/chaos-format-results.md) page. No other drill is
 published. The storage-corruption
 drill also runs in CI (the Storage chaos certification workflow: on demand, weekly, and on pull requests
 that touch storage, replication, repair or the drill). It is not a required check, and it publishes
@@ -309,11 +374,13 @@ Every check reports through `fail` rather than exiting, so a run always reaches 
 see every broken invariant in one pass instead of only the first.
 
 A failed run keeps what only its scratch directory held under `tmp/chaos/evidence/<time>-<commit>/`: the
+whole log of each of the three nodes, taken before the teardown, a cluster that never converged included, and the
 saved log of every container it replaced (`NN-node-logs`, with `index.txt` naming each step and
 `images.txt` its image) and the log of each checker window (`NN-checker-logs`). Set
 `CHAOS_KEEP_EVIDENCE=always` to keep them on a passing run too; the upgrade workflow does, and keeps the
 artifact 30 days, so a failure can be read against the passing runs before it. Never the run's cookie or
-distribution certificates.
+distribution certificates. In CI the node-fault drill uploads them as the `chaos-node-evidence` artifact, on a
+failure only and for 14 days, apart from the `chaos-results` that are published.
 
 When an outage wait goes 25 seconds (`OUTAGE_SNAPSHOT_AFTER_S`) without an ack, the upgrade drill asks every
 node, in the background, what it sees: its membership live set, each vnode's ra members, the vnodes it runs

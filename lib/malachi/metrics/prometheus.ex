@@ -7,6 +7,8 @@ defmodule Malachi.Metrics.Prometheus do
   """
 
   alias Malachi.Histogram
+  alias Malachi.Metadata
+  alias Malachi.Metrics.ConsumeCounters
 
   @content_type "text/plain; version=0.0.4; charset=utf-8"
 
@@ -17,11 +19,23 @@ defmodule Malachi.Metrics.Prometheus do
   @doc """
   Builds the exposition text (as iodata) from a system snapshot, the topic overview, the storage flush
   histogram (`Malachi.Metrics.storage_flush_histogram/0`) and the retention counters
-  (`Malachi.Metrics.retention_snapshot/0`; a node with none when omitted), and the machine versions of
-  the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`).
+  (`Malachi.Metrics.retention_snapshot/0`; a node with none when omitted), the machine versions of
+  the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`), the
+  consumer group lag (`Malachi.Metrics.group_lag_snapshot/0`), and the blocked ranges
+  (`Malachi.Metrics.blocked_ranges/0`, `nil` when no healer here has counted them), and how consumers were served
+  (`Malachi.Metrics.ConsumeCounters.snapshot/0`).
   """
-  @spec export(map(), [map()], map(), map(), [map()]) :: iodata()
-  def export(system, topics, flush, retention \\ empty_retention(), machine_versions \\ []) do
+  @spec export(map(), [map()], map(), map(), [map()], map(), non_neg_integer() | nil, map()) :: iodata()
+  def export(
+        system,
+        topics,
+        flush,
+        retention \\ empty_retention(),
+        machine_versions \\ [],
+        group_lag \\ %{records: [], unmeasured: 0},
+        blocked_ranges \\ nil,
+        consume \\ ConsumeCounters.snapshot()
+      ) do
     mem = system.memory
     ops = system.operations
 
@@ -53,7 +67,8 @@ defmodule Malachi.Metrics.Prometheus do
         {[action: "subscribe"], system.rate_limiting.subscribe_blocked},
         # Login throttling has no series here: it is `malachi_dashboard_auth_total{outcome="blocked"}`, and a
         # second series for the same event would count it twice in a `sum by (action)`.
-        {[action: "dashboard_api"], system.rate_limiting.dashboard_api_blocked}
+        {[action: "dashboard_api"], system.rate_limiting.dashboard_api_blocked},
+        {[action: "api_token"], system.rate_limiting.api_token_blocked}
       ]),
       metric("malachi_connection_limit_blocked_total", :counter, "Connections blocked by limits", [
         {[], system.rate_limiting.connection_blocks}
@@ -137,6 +152,19 @@ defmodule Malachi.Metrics.Prometheus do
         [{[], ops.purged_offsets}]
       ),
       metric(
+        "malachi_segments_sealed_with_loss_total",
+        :counter,
+        "Single-copy segments sealed past a rotted tail, declaring offsets lost that no copy can serve",
+        [{[], ops.segments_sealed_with_loss}]
+      ),
+      metric(
+        "malachi_offsets_declared_lost_total",
+        :counter,
+        "Offsets those seals declared lost: bound=exact counted exactly, bound=upper an upper bound past a " <>
+          "stretch that could not be read; offsets, not records",
+        [{[bound: "exact"], ops.offsets_lost_exact}, {[bound: "upper"], ops.offsets_lost_upper}]
+      ),
+      metric(
         "malachi_storage_failures_total",
         :counter,
         "Storage operations that failed on a segment copy, which was then taken out of service, by reason " <>
@@ -204,6 +232,22 @@ defmodule Malachi.Metrics.Prometheus do
           "crashing (non-zero outside a rolling upgrade means a bug)",
         unexpected_message_samples(ops.unexpected_messages)
       ),
+      metric(
+        "malachi_dist_busy_total",
+        :counter,
+        "Processes the VM suspended because a peer's distribution buffer was full, by peer and sender (a total " <>
+          "that keeps growing on one peer means that peer reads slower than this node sends to it)",
+        for(
+          %{peer: peer, sender: sender, count: count} <- system.distribution.busy,
+          do: {[peer: peer, sender: sender], count}
+        )
+      ),
+      metric(
+        "malachi_dist_buffer_busy_limit_bytes",
+        :gauge,
+        "Distribution buffer busy limit the VM applies, per peer (MALACHI_DIST_BUF_BUSY_LIMIT_KB)",
+        [{[], system.distribution.buffer_busy_limit_bytes}]
+      ),
       histogram(
         "malachi_storage_flush_duration_seconds",
         "Group-commit flush latency: the write plus sync every acknowledged produce waits behind",
@@ -221,8 +265,38 @@ defmodule Malachi.Metrics.Prometheus do
       ),
       topic_metrics(topics),
       retention_metrics(retention),
-      machine_version_metrics(machine_versions)
+      group_lag_metrics(group_lag),
+      blocked_ranges_metric(blocked_ranges),
+      machine_version_metrics(machine_versions),
+      consume_metrics(consume)
     ]
+  end
+
+  defp consume_metrics(consume) do
+    inflated = for {{:inflated, reason}, pages} <- Enum.sort(consume), do: {"inflated", to_string(reason), pages}
+
+    [
+      metric(
+        "malachi_consume_pages_total",
+        :counter,
+        "Pages of records sent to consumers: stored in the batches they are stored in, inflated record by record " <>
+          "for the reason given",
+        for {mode, reason, pages} <- [{"stored", "none", Map.fetch!(consume, {:page, :stored})} | inflated] do
+          {[mode: mode, reason: reason], pages}
+        end
+      ),
+      sealed_reads_metric(consume)
+    ]
+  end
+
+  defp sealed_reads_metric(consume) do
+    metric(
+      "malachi_consume_sealed_reads_total",
+      :counter,
+      "Reads of sealed segments for consumers, by path: local read this node's copy in the consumer's own process, " <>
+        "server asked a replication server, here or on another node",
+      for(path <- [:local, :server], do: {[path: to_string(path)], Map.fetch!(consume, {:sealed_read, path})})
+    )
   end
 
   @doc "What `Malachi.Metrics.retention_snapshot/0` answers on a node that never swept nor skipped."
@@ -231,13 +305,55 @@ defmodule Malachi.Metrics.Prometheus do
     %{
       skips: [],
       expired: [],
+      ttl_reclaimed: [],
+      ttl_filtered: [],
       orphans_left: [],
       orphans_removed: 0,
       unresolved_policies: [],
       held: [],
+      group_lags: [],
+      pinned: [],
+      pin_overrides: [],
+      backlogs: [],
+      backlog_refused: [],
       failures: Map.new(Malachi.Metrics.retention_failure_replies(), &{&1, 0}),
       sweeps: %{buckets: Enum.map(Histogram.edges(), &{&1, 0}), count: 0, sum_us: 0, created: 0.0}
     }
+  end
+
+  defp group_labels(row), do: [topic: row.topic, reader: row.reader, group: row.group]
+
+  defp group_lag_metrics(group_lag) do
+    [
+      metric(
+        "malachi_group_records_behind",
+        :gauge,
+        "Records of a topic a consumer group has not read, the active segments included, for every group that " <>
+          "committed an offset there; reported by the node that leads the topic's metadata, so add the nodes up. " <>
+          "After a range splits, what a group had left of it is not counted from its first commit in one of " <>
+          "the new ranges until it commits in the others; reader=other adds up the groups past the label cap",
+        Enum.map(group_lag.records, &{group_labels(&1), &1.records})
+      ),
+      metric(
+        "malachi_group_lag_unmeasured",
+        :gauge,
+        "Consumer groups with no malachi_group_records_behind in the latest pass, because the node that leads " <>
+          "one of the ranges they read did not say where it ends (it did not answer, or has yet to recover the range), " <>
+          "or the metadata could not be read; a vnode with no leader reports nothing here",
+        [{[], group_lag.unmeasured}]
+      )
+    ]
+  end
+
+  defp blocked_ranges_metric(blocked_ranges) do
+    metric(
+      "malachi_blocked_ranges",
+      :gauge,
+      "Ranges that refuse writes because too few replicas of their active segment are left to seal it, at the latest " <>
+        "heal pass; reported by the node that heals them, so add the nodes up. No series means this node heals none, " <>
+        "or could not read them, not that none is blocked",
+      if(blocked_ranges == nil, do: [], else: [{[], blocked_ranges}])
+    )
   end
 
   # The retention series. Skips carry `topic`, `reader` and `group`, which `Malachi.Metrics` keeps
@@ -261,7 +377,9 @@ defmodule Malachi.Metrics.Prometheus do
         :counter,
         "Times a consumer was moved past data no longer served, counted once per distinct skip; " <>
           "cause=expired is data retention or an operator removed, cause=purged a stretch below the range's " <>
-          "logical start (an operator's purge); origin=cursor is a reader that fell behind, origin=start one " <>
+          "logical start (an operator's purge), cause=lost a stretch a seal declared lost or an ancestor's no copy " <>
+          "that answered could read, cause=ttl messages removed after their TTL; origin=cursor is a reader that fell " <>
+          "behind, origin=start one " <>
           "that had no position; " <>
           "reader=group names the group, reader=none is a fetch outside a group and reader=other a group " <>
           "folded by the label cap (both with an empty group)",
@@ -278,7 +396,7 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_retention_segments_expired_total",
         :counter,
-        "Sealed segments the retention sweep expired, per topic",
+        "Sealed segments the retention sweep expired, per topic, those that went for their messages' TTL apart",
         Enum.map(retention.expired, &{[topic: &1.topic], &1.segments})
       ),
       metric(
@@ -286,6 +404,25 @@ defmodule Malachi.Metrics.Prometheus do
         :counter,
         "Bytes the retention sweep expired, per topic",
         Enum.map(retention.expired, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_ttl_segments_reclaimed_total",
+        :counter,
+        "Sealed segments the retention sweep removed because every message in them was past its TTL, per topic",
+        Enum.map(retention.ttl_reclaimed, &{[topic: &1.topic], &1.segments})
+      ),
+      metric(
+        "malachi_ttl_bytes_reclaimed_total",
+        :counter,
+        "Bytes of those segments, per topic",
+        Enum.map(retention.ttl_reclaimed, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_ttl_offsets_filtered_total",
+        :counter,
+        "Offsets consumer reads passed because their messages were past their TTL and still stored, per topic; " <>
+          "counted again each time they are read, and an upper bound where a range reads the history of the one it split from",
+        Enum.map(retention.ttl_filtered, &{[topic: &1.topic], &1.offsets})
       ),
       metric(
         "malachi_retention_orphan_directories_left_total",
@@ -325,6 +462,61 @@ defmodule Malachi.Metrics.Prometheus do
         :gauge,
         "Bytes on disk a legal hold kept from the latest retention sweep, per held topic",
         Enum.map(retention.held, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_retention_group_unread_bytes",
+        :gauge,
+        "Bytes on disk of sealed segments a consumer group its topic's policy lists has not read, at the " <>
+          "latest retention sweep; the active segment is not counted, and a segment read in part counts in " <>
+          "proportion; reader=other sums the groups folded by the label cap",
+        Enum.map(retention.group_lags, &{group_labels(&1), &1.unread_bytes})
+      ),
+      metric(
+        "malachi_retention_group_headroom_seconds",
+        :gauge,
+        "Time left before age retention removes the oldest sealed data that group has not read, the pin's " <>
+          "max_pin_age_ms included when it is on; 0 in a sweep where max_pin_bytes releases some of it, which " <>
+          "malachi_retention_pinned_bytes shows coming; no series while nothing it has not read can expire by age",
+        for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels(lag), ms / 1000})
+      ),
+      metric(
+        "malachi_retention_segments_pinned",
+        :gauge,
+        "Sealed segments a consumer group kept from the latest retention sweep because it has not read them; " <>
+          "one that two groups keep counts for both",
+        Enum.map(retention.pinned, &{group_labels(&1), &1.segments})
+      ),
+      metric(
+        "malachi_retention_pinned_bytes",
+        :gauge,
+        "Bytes on disk of those segments",
+        Enum.map(retention.pinned, &{group_labels(&1), &1.bytes})
+      ),
+      metric(
+        "malachi_retention_pin_overrides_total",
+        :counter,
+        "Sealed segments the sweep deleted although a consumer group had not read them, because the pin " <>
+          "reached a cap: cap=age is max_pin_age_ms, cap=bytes is max_pin_bytes",
+        Enum.map(retention.pin_overrides, &{[topic: &1.topic, cap: &1.cap], &1.segments})
+      ),
+      metric(
+        "malachi_backlog_bytes",
+        :gauge,
+        "Sealed bytes the slowest counted consumer group of a topic under a backlog quota has not read; every " <>
+          "node reports the same topics, so take the maximum across nodes, not the sum",
+        Enum.map(retention.backlogs, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_backlog_limit_bytes",
+        :gauge,
+        "The backlog quota of those topics (backlog_max_bytes)",
+        Enum.map(retention.backlogs, &{[topic: &1.topic], &1.limit})
+      ),
+      metric(
+        "malachi_backlog_refused_total",
+        :counter,
+        "Appends this node refused with backlog_full, per topic",
+        Enum.map(retention.backlog_refused, &{[topic: &1.topic], &1.appends})
       ),
       histogram(
         "malachi_retention_sweep_duration_seconds",
@@ -403,6 +595,17 @@ defmodule Malachi.Metrics.Prometheus do
 
   defp topic_metrics(topics) do
     [
+      metric(
+        "malachi_segments",
+        :gauge,
+        "Segments of the whole cluster by storage format and state, as this node's view of the control plane has " <>
+          "them. Every node reports the same segments: take one node, never the sum",
+        for(
+          {format, by_state} <- topics |> Metadata.sum_segment_formats() |> Enum.sort(),
+          {state, count} <- Enum.sort(by_state),
+          do: {[format: format, state: state], count}
+        )
+      ),
       metric("malachi_topic_ranges", :gauge, "Ranges per topic", samples(topics, & &1.range_count)),
       metric(
         "malachi_topic_ranges_active",
@@ -416,8 +619,8 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_domain_violations",
         :gauge,
-        "Segments spanning fewer than min_domains failure domains, per topic (0 unless configured)",
-        samples(topics, &Map.get(&1, :domain_violations, 0))
+        "Segments spanning fewer than min_domains failure domains, per topic (0 unless configured, absent while unmeasured)",
+        for(%{domain_violations: count} = topic when not is_nil(count) <- topics, do: {[topic: topic.name], count})
       )
     ]
   end

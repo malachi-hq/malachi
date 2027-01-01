@@ -47,6 +47,21 @@ defmodule Malachi.PoliciesTest do
              )
     end
 
+    test "refuses a group whose name a log line or a label could not carry, whichever shape it came in", ctx do
+      for bad <- ["a\nb", "%{topic}", <<0xFF>>] do
+        refused = {:error, {:invalid_policy_field, "consumer_groups"}}
+        assert Policies.define(ctx.policy, [{"consumer_groups", [bad]}], ctx.actor) == refused
+        assert Policies.define(ctx.policy, %{consumer_groups: [bad]}, ctx.actor) == refused
+      end
+
+      # not a list of names at all: the store's to refuse
+      for bad <- ["billing", ["a" | "b"]] do
+        assert Policies.define(ctx.policy, %{consumer_groups: bad}, ctx.actor) == {:error, :invalid_policy}
+      end
+
+      assert PolicyStore.get(ctx.policy) == nil
+    end
+
     test "refuses a bad name, a bad field and a bad map, and audits the refusal by its reason", ctx do
       assert Policies.define("", [], ctx.actor) == {:error, :invalid_policy_name}
 
@@ -187,6 +202,84 @@ defmodule Malachi.PoliciesTest do
     end
   end
 
+  describe "the compare-and-set options" do
+    test "define/4 with expected applies against the definition it saw, and refuses one that moved", ctx do
+      assert Policies.define(ctx.policy, [{"retention.max_bytes", 1}], ctx.actor, expected: nil) == :ok
+
+      assert Policies.define(ctx.policy, [{"retention.max_bytes", 2}], ctx.actor, expected: nil) ==
+               {:error, :policy_changed}
+
+      assert Policies.define(ctx.policy, [{"retention.max_bytes", 2}], ctx.actor,
+               expected: %{retention: %{max_bytes: 1}}
+             ) == :ok
+
+      assert PolicyStore.get(ctx.policy) == %{retention: %{max_bytes: 2}}
+    end
+
+    test "delete/3 with expected removes only the definition it saw", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+
+      assert Policies.delete(ctx.policy, ctx.actor, expected: %{spread_by: "rack"}) == {:error, :policy_changed}
+      assert PolicyStore.get(ctx.policy) == %{}
+      assert Policies.delete(ctx.policy, ctx.actor, expected: %{}) == :ok
+      assert PolicyStore.get(ctx.policy) == nil
+    end
+
+    test "delete/3 trusts the bindings it is handed instead of asking the vnodes again", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+      :ok = Policies.bind(ctx.topic, ctx.policy, ctx.actor)
+
+      # The caller read no binding: the delete goes ahead without a second read, which would have found one.
+      assert Policies.delete(ctx.policy, ctx.actor, bound: [], expected: %{}) == :ok
+
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+      assert Policies.delete(ctx.policy, ctx.actor, bound: ["a", "b"]) == {:error, {:policy_in_use, ["a", "b"]}}
+      assert Policies.delete(ctx.policy, ctx.actor, bound: ["a"], force: true) == :ok
+    end
+
+    test "bind/4 with expected applies against the binding it saw, and refuses one that moved", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+      {:ok, %{policy: nil}} = Policies.topic_policy(ctx.topic)
+      expected = %{root: root_seq(ctx.topic), policy: nil}
+
+      assert Policies.bind(ctx.topic, ctx.policy, ctx.actor, expected: %{expected | policy: "other"}) ==
+               {:error, :binding_changed}
+
+      assert Policies.bind(ctx.topic, ctx.policy, ctx.actor, expected: expected) == :ok
+      assert {:ok, %{policy: policy}} = Policies.topic_policy(ctx.topic)
+      assert policy == ctx.policy
+
+      assert Policies.bind(ctx.topic, nil, ctx.actor, expected: expected) == {:error, :binding_changed}
+      assert Policies.bind(ctx.topic, nil, ctx.actor, expected: %{expected | policy: ctx.policy}) == :ok
+    end
+
+    test "bind/4 with expected still refuses a name nothing defines", ctx do
+      expected = %{root: root_seq(ctx.topic), policy: nil}
+      assert Policies.bind(ctx.topic, "never-defined", ctx.actor, expected: expected) == {:error, :no_such_policy}
+    end
+
+    test "the outcome entry carries the caller's audit id, and none without it", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor, audit_id: "A1")
+      :ok = Policies.bind(ctx.topic, ctx.policy, ctx.actor, audit_id: "A2")
+      :ok = Policies.delete(ctx.policy, ctx.actor, force: true, audit_id: "A3")
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+
+      events = audited(ctx.actor)
+      assert Enum.any?(events, &match?(%{event_type: :policy_defined, metadata: %{audit_id: "A1"}}, &1))
+      assert Enum.any?(events, &match?(%{event_type: :topic_policy_bound, metadata: %{audit_id: "A2"}}, &1))
+      assert Enum.any?(events, &match?(%{event_type: :policy_deleted, metadata: %{audit_id: "A3"}}, &1))
+      assert Enum.any?(events, &(&1.event_type == :policy_defined and not Map.has_key?(&1.metadata, :audit_id)))
+    end
+  end
+
+  defp root_seq(topic),
+    do:
+      topic
+      |> DataPlaneRouter.shard_for()
+      |> Malachi.BrokerServer.metadata()
+      |> Malachi.Metadata.binding(topic)
+      |> Map.fetch!(:root)
+
   describe "list/0" do
     test "lists every definition", ctx do
       :ok = Policies.define(ctx.policy, [{"spread_by", "rack"}], ctx.actor)
@@ -226,10 +319,16 @@ defmodule Malachi.PoliciesTest do
                retention: %{
                  max_age_ms: {60_000, :global},
                  max_bytes: {nil, :global},
+                 max_pin_age_ms: {nil, :global},
+                 max_pin_bytes: {nil, :global},
                  max_records: {nil, :global},
                  segment_max_age_ms: {604_800_000, :global}
                },
                spread_by: {"rack", :global},
+               consumer_groups: {nil, :global},
+               backlog_max_bytes: {nil, :global},
+               default_ttl_ms: {nil, :global},
+               unknown_groups: [],
                legal_hold: nil
              }
 
@@ -242,6 +341,8 @@ defmodule Malachi.PoliciesTest do
       assert bound.retention == %{
                max_age_ms: {60_000, :global},
                max_bytes: {0, :policy},
+               max_pin_age_ms: {nil, :global},
+               max_pin_bytes: {nil, :global},
                max_records: {nil, :global},
                segment_max_age_ms: {604_800_000, :global}
              }
@@ -253,8 +354,38 @@ defmodule Malachi.PoliciesTest do
                {"retention.max_bytes", 0, :policy},
                {"retention.segment_max_age_ms", 604_800_000, :global},
                {"retention.max_records", nil, :global},
+               {"consumer_groups", nil, :global},
+               {"retention.max_pin_age_ms", nil, :global},
+               {"retention.max_pin_bytes", nil, :global},
+               {"backlog_max_bytes", nil, :global},
+               {"default_ttl_ms", nil, :global},
                {"spread_by", nil, :policy}
              ]
+    end
+
+    test "reports the listed groups the topic does not know, and stops once one commits", ctx do
+      pairs = [
+        {"consumer_groups", ["typo", "billing"]},
+        {"retention.max_pin_age_ms", 60_000},
+        {"retention.max_pin_bytes", 5},
+        {"backlog_max_bytes", 9},
+        {"default_ttl_ms", 7}
+      ]
+
+      :ok = Policies.define(ctx.policy, pairs, ctx.actor)
+      :ok = Policies.bind(ctx.topic, ctx.policy, ctx.actor)
+
+      assert {:ok, bound} = Policies.topic_policy(ctx.topic)
+      assert bound.consumer_groups == {["billing", "typo"], :policy}
+      assert bound.backlog_max_bytes == {9, :policy}
+      assert bound.default_ttl_ms == {7, :policy}
+      assert bound.unknown_groups == ["billing", "typo"]
+      assert {"consumer_groups", ["billing", "typo"], :policy} in Policies.effective_pairs(bound)
+
+      server = DataPlaneRouter.shard_for(ctx.topic)
+      [range] = Malachi.BrokerServer.active_range_ids(server, ctx.topic)
+      :ok = Malachi.BrokerServer.commit_offset(server, "billing", ctx.topic, %{range => {0, 0}}, 1)
+      assert {:ok, %{unknown_groups: ["typo"]}} = Policies.topic_policy(ctx.topic)
     end
 
     test "a topic bound to a name nothing defines reports the operator's backstop, the one bound the sweep applies",
@@ -269,6 +400,8 @@ defmodule Malachi.PoliciesTest do
       assert orphaned.retention == %{
                max_age_ms: {7_000, :unresolved_backstop},
                max_bytes: {nil, :unresolved_backstop},
+               max_pin_age_ms: {nil, :unresolved_backstop},
+               max_pin_bytes: {nil, :unresolved_backstop},
                max_records: {nil, :unresolved_backstop},
                segment_max_age_ms: {nil, :unresolved_backstop}
              }
@@ -281,7 +414,20 @@ defmodule Malachi.PoliciesTest do
   end
 
   describe "reason_string/1" do
+    test "names at most 100 bound topics and counts the rest" do
+      topics = for i <- 1..250, do: "t#{i}"
+      rendered = Policies.reason_string({:policy_in_use, topics})
+
+      assert rendered =~ "policy_in_use: t1, t2"
+      assert rendered =~ "t100 and 150 more"
+      refute rendered =~ "t101"
+      assert Policies.reason_string({:policy_in_use, Enum.take(topics, 100)}) =~ ~r/t100$/
+    end
+
     test "renders every refusal with its name first" do
+      assert Policies.reason_string({:missing_policy_field, "x", "y"}) ==
+               "missing_policy_field: x needs y set in the same policy"
+
       assert Policies.reason_string({:unknown_policy_field, "x"}) == "unknown_policy_field: x"
       assert Policies.reason_string({:duplicate_policy_field, "x"}) == "duplicate_policy_field: x"
       assert Policies.reason_string({:invalid_policy_field, "x"}) == "invalid_policy_field: x"

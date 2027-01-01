@@ -4,7 +4,8 @@
 #
 #   scripts/demo/run.sh [--keep]
 #
-# 1. Starts the node, Jaeger, Prometheus and the metrics token sidecar, and waits until they are healthy.
+# 1. Starts the node, Jaeger and Prometheus, waits until they are healthy, and gives Prometheus a read-only API
+#    token to scrape with (deploy/prometheus/create-token.sh).
 # 2. Produces 20 records to a new topic, as the producer user, then consumes them as the consumer group
 #    `demo`, both with the Node.js clients in scripts/, run on this machine against the published port: the
 #    node advertises that loopback address, so a client inside another container could not follow it.
@@ -73,7 +74,9 @@ wait_for() {
 command -v node > /dev/null || fail "Node.js is needed for the clients in scripts/; install Node 22 or newer"
 
 say "Starting one Malachi node with Jaeger and Prometheus"
-"${compose[@]}" up -d --wait malachi jaeger metrics-token prometheus || fail "the stack did not become healthy"
+"${compose[@]}" up -d --wait malachi jaeger prometheus || fail "the stack did not become healthy"
+# Under this demo's own project, so its token and volume are never the development stack's.
+COMPOSE_PROJECT_NAME=$project deploy/prometheus/create-token.sh || fail "Prometheus got no token to scrape with"
 
 topic="demo_$(date +%s)"
 say "Producing 20 records to $topic"

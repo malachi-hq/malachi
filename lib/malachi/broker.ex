@@ -35,23 +35,35 @@ defmodule Malachi.Broker do
 
   require Logger
 
+  alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
+  alias Malachi.Broker.SegmentRead
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.Placement
   alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
+  alias Malachi.Cluster.Retention
+  alias Malachi.Cluster.ServingRole
   alias Malachi.I18n
   alias Malachi.Keyspace
+  alias Malachi.Log.Expiry
+  alias Malachi.Log.Holes
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Position
   alias Malachi.Purge.Points
+  alias Malachi.RangeHistory
 
   # 64 MiB: the active segment asks to roll once it reaches this many encoded bytes (soft threshold,
   # checked at produce-batch boundaries, see `tally_bytes/3`).
   @default_segment_max_bytes 64 * 1024 * 1024
+
+  # How many registrations one produce may try for a range whose opening other frontends keep winning.
+  @open_attempts 3
 
   @typedoc "The broker's view of the open (unsealed) segment of a range."
   @type active_segment :: %{
@@ -111,7 +123,7 @@ defmodule Malachi.Broker do
           cluster_size: pos_integer(),
           replication_factor: pos_integer(),
           segment_max_bytes: pos_integer(),
-          segment_format: Malachi.Log.Frames.format(),
+          segment_format: (-> Malachi.Log.Frames.format()),
           segments: %{Metadata.range_id() => active_segment()},
           segment_seq: %{Metadata.range_id() => non_neg_integer()},
           offsets: %{Metadata.range_id() => non_neg_integer()},
@@ -121,7 +133,8 @@ defmodule Malachi.Broker do
           durable: %{Metadata.range_id() => non_neg_integer()},
           horizon_pending: %{Metadata.range_id() => true},
           view_epoch: non_neg_integer(),
-          starts_table: :ets.tid() | nil
+          starts_table: :ets.tid() | nil,
+          clock: (-> integer())
         }
 
   defstruct dsrsm: nil,
@@ -148,10 +161,10 @@ defmodule Malachi.Broker do
             cluster_size: 1,
             replication_factor: 1,
             segment_max_bytes: @default_segment_max_bytes,
-            # The format this frontend registers new segments with (`Malachi.Metadata.register_command/5`). The
-            # control plane records it, and every replica writes the frames it names, so it is decided once per
-            # segment, here, and never by a replica's own configuration.
-            segment_format: :record,
+            # Answers the format this frontend registers new segments with (`Malachi.Metadata.register_command/5`).
+            # The control plane records it, and every replica writes the frames it names, so it is asked once per
+            # segment, here, and never by a replica. Set by `open/1`: a struct's default cannot hold a function.
+            segment_format: nil,
             # Rack/DC-aware placement: `spread_by` is the global attribute key to spread replicas over
             # (nil = off; a topic's storage policy can override it), `broker_attributes` maps each
             # broker to its attributes (refreshed from membership).
@@ -160,7 +173,9 @@ defmodule Malachi.Broker do
             # How a policy NAME is resolved to its definition. The definitions are an administrative
             # object of the cluster (`Malachi.Cluster.PolicyStore`), not per-vnode state, so this is a
             # local read of the policy store's replica rather than a lookup inside the metadata.
-            policy_fun: &PolicyStore.get/1,
+            policy_fun: &PolicyStore.fetch/1,
+            # The wall clock that stamps and judges expiry (`Malachi.Log.Expiry`), a parameter for the tests.
+            clock: &Expiry.now_ms/0,
             # Failure-domain guarantee: `min_domains` distinct `spread_by` values a segment's replica set
             # must span; `placement_policy` :hard rejects a segment that cannot reach it (produce fails
             # fast), :soft (default) places best-effort. nil min_domains = no requirement.
@@ -182,7 +197,7 @@ defmodule Malachi.Broker do
             # frontend does not know where their durable data ends. Until a recovery or a produce learns
             # it, a consume of one (`read_consume/5`, the path every consumer takes) refuses instead of
             # serving a page clamped at a guessed horizon: an empty page there is a successful wrong
-            # answer. The offset reads (`read/5`, `stream_history/5`) are not gated: no consumer reaches
+            # answer. The offset read (`read/5`) is not gated: no consumer reaches
             # them. See `seed_unrecovered_range/3`.
             unrecovered: %{},
             # Where each range's records are known to be durable: the offset after the last record of a
@@ -218,10 +233,11 @@ defmodule Malachi.Broker do
     * `:replication_factor` - replicas per segment, clamped to the broker count (default `1`).
     * `:segment_max_bytes` - the active segment seals once it reaches this many encoded bytes
       (default 64 MiB).
-    * `:segment_format` - how new segments frame their records on disk (`:record`, the default, or
-      `:batch`). Recorded in the control plane when a segment is registered.
+    * `:segment_format` - `(-> :record | :batch)`, how the next segment frames its records on disk (default
+      `:record`). Asked once per segment, when it is registered, and recorded in the control plane.
     * `:command_fun` - how metadata mutations are routed and applied (default `&DSRSM.command/3`, an
       in-memory single vnode); pass a Raft-backed function to make the metadata authoritative.
+    * `:clock` - the wall clock in epoch ms that judges message expiry (default `&Malachi.Log.Expiry.now_ms/0`).
     * `:dsrsm` - the initial sharded metadata view (default a single-vnode `DSRSM.single/1`), e.g.
       seeded from a replicated cluster.
   """
@@ -241,9 +257,10 @@ defmodule Malachi.Broker do
        cluster_size: brokers |> Enum.uniq() |> length(),
        replication_factor: replication_factor,
        segment_max_bytes: segment_max_bytes,
-       segment_format: Keyword.get(opts, :segment_format, :record),
+       segment_format: Keyword.get(opts, :segment_format, fn -> :record end),
        spread_by: Keyword.get(opts, :spread_by),
-       policy_fun: Keyword.get(opts, :policy_fun, &PolicyStore.get/1),
+       policy_fun: Keyword.get(opts, :policy_fun, &PolicyStore.fetch/1),
+       clock: Keyword.get(opts, :clock, &Expiry.now_ms/0),
        broker_attributes: Keyword.get(opts, :broker_attributes, %{}),
        min_domains: Keyword.get(opts, :min_domains),
        placement_policy: Keyword.get(opts, :placement_policy, :soft),
@@ -288,6 +305,17 @@ defmodule Malachi.Broker do
   end
 
   @doc """
+  `bind_topic_policy/3` made compare-and-set (machine version 17): it applies only while the topic's
+  binding is still `expected` (`t:Malachi.Metadata.binding/0`), and is refused as
+  `{:error, :binding_changed}` otherwise.
+  """
+  @spec bind_topic_policy(t(), Metadata.topic_name(), Metadata.policy_name() | nil, Metadata.binding()) ::
+          {t(), term()}
+  def bind_topic_policy(%__MODULE__{} = broker, topic, policy_name, expected) do
+    apply_metadata(broker, {:bind_topic_policy, topic, policy_name, expected})
+  end
+
+  @doc """
   Places a legal hold on `topic` (`request` is `%{reason, actor}`) or releases it (`nil`), through the
   topic's own vnode (`{:set_topic_hold, topic, request}`, machine version 11, #307). The vnode validates
   the request and stamps the hold with the log entry's time.
@@ -298,12 +326,16 @@ defmodule Malachi.Broker do
   end
 
   @doc """
-  Deletes `topic` with its ranges and segments from the control plane (`{:delete_topic, topic}`); the
-  replicas' directories are reclaimed afterwards by `Malachi.Retention.OrphanSweeper`. A held topic is
-  refused by the vnode itself (`{:error, :legal_hold}`), so no view this frontend holds can get around it.
+  Deletes `topic` with its ranges, its segments and its groups' positions from the control plane
+  (`{:retire_topic, topic, root_seq}`, machine version 20); the replicas' directories are reclaimed afterwards by
+  `Malachi.Retention.OrphanSweeper`. A topic created later under the same name is another topic: no range or
+  segment id of this one is ever used again. `root_seq` says which topic of that name is meant
+  (`Malachi.Metadata.root_seq/1`): with another root it is refused as `{:error, :topic_changed}`. A held topic is refused by the vnode itself
+  (`{:error, :legal_hold}`), so no view this frontend holds can get around it.
   """
-  @spec delete_topic(t(), Metadata.topic_name()) :: {t(), term()}
-  def delete_topic(%__MODULE__{} = broker, topic), do: apply_metadata(broker, {:delete_topic, topic})
+  @spec delete_topic(t(), Metadata.topic_name(), non_neg_integer()) :: {t(), term()}
+  def delete_topic(%__MODULE__{} = broker, topic, root_seq),
+    do: apply_metadata(broker, {:retire_topic, topic, root_seq})
 
   @doc """
   Moves the logical start of ranges of `topic` forward (#198): `starts` maps a range id to the offset no
@@ -422,6 +454,34 @@ defmodule Malachi.Broker do
       _topic -> {:ok, DSRSM.topic_policy_name(broker.dsrsm, topic)}
     end
   end
+
+  @doc "What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`)."
+  @spec backlog_views(t(), %{Metadata.policy_name() => [Metadata.group()]}) :: [Metadata.backlog_view()]
+  def backlog_views(%__MODULE__{} = broker, groups_by_policy),
+    do: DSRSM.backlog_views(broker.dsrsm, groups_by_policy)
+
+  @doc """
+  Where each range whose active segment is led by a broker `leads?` accepts ends for its readers
+  (`durable_end/2`), for the topics some consumer group committed on: one number per range, so a caller that only
+  counts what is left to read does not copy the topic's segments, as a `scan_view/2` would. A range whose end
+  this frontend has yet to recover (`unrecovered?/2`, `horizon_pending?/2`) is `:unknown`.
+  """
+  @spec range_ends(t(), (Metadata.broker() -> boolean())) :: %{Metadata.range_id() => non_neg_integer() | :unknown}
+  def range_ends(%__MODULE__{} = broker, leads?) do
+    for topic <- DSRSM.committed_topics(broker.dsrsm),
+        %{id: id} <- DSRSM.ranges_of_topic(broker.dsrsm, topic),
+        segment = active_segment(broker, id),
+        leads?.(primary(segment)),
+        into: %{} do
+      unknown? = unrecovered?(broker, id) or horizon_pending?(broker, id)
+      {id, if(unknown?, do: :unknown, else: durable_end(broker, id))}
+    end
+  end
+
+  @doc "Those of `groups` that have neither joined nor committed on `topic`, in the order given."
+  @spec unknown_groups(t(), Metadata.topic_name(), [Metadata.group()]) :: [Metadata.group()]
+  def unknown_groups(%__MODULE__{} = broker, topic, groups),
+    do: Enum.reject(groups, &DSRSM.group_known?(broker.dsrsm, &1, topic))
 
   @doc "The legal hold on `topic` (`nil` for none), or `{:error, :no_such_topic}`."
   @spec legal_hold(t(), Metadata.topic_name()) :: {:ok, Metadata.legal_hold() | nil} | {:error, :no_such_topic}
@@ -750,6 +810,41 @@ defmodule Malachi.Broker do
     do: broker |> ReadView.new([range_id]) |> ReadView.put_end(range_id, durable_end(broker, range_id))
 
   @doc """
+  A `Malachi.Broker.ReadView` of every range of `topic`, retired ones included, for a record search: one
+  view for the whole topic, so a search that reads many ranges takes the topic's segments once rather than
+  once per range (a child's view also holds its ancestors' segments, and a hundred children would copy the
+  same history a hundred times). An active range's end is its durable end, as a consume view's is, and a
+  retired range's at least where its last segment was sealed. `{:error, :no_such_topic}` for a topic with no range.
+  """
+  @spec scan_view(t(), Metadata.topic_name()) :: {:ok, ReadView.t()} | {:error, :no_such_topic}
+  def scan_view(%__MODULE__{} = broker, topic) do
+    case DSRSM.ranges_of_topic(broker.dsrsm, topic) do
+      [] ->
+        {:error, :no_such_topic}
+
+      ranges ->
+        view = ReadView.new(broker, Enum.map(ranges, & &1.id))
+
+        {:ok, Enum.reduce(ranges, view, &put_scan_end(broker, &1, &2))}
+    end
+  end
+
+  defp put_scan_end(broker, %{state: :active, id: id}, view), do: ReadView.put_end(view, id, durable_end(broker, id))
+
+  # A retired range ends where its last segment was sealed: the control plane recorded it. This frontend's
+  # own end for it moves only at its next probe pass, so on a node that learned of the split from a
+  # reconcile it may still be behind, and reading up to it would take the stored rest for expired.
+  defp put_scan_end(_broker, %{id: id}, view) do
+    known =
+      case ReadView.fetch_end(view, id) do
+        {:ok, known} -> known
+        :error -> 0
+      end
+
+    ReadView.put_end(view, id, max(known, ReadView.sealed_end(view, id)))
+  end
+
+  @doc """
   Adopts the primary-assigned end offset of a dispatched batch into the local bookkeeping, when the
   dispatch still describes the range's write head. The range's primary serializes appends and assigns
   the REAL offsets (the NorthGuard invariant), so when several broker frontends produce to the same
@@ -797,7 +892,7 @@ defmodule Malachi.Broker do
         committed =
           opened
           |> reserve_offsets(range_id, count)
-          |> tally_bytes(range_id, batch_bytes(records))
+          |> tally_bytes(range_id, Record.encoded_size_all(records))
 
         dispatch = %{
           range_id: range_id,
@@ -822,124 +917,16 @@ defmodule Malachi.Broker do
   Returns `:eof` past the range's end (or if nothing was produced to it).
 
   This is a PHYSICAL read: it serves what is stored at `offset` and is not clamped by the range's
-  logical start, so it returns records a purge (#198) removed from every consumer. No client request
-  reaches it; consumers read through `read_consume/5` and `stream_history/5`, which are clamped.
+  logical start, so it returns records a purge (#198) removed from every consumer, and those whose TTL has
+  passed. No client request reaches it; consumers read through `read_consume/5`, which is clamped.
   """
   @spec read(t(), Metadata.range_id(), non_neg_integer(), pos_integer(), read_fun()) ::
           {:ok, [Record.t()]} | :eof | {:error, term()}
   def read(%__MODULE__{} = broker, range_id, offset, max_records, read_fun) do
-    case read_located(ReadView.new(broker, [range_id]), range_id, offset, max_records, read_fun) do
+    case SegmentRead.read_located(ReadView.new(broker, [range_id]), range_id, offset, max_records, read_fun) do
       {:ok, records, _start} -> {:ok, records}
       other -> other
     end
-  end
-
-  # The read behind `read/5`, also answering the offset it really started at, which is above `offset`
-  # when `locate_segment/3` stepped over a hole. The consume path subtracts the two to learn how much
-  # it skipped: from segment boundaries, never from the gaps between record offsets, which a segment may
-  # have by design.
-  defp read_located(view, range_id, offset, max_records, read_fun) do
-    case locate_segment(view, range_id, offset) do
-      :eof ->
-        :eof
-
-      {:ok, segment} ->
-        # Never below the segment's base: `locate_segment/3` steps up when the requested offset falls
-        # in a hole, and asking a segment for an offset it never held is not a question it can answer.
-        start = max(offset, segment.start_offset)
-
-        case read_budget(view, range_id, segment, start, max_records) do
-          :eof -> :eof
-          budget -> segment |> read_segment(start, budget, read_fun) |> with_start(start)
-        end
-    end
-  end
-
-  # A sealed segment holds every offset below its sealed end, and the read only asks for those (see
-  # `read_budget/5`). So nothing from one is not the end of anything: it is a copy that is gone (retention
-  # or a heal deleted it after the view that routed this read was taken) or short (a damaged replica). It
-  # fails the read rather than answering :eof, because the consume path takes :eof from an ancestor as
-  # "drained" and moves the reader to the next source, past whatever the ancestor's later segments still
-  # hold, and nothing reports it. Failed, nothing moves; the next read rebuilds its view, and a segment
-  # really deleted is then stepped over and reported as a skip. An active segment answering nothing is the
-  # ordinary tail (records not yet durable are not served), and stays :eof.
-  #
-  # A sealed segment takes no more appends, so every copy that holds an offset holds the same record there:
-  # the read goes to the head of the replica set and, when that copy does not serve it (its broker died, and
-  # this segment is not the one a failover moved a live copy to the head of; or it is cut short, damaged or
-  # gone), to the next copy in turn. A copy with records answers the read. Without one, a copy that refused
-  # fails it (nothing moves, and the next read asks again), so a copy that could not answer never passes for
-  # a drained one; an empty page stands when a copy answered one and none refused, and when every copy asked
-  # answered :eof the read is failed as unreadable.
-  #
-  # The copies after the head are asked only on a node this one is connected to (or its own): a call to a
-  # node it is not connected to costs a connect attempt and a call timeout, on the loop that serves reads,
-  # for a copy that cannot answer. The head is asked whatever its node, as it always was.
-  defp read_segment(%{length: length} = segment, start, budget, read_fun) when is_integer(length) do
-    copies = readable_copies(segment.replica_set)
-    read_sealed(copies, segment.id, start, budget, read_fun, %{empty: false, refused: nil})
-  end
-
-  defp read_segment(segment, start, budget, read_fun), do: read_fun.(primary(segment), segment.id, start, budget)
-
-  defp readable_copies([head | others]), do: [head | Enum.filter(others, &connected?/1)]
-
-  defp connected?({_name, node}) when is_atom(node), do: node == node() or node in Node.list()
-  defp connected?(_local_ref), do: true
-
-  defp read_sealed([], _segment_id, _start, _budget, _read_fun, %{refused: {:error, _reason} = refused}), do: refused
-  defp read_sealed([], _segment_id, _start, _budget, _read_fun, %{empty: true}), do: {:ok, []}
-  defp read_sealed([], _segment_id, _start, _budget, _read_fun, _seen), do: {:error, :sealed_segment_unreadable}
-
-  defp read_sealed([copy | others], segment_id, start, budget, read_fun, seen) do
-    case read_fun.(copy, segment_id, start, budget) do
-      {:ok, [_ | _]} = read ->
-        read
-
-      {:ok, []} ->
-        read_sealed(others, segment_id, start, budget, read_fun, %{seen | empty: true})
-
-      {:error, _reason} = refused ->
-        read_sealed(others, segment_id, start, budget, read_fun, %{seen | refused: refused})
-
-      :eof ->
-        read_sealed(others, segment_id, start, budget, read_fun, seen)
-    end
-  end
-
-  defp with_start({:ok, records}, start), do: {:ok, records, start}
-  defp with_start(other, _start), do: other
-
-  # How many records a read starting at `start` may take from `segment`.
-  #
-  # An active segment is the write head: nothing above its start belongs to anyone else, so the
-  # caller's budget stands. A sealed segment's length is the control plane's truth about it, and the
-  # store can hold more: a stale frontend keeps appending through a primary that never heard of the
-  # seal, so the log grows past the offset where the NEXT segment was opened. Serving that surplus
-  # hands out offsets the next segment owns, and since the consume cursor moves to the last offset
-  # served plus one, it lands past the next segment's head without ever delivering it. The surplus
-  # itself sits at the top of the page, where the cursor never comes back for it. So the read is
-  # capped at the sealed edge: records a store holds beyond the sealed length are, by contract, not
-  # part of the log, and the fence on the write side is what keeps them from being acknowledged.
-  defp read_budget(_view, _range_id, %{length: length} = segment, start, max_records) when is_integer(length) do
-    remaining = sealed_end(segment) - start
-
-    # A non-positive remainder means the read starts at or above the sealed edge, which for a segment
-    # `locate_segment/3` handed back can only be a zero-length seal reached through
-    # `next_segment_above/2` (which steps over a hole without asking `serves?/2`). An ordinary outcome:
-    # a split or a failover can close a segment that was registered and never written. Kept as :eof
-    # rather than a zero or negative budget, because a read_fun given one would answer with whatever it
-    # holds and undo the cap.
-    if remaining > 0, do: min(max_records, remaining), else: :eof
-  end
-
-  # An active segment is capped at where the range ends in the view. Records produced after the view was
-  # taken are read by the next push (a produce wakes it), so the cap loses nothing; what it rules out is
-  # reading through a view taken before a seal reached it, which still shows the segment as active and
-  # would otherwise read past the sealed edge into the surplus described above.
-  defp read_budget(view, range_id, _active_segment, start, max_records) do
-    remaining = view_end(view, range_id) - start
-    if remaining > 0, do: min(max_records, remaining), else: :eof
   end
 
   @doc """
@@ -1035,17 +1022,17 @@ defmodule Malachi.Broker do
   # The counter is seated from the length the metadata ended up with (not from the command's, which a
   # conflicting re-seal can reject), and any roll this frontend owed for the same segment is cleared.
   # That is how a failover seal performed on another node unblocks a frontend caught mid-roll: without
-  # it the frontend keeps re-fencing a segment somebody else already closed.
-  defp apply_replica_command({:seal_segment, segment_id, _length, _bytes, _at} = command, broker),
-    do: apply_seal_command(segment_id, command, broker)
-
-  defp apply_replica_command({:seal_segment, segment_id, _length, _bytes, _stored, _at} = command, broker),
-    do: apply_seal_command(segment_id, command, broker)
-
-  defp apply_replica_command(command, broker), do: apply_metadata(broker, command)
+  # it the frontend keeps re-fencing a segment somebody else already closed. Every seal shape takes this
+  # path, the one that declares lost offsets included (`Metadata.sealed_segment_id/1`).
+  defp apply_replica_command(command, broker) do
+    case Metadata.sealed_segment_id(command) do
+      nil -> apply_metadata(broker, command)
+      segment_id -> apply_seal_command(segment_id, command, broker)
+    end
+  end
 
   defp apply_seal_command(segment_id, command, broker) do
-    {broker, reply} = apply_metadata(broker, command)
+    {broker, reply} = apply_seal(broker, command)
     {range_id, _seq} = segment_id
 
     broker =
@@ -1286,7 +1273,7 @@ defmodule Malachi.Broker do
 
     case DSRSM.get_range(broker.dsrsm, topic, range_id) do
       %{state: :active} ->
-        case Map.get(broker.segments, range_id) || registered_active_segment(broker, range_id) do
+        case active_segment(broker, range_id) do
           nil -> :none
           segment -> {:active, segment.id, primary(segment)}
         end
@@ -1325,6 +1312,10 @@ defmodule Malachi.Broker do
     end
   end
 
+  # The segment a range takes appends in as this frontend writes it, or as the control plane has it.
+  defp active_segment(broker, range_id),
+    do: Map.get(broker.segments, range_id) || registered_active_segment(broker, range_id)
+
   # The range's write head as the metadata records it. A segment with an empty replica set is skipped
   # rather than returned: there is no primary to fence, and `primary/1` would raise inside the broker
   # loop. Shared with `adopt_active_segment/2` so the fence and the adopt cannot disagree about which
@@ -1361,7 +1352,7 @@ defmodule Malachi.Broker do
     segment = recorded_segment(broker, roll)
     start_offset = segment.start_offset
 
-    case apply_metadata(broker, Metadata.seal_command(segment, end_offset, sizes, sealed_at)) do
+    case apply_seal(broker, Metadata.seal_command(segment, end_offset, sizes, sealed_at)) do
       {applied, :ok} ->
         {settle_roll(applied, roll, end_offset), :ok}
 
@@ -1374,6 +1365,18 @@ defmodule Malachi.Broker do
       {_applied, other} ->
         {broker, {:error, {:unexpected_seal_reply, other}}}
     end
+  end
+
+  # Every seal goes through here. One that says when its messages expire is refused, with the state unchanged, by a
+  # control plane not finalized on its version, and then goes in the shape without it: the segment is only never
+  # reclaimed by TTL, while a segment left open would stop its range.
+  defp apply_seal(broker, command) do
+    {applied, reply} = apply_metadata(broker, command)
+    narrower = Metadata.without_expiry(command)
+
+    if narrower != nil and MachineVersion.refusal?(reply),
+      do: apply_metadata(applied, narrower),
+      else: {applied, reply}
   end
 
   # The control plane's own start offset for the segment, which is what the successor's registration
@@ -1552,25 +1555,79 @@ defmodule Malachi.Broker do
   def metadata(%__MODULE__{} = broker), do: DSRSM.merged_metadata(broker.dsrsm)
 
   @doc """
-  Per-topic count of segments whose replica set spans fewer than `min_domains` distinct `spread_by`
-  domains: the failure-domain diversity violations (`Malachi.Cluster.Placement.domain_violations/4`),
-  keyed by topic. Empty when `spread_by` or `min_domains` is unset (nothing to check). This surfaces the
-  HA degradation a `:soft` policy allows (under-diversified placements are kept, not rejected), for
-  metrics/alerting.
+  The segments of `ids` this broker knows, in no order, without merging the vnodes: for a caller that asks about a few
+  segments again and again.
   """
-  @spec domain_violations(t()) :: %{String.t() => non_neg_integer()}
-  def domain_violations(%__MODULE__{} = broker), do: domain_violations(broker, metadata(broker))
-
-  @doc "Like `domain_violations/1` but over an already-computed metadata view (avoids a second merge)."
-  @spec domain_violations(t(), Metadata.t()) :: %{String.t() => non_neg_integer()}
-  def domain_violations(%__MODULE__{spread_by: key, min_domains: min} = broker, %Metadata{} = metadata)
-      when not is_nil(key) and not is_nil(min) do
-    metadata
-    |> Placement.domain_violations(key, broker.broker_attributes, min)
-    |> Enum.frequencies_by(&topic_of_segment/1)
+  @spec segments_named(t(), [Metadata.segment_id()]) :: [Metadata.segment_meta()]
+  def segments_named(%__MODULE__{} = broker, ids) do
+    for {{topic, _seq}, _n} = id <- ids, segment = DSRSM.get_segment(broker.dsrsm, topic, id), do: segment
   end
 
-  def domain_violations(%__MODULE__{}, %Metadata{}), do: %{}
+  @doc "The metadata of each vnode as this broker has it, for a caller that compares two moments of it."
+  @spec vnodes(t()) :: %{DSRSM.vnode_id() => Metadata.t()}
+  def vnodes(%__MODULE__{} = broker), do: broker.dsrsm.vnodes
+
+  @doc """
+  Per-topic count of segments whose replica set spans fewer than `min_domains` failure domains
+  (`Malachi.Cluster.Placement.domain_violations/3`), keyed by topic. The domains are the ones the topic's segments are
+  placed over: the attribute its storage policy sets, else the broker's `spread_by`, and distinct brokers with neither.
+  Empty when `min_domains` is unset (nothing to check). This surfaces the HA degradation a `:soft` policy allows (under-diversified placements are kept, not rejected), for
+  metrics/alerting.
+  """
+  @spec domain_violations(t()) :: violations()
+  def domain_violations(%__MODULE__{} = broker), do: domain_violations_of(metadata(broker), failure_domains(broker))
+
+  @typedoc "How many segments span too few failure domains, by topic, or why that could not be counted."
+  @type violations :: {:ok, %{String.t() => non_neg_integer()}} | {:error, term()}
+
+  @typedoc "What `domain_violations_of/2` counts by."
+  @type failure_domains :: %{
+          spread_by: String.t() | nil,
+          min_domains: pos_integer(),
+          broker_attributes: %{Metadata.broker() => map()},
+          placement_policy: :soft | :hard,
+          policy_fun: (Metadata.policy_name() | nil -> {:ok, Policy.t() | nil} | {:error, term()})
+        }
+
+  @doc """
+  What a caller needs to compute `domain_violations_of/2` itself, away from the process that holds the broker:
+  the placement settings, and how to read a storage policy by name. `nil` when there is nothing to check.
+  """
+  @spec failure_domains(t()) :: failure_domains() | nil
+  def failure_domains(%__MODULE__{min_domains: nil}), do: nil
+
+  def failure_domains(%__MODULE__{} = broker),
+    do: Map.take(broker, [:spread_by, :min_domains, :broker_attributes, :placement_policy, :policy_fun])
+
+  @doc """
+  The violations of `metadata` by topic, given what `failure_domains/1` answered, or the error when a storage policy a
+  topic is bound to could not be read. A placement goes on without the policy; a count made without it would be of
+  other domains than the topic's, and could say 0 where there are some.
+  """
+  @spec domain_violations_of(Metadata.t(), failure_domains() | nil) :: violations()
+  def domain_violations_of(%Metadata{}, nil), do: {:ok, %{}}
+
+  def domain_violations_of(%Metadata{} = metadata, %{min_domains: min} = domains) do
+    topics = metadata.segments |> Map.keys() |> MapSet.new(&topic_of_segment/1)
+    names = Map.new(topics, &{&1, Metadata.topic_policy_name(metadata, &1)})
+
+    with {:ok, opts} <- names |> Map.values() |> Enum.uniq() |> placement_opts_by_policy(domains) do
+      {:ok,
+       metadata
+       |> Placement.domain_violations(min, &opts[names[topic_of_segment(&1)]])
+       |> Enum.frequencies_by(&topic_of_segment/1)}
+    end
+  end
+
+  # One read for each policy, however many topics are bound to it, and none after one that failed.
+  defp placement_opts_by_policy(policy_names, domains) do
+    Enum.reduce_while(policy_names, {:ok, %{}}, fn name, {:ok, opts} ->
+      case domains.policy_fun.(name) do
+        {:ok, policy} -> {:cont, {:ok, Map.put(opts, name, Placement.segment_opts(policy, domains))}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
 
   @doc """
   Durably records a group member's committed position (`offsets`, per range) for `topic`, taken at
@@ -1636,9 +1693,7 @@ defmodule Malachi.Broker do
   defp descends_at?(_range, nil, _at), do: false
 
   defp descends_at?(range, issuer, {index, _offset}) do
-    shared = issuer.parents ++ [issuer.id]
-
-    Enum.take(range.parents, length(shared)) == shared and index <= length(issuer.parents) and
+    RangeHistory.continues?(range, issuer) and index <= RangeHistory.own_index(issuer) and
       issuer.key_start <= range.key_start and range.key_end <= issuer.key_end
   end
 
@@ -1652,12 +1707,17 @@ defmodule Malachi.Broker do
   @doc """
   Removes a sealed `segment_id` from the control plane (retention), through the control plane
   (Raft-backed when configured). Returns `{broker, reply}` (`:ok`, or a `Metadata` error such as
-  `:segment_active`/`:no_such_segment`).
+  `:segment_active`/`:no_such_segment`). `cause` is `:ttl` for one removed because its messages are all past their
+  TTL, which the control plane remembers so that no reader is told it lost them.
   """
-  @spec delete_segment(t(), Metadata.segment_id()) :: {t(), term()}
-  def delete_segment(%__MODULE__{} = broker, segment_id) do
-    apply_metadata(broker, {:delete_segment, segment_id})
-  end
+  @spec delete_segment(t(), Metadata.segment_id(), Retention.cause()) :: {t(), term()}
+  def delete_segment(broker, segment_id, cause \\ :retention)
+
+  def delete_segment(%__MODULE__{} = broker, segment_id, :retention),
+    do: apply_metadata(broker, {:delete_segment, segment_id})
+
+  def delete_segment(%__MODULE__{} = broker, segment_id, :ttl),
+    do: apply_metadata(broker, {:delete_segment, segment_id, :ttl})
 
   @doc "A consumer group's committed offsets for `topic` (empty if it never committed)."
   @spec committed_offsets(t(), Metadata.group(), Metadata.topic_name()) :: Metadata.offsets()
@@ -1729,6 +1789,18 @@ defmodule Malachi.Broker do
     put_dsrsm(broker, DSRSM.retain_vnodes(dsrsm, broker.dsrsm, unreachable))
   end
 
+  @typedoc """
+  One command in the journal. A create and a delete of a topic carry which topic it was, by its root range, and the
+  opening of a group the epoch the log gave it: the name alone may stand for another topic in the read they are
+  replayed over.
+  """
+  @type journal_entry ::
+          Metadata.command()
+          | {:created, Metadata.command(), Metadata.range_id()}
+          | {:retired, Metadata.topic_name(), root_seq :: non_neg_integer()}
+          | {:learned, Metadata.topic_name(), [Metadata.segment_meta()]}
+          | {:opened, Metadata.group(), Metadata.topic_name(), epoch :: pos_integer()}
+
   @doc """
   Turns the command journal on, so `take_journal/1` can report what this broker applied locally.
 
@@ -1739,13 +1811,13 @@ defmodule Malachi.Broker do
   def journal(%__MODULE__{} = broker), do: %{broker | journal: broker.journal || []}
 
   @doc """
-  The control plane commands applied locally since the last call, **oldest first**, and a broker whose
+  What was applied locally since the last call, **oldest first** (`t:journal_entry/0`), and a broker whose
   journal is empty again. `[]` when journaling is off.
 
   Taken immediately before `put_cache/3` and handed to `replay_journal/2` immediately after: the value
   a re-seed installs was read before these commands, so installing it alone would undo them.
   """
-  @spec take_journal(t()) :: {[Metadata.command()], t()}
+  @spec take_journal(t()) :: {[journal_entry()], t()}
   def take_journal(%__MODULE__{journal: nil} = broker), do: {[], broker}
   def take_journal(%__MODULE__{} = broker), do: {Enum.reverse(broker.journal), %{broker | journal: []}}
 
@@ -1754,31 +1826,60 @@ defmodule Malachi.Broker do
 
   They are already in the Raft log, so this is not a second write: it is how a cache re-seeded from a
   read taken before them ends up agreeing with them again. A command the read already carries answers
-  an error (`:already_exists`, `:segment_exists`, `{:already_sealed, _}`) and leaves the state alone,
-  which is why the replies are dropped rather than surfaced.
+  an error (`:segment_exists`, `{:already_sealed, _}`) and leaves the state alone, which is why the replies
+  are dropped rather than surfaced. Neither does a create or a delete of a topic the read carries change
+  anything: each is replayed only for the topic it was about (`Malachi.Metadata.follow_create/4`,
+  `Malachi.Metadata.follow_retire/3`).
 
   Then publishes the logical starts of the resulting cache (#198), even with no command to replay: it is
   the one publish of a re-seed (`put_cache/3` makes none), done once the cache agrees with every command
   this broker applied, so the live table never holds less than a purge this broker already answered.
   """
-  @spec replay_journal(t(), [Metadata.command()]) :: t()
+  @spec replay_journal(t(), [journal_entry()]) :: t()
   def replay_journal(%__MODULE__{} = broker, []), do: publish_starts(broker)
 
-  def replay_journal(%__MODULE__{} = broker, commands),
-    do: broker |> put_dsrsm(Enum.reduce(commands, broker.dsrsm, &replay_command/2)) |> publish_starts()
+  def replay_journal(%__MODULE__{} = broker, commands) do
+    dsrsm =
+      commands
+      # against the read itself: a delete among the commands raises the floor of the whole vnode
+      |> Enum.reject(&opened_before?(&1, broker.dsrsm))
+      |> Enum.reduce(broker.dsrsm, &replay_command/2)
 
-  defp replay_command(command, dsrsm) do
-    case DSRSM.vnode_for(dsrsm, Metadata.command_target_topic(command)) do
+    broker |> put_dsrsm(dsrsm) |> publish_starts()
+  end
+
+  # Whether a group was opened of a topic that `read` says was deleted since. A delete leaves the floor of its vnode
+  # above every epoch of the topic's groups. A read taken before the group's first opening has a floor below that
+  # opening's epoch, and so below every later one's.
+  defp opened_before?({:opened, _group, topic, epoch}, read) do
+    case DSRSM.vnode_for(read, topic) do
+      {:ok, vnode_id} -> epoch <= Map.fetch!(read.vnodes, vnode_id).group_epoch_floor
+      {:error, :empty} -> false
+    end
+  end
+
+  defp opened_before?(_entry, _read), do: false
+
+  defp replay_command(entry, dsrsm) do
+    topic = entry_topic(entry)
+
+    case DSRSM.vnode_for(dsrsm, topic) do
       # An empty ring routes nowhere, and a command whose topic no longer routes anywhere has no vnode
       # to be replayed into. Both leave the cache as the read left it.
       {:error, :empty} ->
         dsrsm
 
       {:ok, _vnode_id} ->
-        {dsrsm, _reply} = DSRSM.update_vnode(dsrsm, Metadata.command_target_topic(command), &replay_apply(&1, command))
+        {dsrsm, _reply} = DSRSM.update_vnode(dsrsm, topic, &replay_apply(&1, entry))
         dsrsm
     end
   end
+
+  defp entry_topic({:created, command, _root_id}), do: Metadata.command_target_topic(command)
+  defp entry_topic({:retired, topic, _root_seq}), do: topic
+  defp entry_topic({:learned, topic, _segments}), do: topic
+  defp entry_topic({:opened, _group, topic, _epoch}), do: topic
+  defp entry_topic(command), do: Metadata.command_target_topic(command)
 
   # `commit_offset` merges per range in the machine, last write winning, which is correct for the Raft log,
   # where the order of application IS the order of truth. A replay inverts that order by construction:
@@ -1788,82 +1889,59 @@ defmodule Malachi.Broker do
   # fence still holds: a read that already carries a higher generation for one of its ranges refuses the
   # commit, which leaves the read as it was.
   #
+  # A read that already holds the positions at this generation keeps them as they are. It may have been taken
+  # after more than the commit: over a read that also holds the split that retired the range, applying it
+  # again would prune the position the log keeps until the group's next commit. Only the time moves: the read
+  # may as well come from before the commit, when a group commits a position again, and the group's unread
+  # segments are kept by when it last did. Timed at the replay, that errs on keeping them longer.
+  #
   # The cost is narrow and self-correcting: a deliberate backwards seek made inside the same window is
   # held back by one refresh, after which the log's own value (the seek) is what the cache reads.
   defp replay_apply(metadata, {:commit_offset, group, topic, offsets, generation}) do
-    merged =
-      metadata
-      |> Metadata.committed_offsets(group, topic)
-      |> Map.take(Map.keys(offsets))
-      |> Map.merge(offsets, fn _range_id, read, journaled -> max(read, journaled) end)
+    read = metadata |> Metadata.committed_offsets(group, topic) |> Map.take(Map.keys(offsets))
+    merged = Map.merge(read, offsets, fn _range_id, read, journaled -> max(read, journaled) end)
+    generations = Metadata.group_fence(metadata, group, topic).generations
+    now = System.system_time(:millisecond)
 
-    Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, System.system_time(:millisecond))
+    if merged == read and Enum.all?(offsets, fn {range_id, _at} -> generations[range_id] == generation end),
+      do: {Metadata.follow_commit(metadata, group, topic, now), :ok},
+      else: Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, now)
   end
 
-  # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read
-  # from the log's own reply, so the read is left as it is.
-  defp replay_apply(metadata, {:open_group, _group, _topic}), do: {metadata, :ok}
+  # A read that knows the group is left as it is: opening it again would hand the cache an epoch the log never gave
+  # anyone, and the epoch is only read from the log's own reply. One taken before the group's first opening does not
+  # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. It is opened
+  # there at the epoch the log gave: a delete replayed before it may have raised the floor to that epoch or past it. A
+  # topic the read does not hold is gone, and its groups with it; one that another has replaced is left out before this
+  # (`opened_before?/2`).
+  defp replay_apply(metadata, {:opened, group, topic, epoch}) do
+    if is_map_key(metadata.topics, topic) and not Metadata.group_known?(metadata, group, topic),
+      do: {Metadata.follow_open(metadata, group, topic, epoch, System.system_time(:millisecond)), :ok},
+      else: {metadata, :ok}
+  end
+
+  defp replay_apply(metadata, {:created, command, root_id}),
+    do: {Metadata.follow_create(metadata, command, root_id, System.system_time(:millisecond)), :ok}
+
+  defp replay_apply(metadata, {:retired, topic, root_seq}), do: {Metadata.follow_retire(metadata, topic, root_seq), :ok}
+  defp replay_apply(metadata, {:learned, _topic, segments}), do: {Metadata.learn_segments(metadata, segments), :ok}
 
   # A replayed registration stamps this node's clock as its `opened_at`, as the cache did when it first
   # applied it (`Malachi.Cluster.ReplicatedMetadata`); the next re-seed installs the replicated value.
   defp replay_apply(metadata, command), do: Metadata.apply(metadata, command, System.system_time(:millisecond))
 
-  @typedoc "Opaque cursor for `stream_history/5`: `:start`, an internal position, or `:done`."
-  @type history_cursor :: :start | {non_neg_integer(), non_neg_integer()} | :done
-
   @typedoc """
   Opaque per-range consume position for `read_consume/5`: `:start`, or an internal
-  `{source_index, source_offset}`. Unlike `history_cursor`, it has no `:done`: the active range is
-  tailed, so consumption never terminates.
+  `{source_index, source_offset}`. It has no end: the active range is tailed, so consumption never
+  terminates.
   """
   @type consume_cursor :: :start | {non_neg_integer(), non_neg_integer()}
 
   @doc """
-  Streams one bounded page of a range's **cross-epoch** history: records its sealed ancestors
-  hold for this range's keyspace slice (oldest first, in happens-before order), then the range's
-  own records. The lineage comes from the control plane (`Metadata` `parents`); ancestor records
-  are filtered to the range's slice via `Keyspace`, and segments are read through `read_fun`.
-
-  Returns `{:ok, records, next_cursor}`; call again with `next_cursor` until it is `:done`. A page
-  may be empty while `next_cursor` is not `:done`. `{:error, :no_such_range}` if the range is
-  unknown.
-  """
-  @spec stream_history(t(), Metadata.range_id(), history_cursor(), pos_integer(), read_fun()) ::
-          {:ok, [Record.t()], history_cursor()} | {:error, term()}
-  def stream_history(broker, range_id, cursor, max_records, read_fun)
-
-  def stream_history(%__MODULE__{}, _range_id, :done, _max_records, _read_fun), do: {:ok, [], :done}
-
-  def stream_history(%__MODULE__{} = broker, range_id, cursor, max_records, read_fun)
-      when is_integer(max_records) and max_records > 0 do
-    case DSRSM.get_range(broker.dsrsm, topic_of_range(range_id), range_id) do
-      nil ->
-        {:error, :no_such_range}
-
-      range ->
-        sources = history_sources(range_id, range)
-        {source_index, source_offset} = normalize_cursor(cursor)
-        view = ReadView.new(broker, [range_id])
-        read_history_page(view, sources, source_index, source_offset, max_records, read_fun)
-    end
-  end
-
-  @doc """
-  Convenience that pages `stream_history/5` to the end and returns every record as one ordered
-  list. Loads the whole history into memory, for bounded/administrative use.
-  """
-  @spec read_history(t(), Metadata.range_id(), read_fun()) ::
-          {:ok, [Record.t()]} | {:error, term()}
-  def read_history(%__MODULE__{} = broker, range_id, read_fun) do
-    drain_history(broker, range_id, :start, [], read_fun)
-  end
-
-  @doc """
   Reads up to `max_records` of `range_id`'s **cross-epoch** stream for live consumption: first the
   records its sealed ancestors hold for this range's keyspace slice (oldest first, in
-  happens-before order), then the range's own records, and it **tails** the active range. Unlike
-  `stream_history/5`, the self source never terminates: when the range is caught up it returns an
-  empty page whose cursor stays on the self source, so records produced later are delivered on a
+  happens-before order), then the range's own records, and it **tails** the active range: the self
+  source never terminates, and when the range is caught up it returns an empty page whose cursor stays on the self source, so records produced later are delivered on a
   later call. This is what lets a consumer drain a range's full history across splits/merges (the
   pre-split records live in the now-sealed parent's segments) without ever seeing partition/offset.
 
@@ -1877,6 +1955,9 @@ defmodule Malachi.Broker do
   lets the layers above say so. A skip is reported only when the cursor this call returns has moved
   past it: a page that stepped over a hole and then read nothing leaves the cursor where it was, and the
   page that finally delivers reports it.
+
+  Records whose TTL has passed are left out (`Malachi.Broker.ConsumePage.read/5`), so an empty page whose cursor moved is not the
+  end of anything: only one that leaves the cursor where it was has caught up.
   """
   @spec read_consume(t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
           {:ok, [Record.t()], consume_cursor(), [Skip.t()]} | {:error, term()}
@@ -1903,32 +1984,251 @@ defmodule Malachi.Broker do
   """
   @spec read_consume_positioned(ReadView.t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
           {:ok, [{Metadata.position(), Record.t()}], consume_cursor(), [Skip.t()]} | {:error, term()}
-  def read_consume_positioned(%ReadView{} = view, range_id, cursor, max_records, read_fun)
-      when is_integer(max_records) and max_records > 0 do
-    range = ReadView.range(view, range_id)
+  def read_consume_positioned(%ReadView{} = view, range_id, cursor, max_records, read_fun) do
+    with {:ok, page} <- ConsumePage.read(view, range_id, cursor, max_records, read_fun),
+         do: {:ok, page.records, page.next, page.skips}
+  end
 
+  @typedoc """
+  A page of one physical range for a record search (`read_source/5`, `read_source_before/5`): its records in
+  reading order, where the range now stands, the stretches the read stepped over because they are no longer
+  served, and what the read says of the range's end. `:caught_up` is an active range read to its end, which
+  records produced later extend; `:end` is a retired range read to its sealed end, or a backward read that
+  reached the range's first served offset.
+  """
+  @type source_page :: %{
+          records: [Record.t()],
+          next: non_neg_integer(),
+          skips: [Skip.t()],
+          status: :more | :caught_up | :end
+        }
+
+  @doc """
+  A page of `range_id`'s own records from `offset` forwards, through `view`, for a record search: one
+  physical range, with no keyspace filter and no step into another range, unlike a consume read
+  (`read_consume_positioned/5`), which goes on reading its ancestors until its page is full, with no bound
+  on bytes when most of an ancestor belongs to a sibling.
+
+  The read is clamped to what the range still serves (its oldest segment and its logical start), and every
+  stretch it steps over for that, for a segment missing between two, or for a stretch declared lost when
+  its segment sealed (cause `:lost`), is a skip. A retired range ends at
+  its sealed end, which a read reaches with or without records, never on an empty page: an empty page
+  below the sealed end is a copy that could not serve it, and fails the read. An active range is caught up
+  at the end of `view`, its durable end when the view is a consume view.
+  """
+  @spec read_source(ReadView.t(), Metadata.range_id(), non_neg_integer(), pos_integer(), read_fun()) ::
+          {:ok, source_page()} | {:error, term()}
+  def read_source(%ReadView{} = view, range_id, offset, max_records, read_fun)
+      when is_integer(offset) and offset >= 0 and is_integer(max_records) and max_records > 0 do
+    with {:ok, range} <- source_range(view, range_id) do
+      page = %{range_id: range_id, origin: :cursor}
+      stored = SegmentRead.clamp_to_stored(view, range_id, offset)
+      gone = SegmentRead.gone(view, range_id)
+      range_end = source_end(view, range_id, range)
+
+      case SegmentRead.locate_source(view, range_id, stored) do
+        # The stretch holding `stored` was declared lost when its segment sealed: the page steps over exactly
+        # that stretch and says so, as a consume read does, and the next page reads the records past it.
+        {:lost, past, bound} ->
+          skips =
+            []
+            |> SegmentRead.add_step_skips(page, range_id, :self, offset, stored, gone)
+            |> SegmentRead.add_skip(page, range_id, :self, stored, past - stored, :lost, bound)
+            |> Enum.reverse()
+
+          {:ok, %{records: [], next: past, skips: skips, status: source_status(range, past, range_end)}}
+
+        {:ok, segment} ->
+          start = max(stored, segment.start_offset)
+          skips = [] |> SegmentRead.add_step_skips(page, range_id, :self, offset, start, gone) |> Enum.reverse()
+          read_source_segment(view, range, segment, start, max_records, read_fun, range_end, skips)
+
+        :eof ->
+          # Nothing at or past the floor: the range is read to its end. A retired range whose tail is gone
+          # owed what lies between the floor and its end, as a consume read reports it.
+          to = if range.state == :active, do: stored, else: max(stored, range_end)
+          skips = [] |> SegmentRead.add_step_skips(page, range_id, :self, offset, to, gone) |> Enum.reverse()
+          {:ok, %{records: [], next: to, skips: skips, status: source_status(range, to, range_end)}}
+      end
+    end
+  end
+
+  defp read_source_segment(view, range, segment, start, max_records, read_fun, range_end, skips) do
+    case SegmentRead.read_budget(view, range.id, segment, start, max_records) do
+      :eof ->
+        {:ok, %{records: [], next: start, skips: skips, status: source_status(range, start, range_end)}}
+
+      budget ->
+        case SegmentRead.read_segment(segment, start, budget, read_fun) do
+          {:ok, [_ | _] = records} ->
+            next = SegmentRead.last_offset(records, start) + 1
+            {:ok, %{records: records, next: next, skips: skips, status: source_status(range, next, range_end)}}
+
+          {:ok, []} when is_integer(segment.length) ->
+            {:error, :sealed_segment_unreadable}
+
+          {:error, _reason} = error ->
+            error
+
+          # The active segment answered nothing: what lies above `start` is not durable yet.
+          _eof_or_empty ->
+            {:ok, %{records: [], next: start, skips: skips, status: :caught_up}}
+        end
+    end
+  end
+
+  @doc """
+  A page of `range_id`'s own records just below `before`, newest first, through `view`: what a backward
+  record search reads. The page lies inside one segment, so `next` is where it began, and the next page
+  ends there. It reaches `:end` at the first offset the range still serves. A segment missing between two,
+  and a stretch declared lost when its segment sealed, are stepped over downwards and reported as skips
+  (the second with cause `:lost`), and a page never spans one; the part of the range retention or a purge removed below
+  its first served offset is where a backward search stops, and is not a skip.
+  """
+  @spec read_source_before(ReadView.t(), Metadata.range_id(), non_neg_integer(), pos_integer(), read_fun()) ::
+          {:ok, source_page()} | {:error, term()}
+  def read_source_before(%ReadView{} = view, range_id, before, max_records, read_fun)
+      when is_integer(before) and before >= 0 and is_integer(max_records) and max_records > 0 do
+    with {:ok, range} <- source_range(view, range_id) do
+      floor = SegmentRead.earliest_offset(view, range_id)
+      top = min(before, source_end(view, range_id, range))
+
+      if top <= floor do
+        {:ok, %{records: [], next: min(before, floor), skips: [], status: :end}}
+      else
+        segments = ReadView.segments(view, range_id)
+        read_source_below(range, segments, floor, top, max_records, read_fun)
+      end
+    end
+  end
+
+  defp read_source_below(range, segments, floor, top, max_records, read_fun) do
+    case Enum.find(segments, &(&1.start_offset < top and SegmentRead.serves?(&1, top - 1))) do
+      nil ->
+        step_down_hole(range, segments, floor, top)
+
+      segment ->
+        case lost_holding(segment, top - 1) do
+          nil -> read_segment_below(segment, floor, top, max_records, read_fun)
+          {from, _count, bound} -> step_down_lost(range, floor, top, from, bound)
+        end
+    end
+  end
+
+  # The stretch of `segment` declared lost that holds `offset`, if one does.
+  defp lost_holding(segment, offset) do
+    Enum.find(Metadata.lost(segment), fn {from, count, _bound} -> offset >= from and offset < from + count end)
+  end
+
+  # `top - 1` lies in a stretch declared lost when its segment sealed: step down to where that stretch begins
+  # (or the floor, if retention reached into it) and say so, as a forward read does.
+  defp step_down_lost(range, floor, top, from, bound) do
+    to = max(from, floor)
+
+    skips =
+      SegmentRead.add_skip([], %{range_id: range.id, origin: :cursor}, range.id, :self, to, top - to, :lost, bound)
+
+    {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
+  end
+
+  # `top - 1` lies in a hole: step down to the end of the nearest segment below it. There is one: `top` is
+  # above the floor, so some segment starts below `top`, and one that does not serve `top - 1` is sealed (an
+  # active segment serves everything from its start).
+  defp step_down_hole(range, segments, floor, top) do
+    below =
+      segments
+      |> Enum.filter(&(&1.start_offset < top and is_integer(&1.length)))
+      |> Enum.map(&SegmentRead.sealed_end/1)
+      |> Enum.max()
+
+    to = max(below, floor)
+    page = %{range_id: range.id, origin: :cursor}
+    skips = SegmentRead.add_gone_skips([], page, range.id, :self, to, top, Metadata.ttl_span(range))
+    {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
+  end
+
+  # The page never reaches below a stretch declared lost under `top`: a read from inside one finds nothing,
+  # and the records below it are the next page's, which steps over the stretch first.
+  defp read_segment_below(segment, floor, top, max_records, read_fun) do
+    start = Enum.max([floor, segment.start_offset, top - max_records, lost_end_below(segment, top)])
+    sealed? = is_integer(segment.length)
+
+    case read_span(segment, start, top, read_fun, []) do
+      {:ok, []} when sealed? ->
+        {:error, :sealed_segment_unreadable}
+
+      {:ok, records} ->
+        {:ok, %{records: records, next: start, skips: [], status: below_status(start, floor)}}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp lost_end_below(segment, top) do
+    segment
+    |> Metadata.lost()
+    |> Enum.map(fn {from, count, _bound} -> from + count end)
+    |> Enum.filter(&(&1 <= top))
+    |> Enum.max(fn -> 0 end)
+  end
+
+  # Every stored record of `[from, top)`, newest first. A copy answers from the one file of its log that
+  # holds `from` and stops at that file's end, so a page that spans a file boundary comes back short: the
+  # read goes on from past the last record until it reaches `top` or the copy has nothing more. A page
+  # handed back with `next` at its start must hold everything above it, or what it left out is never read.
+  defp read_span(_segment, from, top, _read_fun, acc) when from >= top, do: {:ok, acc}
+
+  defp read_span(segment, from, top, read_fun, acc) do
+    case SegmentRead.read_segment(segment, from, top - from, read_fun) do
+      {:ok, records} ->
+        case Enum.filter(records, &(&1.offset < top)) do
+          [] -> {:ok, acc}
+          kept -> read_span(segment, List.last(kept).offset + 1, top, read_fun, Enum.reverse(kept, acc))
+        end
+
+      :eof ->
+        {:ok, acc}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp below_status(at, floor) when at <= floor, do: :end
+  defp below_status(_at, _floor), do: :more
+
+  defp source_range(view, range_id) do
     cond do
-      is_nil(range) ->
+      ReadView.range(view, range_id) == nil ->
         {:error, :no_such_range}
 
       ReadView.unrecovered?(view, range_id) or ReadView.horizon_pending?(view, range_id) ->
         {:error, :metadata_unavailable}
 
       true ->
-        {index, offset} = normalize_cursor(cursor)
-
-        page = %{
-          view: view,
-          range_id: range_id,
-          sources: history_sources(range_id, range),
-          max_records: max_records,
-          read_fun: read_fun,
-          origin: cursor_origin(cursor)
-        }
-
-        consume_page(page, index, offset, [], 0, [])
+        {:ok, ReadView.range(view, range_id)}
     end
   end
+
+  # Where a range's records end: the view's end for it, and for a retired range at least its sealed end,
+  # which the control plane recorded when it sealed the range.
+  defp source_end(view, range_id, %{state: :active}), do: SegmentRead.view_end(view, range_id)
+
+  defp source_end(view, range_id, _retired) do
+    sealed =
+      view
+      |> ReadView.segments(range_id)
+      |> Enum.filter(&is_integer(&1.length))
+      |> Enum.map(&SegmentRead.sealed_end/1)
+      |> Enum.max(fn -> 0 end)
+
+    max(SegmentRead.view_end(view, range_id), sealed)
+  end
+
+  defp source_status(%{state: :active}, next, range_end) when next >= range_end, do: :caught_up
+  defp source_status(_retired, next, range_end) when next >= range_end, do: :end
+  defp source_status(_range, _next, _range_end), do: :more
 
   @doc """
   Where a consumer of `range_id` starts, as a position in the range's history: `:earliest` its first
@@ -1953,7 +2253,7 @@ defmodule Malachi.Broker do
         {:error, :no_such_range}
 
       range ->
-        own = length(range.parents)
+        own = RangeHistory.own_index(range)
 
         case start do
           :earliest ->
@@ -2008,7 +2308,7 @@ defmodule Malachi.Broker do
   def own_source(%__MODULE__{} = broker, range_id) do
     case DSRSM.get_range(broker.dsrsm, topic_of_range(range_id), range_id) do
       nil -> nil
-      range -> length(range.parents)
+      range -> RangeHistory.own_index(range)
     end
   end
 
@@ -2064,20 +2364,29 @@ defmodule Malachi.Broker do
         0
 
       range ->
-        sources = Enum.map(history_sources(range_id, range), &elem(&1, 0))
-
-        sources
+        range
+        |> RangeHistory.sources()
         |> Enum.with_index()
         |> Enum.drop(index)
         |> Enum.map(fn
-          {source_id, ^index} ->
-            max(view_end(view, source_id) - max(offset, ReadView.logical_start(view, source_id)), 0)
-
-          {source_id, _later} ->
-            max(view_end(view, source_id) - ReadView.logical_start(view, source_id), 0)
+          {source_id, ^index} -> unread_in(view, source_id, max(offset, ReadView.logical_start(view, source_id)))
+          {source_id, _later} -> unread_in(view, source_id, ReadView.logical_start(view, source_id))
         end)
         |> Enum.sum()
     end
+  end
+
+  # The offsets of `source_id` from `from` to its end that a reader will still be served: the stretches its
+  # sealed segments declared lost are never read, so they are not backlog.
+  defp unread_in(view, source_id, from) do
+    to = SegmentRead.view_end(view, source_id)
+
+    lost =
+      view
+      |> ReadView.segments(source_id)
+      |> Enum.reduce(0, fn segment, acc -> acc + Holes.lost_between(from, to, Metadata.lost(segment)) end)
+
+    max(to - from - lost, 0)
   end
 
   # --- routing & replication ---
@@ -2181,7 +2490,7 @@ defmodule Malachi.Broker do
         committed =
           opened
           |> adopt_offsets(range_id, segment.id, actual)
-          |> tally_bytes(range_id, batch_bytes(records))
+          |> tally_bytes(range_id, Record.encoded_size_all(records))
 
         {:cont, {committed, Map.put(placements, range_id, {actual - count + 1, actual})}}
 
@@ -2254,7 +2563,9 @@ defmodule Malachi.Broker do
   # Registers a new segment for `range_id` starting at `start_offset`, choosing its replica set
   # via the placement policy. The id `{range_id, seq}` is globally unique (range ids are) and the
   # per-range `seq` counter persists across seals, so a sealed segment's id is never reused.
-  defp open_segment(broker, range_id, start_offset) do
+  #
+  # `attempts` bounds how many times a lost race is tried again (`after_lost_race/5`), each one a control-plane command.
+  defp open_segment(broker, range_id, start_offset, attempts \\ @open_attempts) do
     seq = Map.get(broker.segment_seq, range_id, 0)
     segment_id = {range_id, seq}
 
@@ -2262,12 +2573,46 @@ defmodule Malachi.Broker do
     # surface it so the produce fails fast instead of silently placing a non-HA replica set.
     # Below the replica floor the segment is refused rather than placed on what the view holds: it stored
     # nothing, so the client sends it again, by when the view has usually caught up.
+    # The head of the set leads the segment, so it is a broker that serves (`Placement.place_led/5`).
     with {:ok, replica_set} <-
-           Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)),
+           Placement.place_led(
+             segment_id,
+             broker.brokers,
+             broker.replication_factor,
+             place_opts(broker, range_id),
+             &serving_broker?(broker, &1)
+           ),
          :ok <- check_replica_floor(broker, replica_set) do
-      register_segment(broker, range_id, segment_id, replica_set, start_offset, seq)
+      case register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
+        {:behind, broker, reason, segments} -> after_lost_race(broker, range_id, segments, reason, attempts - 1)
+        answer -> answer
+      end
     end
   end
+
+  # Another frontend registered first: by id (`:segment_exists`), by offset (`:segment_overlap`, this frontend derived a
+  # start below where the range already ends, typically because a failover sealed the previous segment elsewhere), or
+  # because the range already has a write head (`:active_segment_exists`, the rival's segment is the one to write to).
+  # All three say this view was stale, and the refusal brought what it lacked. A segment the range has open is adopted.
+  # With every one of them sealed, the range waits for its next segment, which this frontend opens where they end.
+  defp after_lost_race(broker, range_id, segments, reason, attempts) do
+    case adopt_active_segment(broker, range_id) do
+      {:ok, broker, _segment} ->
+        {:ok, broker}
+
+      :none when attempts > 0 ->
+        broker = Enum.reduce(segments, broker, &count_past(&2, range_id, &1))
+        open_segment(broker, range_id, next_offset(broker, range_id), attempts)
+
+      :none ->
+        {:error, reason}
+    end
+  end
+
+  defp count_past(broker, range_id, %{state: :sealed, id: {_range, seq}, start_offset: start_offset, length: length}),
+    do: seed(broker, range_id, start_offset + length, seq + 1)
+
+  defp count_past(broker, _range_id, _open), do: broker
 
   defp check_replica_floor(broker, replica_set) do
     if below_replica_floor?(broker, replica_set) do
@@ -2281,16 +2626,18 @@ defmodule Malachi.Broker do
   defp register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
     # The register command can fail when the metadata is Raft-backed (e.g. an ra timeout); surface
     # it so the produce aborts cleanly instead of crashing. The cache/seq are advanced only on :ok.
-    command = Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format)
+    # The format is asked for once and travels with the segment from here: a flag that moves between two readings
+    # would have the replicas write another format than the control plane recorded.
+    commands = register_commands(broker, range_id, segment_id, replica_set, start_offset, broker.segment_format.())
 
-    case apply_metadata(broker, command) do
-      {applied, :ok} ->
+    case apply_registration(broker, commands) do
+      {applied, :ok, format} ->
         active = %{
           id: segment_id,
           start_offset: start_offset,
           bytes: 0,
           replica_set: replica_set,
-          format: broker.segment_format
+          format: format
         }
 
         broker = %{
@@ -2301,27 +2648,55 @@ defmodule Malachi.Broker do
 
         {:ok, broker}
 
-      {applied, {:error, reason}} when reason in [:segment_exists, :segment_overlap, :active_segment_exists] ->
-        # Lost the registration race to another frontend: by id (`:segment_exists`), by offset
-        # (`:segment_overlap`, this frontend derived a start below where the range already ends,
-        # typically because a failover sealed the previous segment elsewhere), or because the range
-        # already has a write head (`:active_segment_exists`, the rival registered first and its
-        # segment is the one to write to). All three say the same thing, this view is stale, and all
-        # three have the same remedy. The returned metadata may already carry the winner's segment:
-        # adopt it and carry on; when it is still stale, surface the error and let the next produce
-        # adopt after the periodic metadata refresh.
-        case adopt_active_segment(applied, range_id) do
-          {:ok, broker, _segment} -> {:ok, broker}
-          :none -> {:error, reason}
-        end
+      {applied, {:error, {:range_ahead, reason, segments}}, _format} ->
+        {:behind, applied, reason, segments}
 
-      {_applied, {:error, reason}} ->
+      # A control plane not finalized on version 18 refuses a lost race with the bare reason: the produce fails, and
+      # one after the periodic metadata refresh adopts the winner's segment.
+      {_applied, {:error, reason}, _format} ->
         {:error, reason}
 
-      {_applied, other} ->
+      {_applied, other, _format} ->
         {:error, {:unexpected_register_reply, other}}
     end
   end
+
+  # Naming the primary's process takes a wider command, which a control plane not finalized on its version refuses with
+  # the state unchanged. The segment is then registered without it: a rolling upgrade must not stop a range from
+  # opening one, and it loses a proof (`Malachi.Cluster.ReplicaIdentity`) and what the winner of a race did.
+  #
+  # So is a batch segment by a vnode's group that cannot take one. The flag is only switched on once every group can
+  # (`Malachi.Flags`), but a group formed after that, by a split, starts below that version and reaches it a moment
+  # later. The range gets a record segment meanwhile, and its next one is a batch segment.
+  defp apply_registration(broker, [{format, command} | fallbacks]) do
+    {applied, reply} = apply_metadata(broker, command)
+
+    if fallbacks != [] and MachineVersion.refusal?(reply),
+      do: apply_registration(applied, fallbacks),
+      else: {applied, reply, format}
+  end
+
+  # The registrations to try, each with the format it opens the segment in.
+  defp register_commands(broker, range_id, segment_id, replica_set, start_offset, format) do
+    named =
+      Metadata.register_command(
+        range_id,
+        segment_id,
+        replica_set,
+        start_offset,
+        format,
+        opened_by(broker, replica_set)
+      )
+
+    plain =
+      for format <- Enum.uniq([format, :record]),
+          do: {format, Metadata.register_command(range_id, segment_id, replica_set, start_offset, format)}
+
+    [{format, named} | plain]
+  end
+
+  defp opened_by(broker, [primary | _followers]),
+    do: broker.broker_attributes |> Map.get(primary, %{}) |> ReplicaIdentity.of()
 
   # Reserves `count` offsets for a batch. Optimistic on the plan path (`produce_plan/3` needs a first
   # offset for the next group before the primary has answered); on the executing path the primary's
@@ -2407,8 +2782,8 @@ defmodule Malachi.Broker do
   # apply has nothing to replay.
   defp apply_metadata(broker, command) do
     {dsrsm, reply} = broker.command_fun.(broker.dsrsm, Metadata.command_target_topic(command), command)
-    applied = %{broker | dsrsm: dsrsm, journal: journal_put(broker.journal, command, dsrsm, broker.dsrsm)}
-    # matched exactly, as `journal_put/4` matches by identity: a seal changes one entry of the vnode's segments,
+    applied = %{broker | dsrsm: dsrsm, journal: journal_put(broker.journal, command, reply, dsrsm, broker.dsrsm)}
+    # matched exactly, as `journal_put/5` matches by identity: a seal changes one entry of the vnode's segments,
     # and loose equality would walk every other entry of the map before it found the one that differs
     applied = if(view_neutral?(command) or dsrsm === broker.dsrsm, do: applied, else: views_changed(applied))
     {publish_command_starts(applied, command, dsrsm !== broker.dsrsm), reply}
@@ -2466,7 +2841,11 @@ defmodule Malachi.Broker do
   # new command is counted as changing views until it is listed here.
   defp view_neutral?(command), do: elem(command, 0) in [:commit_offset, :open_group, :bind_topic_policy]
 
-  defp journal_put(nil, _command, _applied, _previous), do: nil
+  defp journal_put(nil, _command, _reply, _applied, _previous), do: nil
+
+  # Journaled even when the cache did not hold the topic: a read taken before the delete does, and would bring it back.
+  defp journal_put(journal, {:retire_topic, topic, root_seq}, :ok, _applied, _previous),
+    do: journal_retired(journal, topic, root_seq)
 
   # A command the control plane refused, or never answered at all, comes back with the cache UNCHANGED:
   # `Malachi.Cluster.ReplicatedMetadata.apply_command/3` returns the metadata it was given on an error,
@@ -2477,8 +2856,30 @@ defmodule Malachi.Broker do
   #
   # Matched by identity rather than compared: the unchanged paths return the very same term, so this
   # costs nothing on a path that runs on every roll and every group ack.
-  defp journal_put(journal, _command, same, same), do: journal
-  defp journal_put(journal, command, _applied, _previous), do: [command | journal]
+  defp journal_put(journal, _command, _reply, same, same), do: journal
+
+  # A refusal the cache followed: the log had already lost that topic, to an earlier delete or to this one sent twice.
+  # On `:topic_changed` the name is another topic's by now, and what was done to that one through this broker goes too:
+  # a binding does not say which of the two it was for. The log keeps it, and the next refresh brings it back.
+  defp journal_put(journal, {:retire_topic, topic, root_seq}, _refused, _applied, _previous),
+    do: journal_retired(journal, topic, root_seq)
+
+  defp journal_put(journal, {:create_topic, _name, _bits} = command, {:ok, root_id}, _applied, _previous),
+    do: [{:created, command, root_id} | journal]
+
+  defp journal_put(journal, {:open_group, group, topic}, {:ok, epoch}, _applied, _previous),
+    do: [{:opened, group, topic, epoch} | journal]
+
+  # What a refused registration put in the cache is what the log has, not the segment asked for.
+  defp journal_put(journal, command, {:error, {:range_ahead, _reason, segments}}, _applied, _previous),
+    do: [{:learned, Metadata.command_target_topic(command), segments} | journal]
+
+  defp journal_put(journal, command, _reply, _applied, _previous), do: [command | journal]
+
+  # What was done to the topic before its delete goes with it: replayed by name, a binding or a seal of the deleted
+  # topic would land on one created since. Earlier deletes stay, since the read may be from before any of them.
+  defp journal_retired(journal, topic, root_seq),
+    do: [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
 
   # Query routing: a range/segment id embeds its topic, which is how a read is dispatched to the owning
   # vnode. The command path uses `Metadata.command_target_topic/1` instead (it takes a whole command).
@@ -2490,20 +2891,13 @@ defmodule Malachi.Broker do
   defp topic_of_segment(segment_id), do: topic_of_range(elem(segment_id, 0))
 
   # Placement options for a new segment of `range_id`: spread it over the effective attribute
-  # (`Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
+  # (`Malachi.Cluster.Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
   # (plain rendezvous ranking), plus the failure-domain guarantee when one is configured.
-  defp place_opts(broker, range_id) do
-    spread_opts =
-      broker
-      |> topic_policy(range_id)
-      |> Policy.spread_key(broker.spread_by)
-      |> Placement.spread_opts(broker.broker_attributes)
+  defp place_opts(broker, range_id), do: broker |> topic_policy(range_id) |> Placement.segment_opts(broker)
 
-    case broker.min_domains do
-      nil -> spread_opts
-      min -> spread_opts ++ [min_domains: min, policy: broker.placement_policy]
-    end
-  end
+  # Whether `replica` takes clients, by the attributes membership gossips for it: a joiner that does not serve yet
+  # holds replicas, never a primary (`Malachi.Cluster.ServingRole`).
+  defp serving_broker?(broker, replica), do: ServingRole.serving?(Map.get(broker.broker_attributes, replica, %{}))
 
   # The storage policy `range_id`'s topic is bound to, or `nil`. Its `spread_by`, when the policy sets that
   # key (an explicit nil opts the topic out of spreading), overrides the broker's global `spread_by`.
@@ -2515,341 +2909,18 @@ defmodule Malachi.Broker do
     broker.dsrsm
     |> DSRSM.topic_policy_name(topic_of_range(range_id))
     |> broker.policy_fun.()
-  end
-
-  defp next_offset(broker, range_id), do: Map.get(broker.offsets, range_id, 0)
-
-  # `next_offset/2` as the view saw it: where the range ends, 0 when the frontend never learned an end.
-  defp view_end(view, range_id) do
-    case ReadView.fetch_end(view, range_id) do
-      {:ok, range_end} -> range_end
-      :error -> 0
+    |> case do
+      {:ok, policy} -> policy
+      # a store that cannot be read does not stop a produce: the segment is placed by the cluster's own settings
+      {:error, _reason} -> nil
     end
   end
 
-  # The earliest offset a range still serves: the higher of the smallest segment start_offset (0 if none)
-  # and the range's logical start (#198).
-  #
-  # Retention deletes the oldest segments: a contiguous prefix - so a consumer positioned below the first
-  # stored segment has had its data expired. An operator's purge moves the logical start, which can sit
-  # inside a segment that is still stored, and a consumer below it is moved past records that are on
-  # disk but no longer served. Read callers clamp up to this floor (`clamp_to_stored/3`), and the consume
-  # path reports the difference as `Malachi.Broker.Skip`s, split at the logical start
-  # (`add_step_skips/7`).
-  defp earliest_offset(view, range_id) do
-    stored =
-      view
-      |> ReadView.segments(range_id)
-      |> Enum.map(& &1.start_offset)
-      |> Enum.min(fn -> 0 end)
-
-    max(stored, ReadView.logical_start(view, range_id))
-  end
+  defp next_offset(broker, range_id), do: Map.get(broker.offsets, range_id, 0)
 
   defp primary(%{replica_set: [primary | _]}), do: primary
 
   # The format the active segment was registered with; a cache entry built before formats existed is a
   # record segment.
   defp segment_format(segment), do: Map.get(segment, :format, :record)
-
-  defp batch_bytes(records), do: Enum.reduce(records, 0, fn record, acc -> acc + Record.encoded_size(record) end)
-
-  # The segment of `range_id` serving `offset` (range-relative), or `:eof` past the range's end.
-  #
-  # Segments are meant to tile the offset space, and the control plane enforces it on registration, so
-  # normally this is just the last segment starting at or below `offset`. It does not assume it,
-  # because a hole can appear after the fact: retention expires by `sealed_at`, and clocks that
-  # disagree across nodes can expire a segment while its neighbours on both sides survive; an operator
-  # can delete one directly. Landing in a hole and answering with the segment BEFORE it would return
-  # :eof, and the consume cursor stops on :eof rather than advancing, so a single hole wedges every
-  # consumer of the range permanently. Stepping up to the next segment instead loses only what is
-  # already gone. Callers read the records' own offsets rather than counting from the one they asked
-  # for, so a step forward stays consistent.
-  defp locate_segment(view, range_id, offset) do
-    if offset < 0 or offset >= view_end(view, range_id) do
-      :eof
-    else
-      segments = ReadView.segments(view, range_id)
-
-      below =
-        segments
-        |> Enum.filter(&(&1.start_offset <= offset))
-        |> Enum.sort_by(& &1.start_offset, :desc)
-
-      # Among the segments starting at or below `offset`, the one that actually SERVES it. Checking only
-      # the greatest start misses a zero-length seal sharing a start with its successor: the zero-length
-      # one can win the sort, serves nothing, and `next_segment_above/2` (strictly greater) cannot see
-      # the successor, so the read answers :eof and the range's consumers wedge there permanently.
-      case Enum.find(below, &serves?(&1, offset)) do
-        nil -> next_segment_above(segments, offset)
-        segment -> {:ok, segment}
-      end
-    end
-  end
-
-  # One offset past the last one a sealed segment owns. The read budget and `serves?/2` both fence
-  # on this edge, so they share the arithmetic rather than each encoding it.
-  defp sealed_end(%{start_offset: start, length: length}) when is_integer(length), do: start + length
-
-  # Whether a segment's own extent covers `offset`. An active segment has no recorded length: it is
-  # the write head, so everything from its start upward is its to serve.
-  defp serves?(%{length: length} = segment, offset) when is_integer(length) do
-    offset < sealed_end(segment)
-  end
-
-  defp serves?(_active_segment, _offset), do: true
-
-  # The last record's assigned offset, falling back to counting from `start` when the store did not
-  # assign them (a test store, or any reader that predates the assignment). `start` must be where the
-  # read began, which is above the offset asked for when the read stepped over a hole: counting from the
-  # offset asked for puts the cursor back inside the hole.
-  defp last_offset(records, start) do
-    case List.last(records) do
-      %{offset: offset} when is_integer(offset) -> offset
-      _unassigned -> start + length(records) - 1
-    end
-  end
-
-  # The nearest segment starting above `offset`, for a read that landed in a hole (or below the
-  # earliest segment still stored, after retention dropped the front of the range).
-  defp next_segment_above(segments, offset) do
-    case segments |> Enum.filter(&(&1.start_offset > offset)) |> Enum.min_by(& &1.start_offset, fn -> nil end) do
-      nil -> :eof
-      segment -> {:ok, segment}
-    end
-  end
-
-  # --- cross-epoch history ---
-
-  # The ordered sources for a range's history: each sealed ancestor (its records filtered to the
-  # target range's slice), then the range itself (no filter).
-  defp history_sources(range_id, range) do
-    ancestors = Enum.map(range.parents, fn ancestor_id -> {ancestor_id, range} end)
-    ancestors ++ [{range_id, nil}]
-  end
-
-  defp normalize_cursor(:start), do: {0, 0}
-  defp normalize_cursor({source_index, source_offset}), do: {source_index, source_offset}
-
-  # Whether a reader began without a position (`:start`: a new group, or a child range after a split,
-  # which starts over its ancestors) or resumed from one it held. `normalize_cursor/1` erases the
-  # difference, and only the second kind of reader can have fallen behind retention.
-  defp cursor_origin(:start), do: :start
-  defp cursor_origin({_source_index, _source_offset}), do: :cursor
-
-  # Never read below the earliest offset a source still serves. Retention deletes the oldest segments and
-  # a purge moves the logical start, so a position under that floor points at data that is gone or no
-  # longer served; both readers clamp through here, and the consume path reports the difference as
-  # skipped.
-  defp clamp_to_stored(view, range_id, offset), do: max(offset, earliest_offset(view, range_id))
-
-  defp read_history_page(view, sources, source_index, source_offset, max_records, read_fun) do
-    case Enum.at(sources, source_index) do
-      nil ->
-        {:ok, [], :done}
-
-      {source_range_id, filter_range} ->
-        source_offset = clamp_to_stored(view, source_range_id, source_offset)
-
-        # The history read keeps its shape: it has no production caller that could act on a skip, so
-        # it steps over missing data exactly as the consume path does and says nothing about it.
-        case read_located(view, source_range_id, source_offset, max_records, read_fun) do
-          {:ok, [_ | _] = records, start} ->
-            # From the records' own offsets, not from the offset asked for, mirroring `consume_page/6`.
-            # The read can start ABOVE the request when `locate_segment/3` steps over a hole (a segment
-            # dropped by retention or by an operator), and counting from the request puts the cursor
-            # behind where the read ended, so records already returned are delivered again. A store that
-            # assigns no offsets is counted from `start`, where the read began, for the same reason.
-            {:ok, filter_records(records, filter_range), {source_index, last_offset(records, start) + 1}}
-
-          # Before the catch-all, or a read error is silently taken for the end of a source: a failed
-          # read is not an empty log, which is the mistake this whole area has already made once.
-          {:error, _reason} = error ->
-            error
-
-          # `:eof` and an empty page are the same thing here: this source has nothing more to give at
-          # this position. The empty case used to fall into the first clause, which returned the cursor
-          # unchanged, and `drain_history/5` then asked the identical question forever. The trade is
-          # explicit: an administrative history read now ends early on a transient empty page rather
-          # than hanging, which is the same choice `:eof` already made beside it.
-          _eof_or_empty ->
-            read_history_page(view, sources, source_index + 1, 0, max_records, read_fun)
-        end
-    end
-  end
-
-  defp filter_records(records, nil), do: records
-  defp filter_records(records, range), do: Enum.filter(records, &in_slice?(&1, range))
-
-  defp in_slice?(record, range) do
-    Keyspace.within?(Keyspace.position_of(record.key, range.keyspace_size), range.key_start, range.key_end)
-  end
-
-  # What a page takes from one read: the records in the slice (`filter_range`, nil for a range's own
-  # records), at most `room` of them, and where the cursor goes next. When the read held more records in
-  # the slice than the page has room for, the cursor stops right after the last one taken, so the rest
-  # are the next page's. Otherwise it moves past everything the read returned, from the records' own
-  # offsets, not from the offset that was asked for: the read can start ABOVE the request when it steps
-  # over a hole left by retention or an operator, and counting from the request would put the cursor
-  # back inside that hole, re-delivering what was already returned and never getting past it. `start` is
-  # where the read began, which a store that assigns no offsets counts from.
-  defp take_page(records, filter_range, room, start) do
-    indexed = for {record, index} <- Enum.with_index(records), in_page?(record, filter_range), do: {record, index}
-
-    with_offsets = fn kept ->
-      Enum.map(kept, fn {record, index} -> {record, record_offset(record, start, index)} end)
-    end
-
-    if length(indexed) > room do
-      taken = Enum.take(indexed, room)
-      {last, last_index} = List.last(taken)
-      {with_offsets.(taken), record_offset(last, start, last_index) + 1}
-    else
-      {with_offsets.(indexed), last_offset(records, start) + 1}
-    end
-  end
-
-  defp in_page?(_record, nil), do: true
-  defp in_page?(record, range), do: in_slice?(record, range)
-
-  # A record's assigned offset, or, from a store that assigns none, its position counted from where the
-  # read began (the same fallback `last_offset/2` uses).
-  defp record_offset(%{offset: offset}, _start, _index) when is_integer(offset), do: offset
-  defp record_offset(_record, start, index), do: start + index
-
-  # Like `read_history_page`, but accumulates across sources up to `max_records` and tails the self
-  # source (the last one): when self yields :eof it pauses there (no `:done`), so a later produce is
-  # picked up on the next call. Ancestors (filtered to the target slice) are drained then skipped.
-  # A cursor's source_index past the end (e.g. a forged/stale client cursor) has nothing to read:
-  # pause here rather than crash, mirroring how an out-of-range offset yields :eof gracefully.
-  #
-  # `page` holds what is fixed for the whole call (the read view, sources, budget, read_fun, and the consumed
-  # range and the reader's origin, which label the skips); `skips` gathers them newest first.
-  defp consume_page(%{sources: sources}, index, offset, acc, _count, skips) when index >= length(sources) do
-    {:ok, Enum.reverse(acc), {index, offset}, Enum.reverse(skips)}
-  end
-
-  defp consume_page(page, index, offset, acc, count, skips) do
-    last_index = length(page.sources) - 1
-    {source_range_id, filter_range} = Enum.at(page.sources, index)
-    source = if index == last_index, do: :self, else: :ancestor
-    # Skip data retention expired: never read below the range's earliest available offset, so a
-    # consumer whose position was deleted advances to the earliest data still stored (at-least-once).
-    stored = clamp_to_stored(page.view, source_range_id, offset)
-    logical = ReadView.logical_start(page.view, source_range_id)
-
-    # Every read asks for a whole page, not for what is left of this one: on an ancestor most of what a
-    # read returns can belong to the sibling slice, and asking for the remainder made each read smaller
-    # as the page filled, down to one record per call (a call that can go to a remote primary, and runs
-    # in the broker loop for a fetch). What the page takes is cut to what is left of it below.
-    case read_located(page.view, source_range_id, stored, page.max_records, page.read_fun) do
-      {:ok, [_ | _] = records, start} ->
-        # `start` is where the read really began: above `offset` by the clamp and by any hole
-        # `locate_segment/3` stepped over, both of them missing segments.
-        skips = add_step_skips(skips, page, source_range_id, source, offset, start, logical)
-        {kept, next_offset} = take_page(records, filter_range, page.max_records - count, start)
-        acc = Enum.reverse(Enum.map(kept, fn {record, offset} -> {{index, offset}, record} end)) ++ acc
-        count = count + length(kept)
-
-        if count >= page.max_records do
-          {:ok, Enum.reverse(acc), {index, next_offset}, Enum.reverse(skips)}
-        else
-          consume_page(page, index, next_offset, acc, count, skips)
-        end
-
-      {:error, _reason} = error ->
-        error
-
-      # :eof, or a defensive empty page: this source is drained. Advance to the next ancestor, or
-      # pause on the self source so records produced later tail in on a subsequent call.
-      _eof_or_empty ->
-        if index < last_index do
-          # A purge can put an ancestor's floor at its very end, so the clamp itself is a skip here too;
-          # what the ancestor still owed past the floor is counted from it.
-          skips =
-            case unread_remainder(page.view, source_range_id, stored) do
-              :unknown ->
-                skips
-                |> add_step_skips(page, source_range_id, source, offset, stored, logical)
-                |> add_skip(page, source_range_id, source, stored, :unknown, :expired)
-
-              remainder ->
-                add_step_skips(skips, page, source_range_id, source, offset, stored + remainder, logical)
-            end
-
-          consume_page(page, index + 1, 0, acc, count, skips)
-        else
-          # The pause cursor carries the clamp, so a reader whose position expired has moved past it
-          # even on a page with no records, and that is a skip it was handed.
-          skips = add_step_skips(skips, page, source_range_id, source, offset, stored, logical)
-          {:ok, Enum.reverse(acc), {index, stored}, Enum.reverse(skips)}
-        end
-    end
-  end
-
-  # The skips for a reader moved from `from` to `to`, split at the source's logical start `logical`: what
-  # lies below the start is `:purged`, what lies at or above it is `:expired` (data retention or an
-  # operator removed, or a hole). The rule is by position, not by which floor moved the reader: below the
-  # start the purge is the cause reported even where retention had already deleted the segments, since
-  # the operator purged past them anyway, and a purged stretch stays `:purged` after retention reclaims
-  # its segments and the stored floor rises to meet the start. With no purge (`logical` 0) the whole step
-  # is one expired skip, as it always was.
-  defp add_step_skips(skips, page, source_range_id, source, from, to, logical) do
-    purged_to = min(max(from, logical), to)
-
-    skips
-    |> add_skip(page, source_range_id, source, from, purged_to - from, :purged)
-    |> add_skip(page, source_range_id, source, purged_to, to - purged_to, :expired)
-  end
-
-  defp add_skip(skips, _page, _source_range_id, _source, _from, 0, _cause), do: skips
-
-  defp add_skip(skips, page, source_range_id, source, from, offsets, cause) do
-    skip = %Skip{
-      range_id: page.range_id,
-      source_range_id: source_range_id,
-      from: from,
-      offsets: offsets,
-      origin: page.origin,
-      source: source,
-      cause: cause
-    }
-
-    [skip | skips]
-  end
-
-  # What an exhausted ancestor still owed a reader positioned at `offset`: the offsets between the end
-  # of what is stored and the ancestor's end. Zero for an ancestor read to its end, which is how a reader
-  # normally leaves one; positive when retention removed its tail or all of it, the way data is skipped
-  # that neither clamp sees, because with nothing stored there is no floor to clamp to.
-  #
-  # The ancestor's end is this frontend's `offsets` entry. After a restart it is seeded from the stored
-  # segments, so an ancestor with none left has no entry: a reader that held a position inside it may
-  # have lost what was past that position, and `:unknown` says so. A reader starting from offset 0 held
-  # no position, and an ancestor that never held a record looks exactly the same, so that is 0.
-  defp unread_remainder(view, range_id, offset) do
-    segments = ReadView.segments(view, range_id)
-
-    case ReadView.fetch_end(view, range_id) do
-      {:ok, range_end} ->
-        # Every segment of an ancestor is sealed: a split or a merge is refused while the range still
-        # has an active segment, so each one here has the length its end is computed from.
-        stored_end = segments |> Enum.map(&sealed_end/1) |> Enum.max(fn -> 0 end)
-        max(0, range_end - max(offset, stored_end))
-
-      :error when segments == [] and offset > 0 ->
-        :unknown
-
-      :error ->
-        0
-    end
-  end
-
-  defp drain_history(broker, range_id, cursor, pages, read_fun) do
-    case stream_history(broker, range_id, cursor, 1000, read_fun) do
-      {:ok, records, :done} -> {:ok, [records | pages] |> Enum.reverse() |> List.flatten()}
-      {:ok, records, next_cursor} -> drain_history(broker, range_id, next_cursor, [records | pages], read_fun)
-      {:error, _reason} = error -> error
-    end
-  end
 end

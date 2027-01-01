@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * A fetching client, as the Elixir load generator's Malachi.Loadtest.Fetcher is: one `fetch_range` (key 31)
+ * A fetching client, as the Elixir load generator's Malachi.Loadtest.Fetcher is: one `fetch_range` (key 40)
  * at a time, a closed loop, over every active range of a topic in turn, each request to the broker the
  * routes say serves the range. Where a range's next fetch starts moves past each page it reads. What a page
  * that brings nothing new does is the `atTail` option: 'restart' (the default, the load generator's) sends
@@ -37,9 +37,6 @@ const { MalachiError } = require('./client');
 const readLanes = require('./read_lanes');
 
 const MAX_BYTES = 1048576;
-// What a page's batch may inflate to: the broker sends at least one whole batch per page, so a page can pass
-// MAX_BYTES; the cap is the broker's own for a batch (MALACHI_MAX_INFLATED_BATCH_BYTES).
-const MAX_INFLATED_BYTES = 16777216;
 // The least a broker is asked to hold a fetch, whatever the share of `waitMs` a range gets: below it a
 // follower with many idle ranges asks more often than it learns anything.
 const MIN_WAIT_MS = 200;
@@ -93,7 +90,7 @@ class Fetcher {
       const answer = this._kept(await this._next(topic, now ?? monoMs()));
       if (answer.kind !== 'fetched') return answer;
       const { key, lane, page, latencyUs } = answer;
-      const count = Math.max(0, wire.batchHeader(page.batch).count - page.skip);
+      const count = wire.pageCount(page);
       this._advance(key, lane, page, count > 0);
       return { kind: 'ok', count, latencyUs };
     });
@@ -107,11 +104,11 @@ class Fetcher {
       const answer = this._kept(await this._next(topic, now ?? monoMs()));
       if (answer.kind !== 'fetched') return answer;
       const { key, lane, shape, page } = answer;
-      const entries = wire.decodeBatch(page.batch, { maxInflatedBytes: MAX_INFLATED_BYTES, layout: 'positioned' });
-      const records = entries.slice(page.skip).map((e) => e.record);
+      // the broker sends at least one whole batch per page, so a page can pass MAX_BYTES
+      const records = wire.pageEntries(page, { maxInflatedBytes: wire.MAX_FRAME_BYTES }).map((e) => e.record);
       const values = records.map((r) => r.value);
       const [, range] = readLanes.splitKey(key);
-      const fetched = { range, active: shape.active, block: lane.block, size: shape.size, from: lane.start, to: page.next, values, records };
+      const fetched = { range, active: shape.active, block: lane.block, size: shape.size, from: lane.start, to: page.next, backlog: page.backlog, values, records };
       this._advance(key, lane, page, values.length > 0);
       return { kind: 'page', page: fetched };
     });
@@ -229,9 +226,10 @@ class Fetcher {
   // Where a range's next fetch starts after a page: past it, or, when it brought nothing new, back at the
   // start of its history ('restart') or where the page says the next one starts ('wait'). An empty page can
   // still move on: from a position in an ancestor's history that held nothing, it names the range's own
-  // records next, and a fetch from there is one the broker can hold (`waitMs`) until something comes.
+  // records next, and a fetch from there is one the broker can hold (`waitMs`) until something comes. One with
+  // a backlog is not the end either: it passed messages whose TTL is over, and there is more to read past them.
   _advance(key, lane, page, broughtAny) {
-    if (broughtAny || this.atTail === 'wait') lane.start = { position: page.next };
+    if (broughtAny || this.atTail === 'wait' || page.backlog > 0) lane.start = { position: page.next };
     else lane.start = 'earliest';
     this.lanes.set(key, lane);
   }

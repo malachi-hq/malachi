@@ -39,6 +39,11 @@ MALACHI_ADVERTISED_HOST=10.0.0.1    # this node as clients reach it: required wi
 | `kubernetes` | queries the API for pods matching a selector |
 | `epmd` | a fixed list of known hosts |
 
+Give every node the same `MALACHI_LOG_NODES`. On a new cluster the node whose name sorts first forms the control
+plane, once every node answers and lists the same nodes, and the others wait for it. What each node logs
+meanwhile, and what happens when a node goes down in the middle, is in
+[The first formation of a cluster](operations.md#the-first-formation-of-a-cluster).
+
 For Kubernetes use a **StatefulSet**, not a Deployment: each pod needs a stable name so
 `MALACHI_LOG_NODES` stays meaningful across restarts.
 
@@ -47,7 +52,7 @@ For Kubernetes use a **StatefulSet**, not a Deployment: each pod needs a stable 
 The nodes talk to each other over Erlang distribution, and a clustered node refuses to start unless that is safe:
 
 ```bash
-RELEASE_COOKIE="$(openssl rand -hex 32)"           # the same on every node, a secret of this deployment
+RELEASE_COOKIE_FILE=/etc/malachi/secrets/cookie    # the same on every node: openssl rand -hex 32, kept secret
 MALACHI_DIST_TLS=true                              # mutual TLS between the nodes
 MALACHI_DIST_TLS_OPTFILE=/etc/malachi/dist/dist_tls.conf
 MALACHI_DIST_INTERFACE=10.0.0.1                    # optional: epmd and distribution on the private address only
@@ -57,7 +62,8 @@ The certificate of each node must name the host the others dial it by (here `10.
 `DIST_CERT_HOSTS=10.0.0.1,10.0.0.2,10.0.0.3 scripts/generate-dist-certs.sh` writes one certificate for all three.
 Give distribution a CA of its own. `MALACHI_DIST_TLS=false` accepts plaintext distribution explicitly, with a
 warning on every boot; moving a cluster from plaintext to TLS takes a full stop and start, since the two cannot talk.
-The README's Inter-node TLS section lists every check.
+The README's Inter-node TLS section lists every check. `RELEASE_COOKIE` takes the cookie itself instead of a file. Where
+the node keeps it is in [Secrets and the cluster cookie](operations.md#secrets-and-the-cluster-cookie).
 
 ## What gets replicated, and how
 
@@ -71,6 +77,10 @@ Two planes, replicated by different mechanisms, which is the design's central de
 Metadata is small, changes rarely and needs linearizability, which is what Raft is good at. Records are
 high-volume and sequential, where routing every batch through a consensus log would pay for a second
 durable write to no benefit: the segment already *is* the log.
+
+A record's [expiry](produce-and-consume.md#messages-that-expire) is stamped once, by the broker that takes the
+append, and replicated with the record, so every replica holds the same one and a failover does not change it.
+What differs is the clock each broker compares it with, so keep the brokers' clocks synchronized.
 
 > **Analogy.** Same split as the town-hall minutes versus the warehouse: the minutes (metadata) change
 > rarely and everyone must agree; the warehouse (records) takes constant shipments and only needs a majority
@@ -244,6 +254,12 @@ There is no bootstrap circularity here, though it looks like there could be: the
 **metadata** vnodes live, while the group that stores the ring takes its membership from the static
 `MALACHI_LOG_NODES`. The layering is `MALACHI_LOG_NODES` → the ring store → the metadata vnodes, and
 only the first boot of a brand-new cluster seeds from `MALACHI_LOG_VNODES`.
+
+## Growing a single node
+
+A single node grows into a cluster in place: start the new nodes with the full `MALACHI_LOG_NODES`, restart
+the single node with the same list, and its control plane adds them. The steps, what each store does, and
+what to watch are in [Growing a single node into a cluster](operations.md#growing-a-single-node-into-a-cluster).
 
 ## Rebalancing
 

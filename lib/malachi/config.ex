@@ -17,6 +17,7 @@ defmodule Malachi.Config do
   alias Malachi.Auth.ConsoleRole
   alias Malachi.Cluster.Policy
   alias Malachi.I18n
+  alias Malachi.IPAddress
 
   # The control plane a single node runs when MALACHI_LOG_CLUSTER is not set (`log_cluster/2`).
   @default_log_cluster :malachi_log
@@ -180,6 +181,29 @@ defmodule Malachi.Config do
   """
   @spec integer(String.t(), String.t() | nil, value) :: integer() | value when value: term()
   def integer(var, raw, default), do: parsed(var, raw, default, &Integer.parse/1, "a whole number")
+
+  @doc """
+  The addresses in `raw`, separated by commas: none when the variable is absent or blank. One that is not an
+  address stops the node, for the reason `integer/3` gives: skipped, it would leave the operator believing it
+  was in force.
+
+  ## Examples
+
+      iex> Malachi.Config.addresses("MALACHI_X", nil)
+      []
+
+      iex> Malachi.Config.addresses("MALACHI_X", "10.0.0.7, ::1")
+      [{10, 0, 0, 7}, {0, 0, 0, 0, 0, 0, 0, 1}]
+  """
+  @spec addresses(String.t(), String.t() | nil) :: [:inet.ip_address()]
+  def addresses(var, raw) do
+    for item <- String.split(raw || "", ",", trim: true), item = String.trim(item), item != "" do
+      case IPAddress.parse(item) do
+        {:ok, address} -> address
+        :error -> raise "#{var} must be IP addresses separated by commas, got: #{inspect(item)}"
+      end
+    end
+  end
 
   @doc """
   A retention bound from `raw`: `nil` when the variable is absent or blank (the rule is off), otherwise a
@@ -447,6 +471,88 @@ defmodule Malachi.Config do
                 "(permissions: admin, produce, consume; roles: viewer, editor, admin)"
     end
   end
+
+  @doc """
+  A secret given by the environment variable `var` or, instead, by the file that `<var>_FILE` names, which is how
+  Docker and Kubernetes hand secrets over and keeps the value out of the environment of the process. `{:ok, nil}`
+  when neither is set.
+
+  Strict, because a secret that silently falls back to something else is a node running on a credential nobody
+  chose: both forms set, a file that cannot be read and a file with nothing in it are each an error, which names
+  the variable and the path and never the value. The line breaks a file ends with are not part of the secret.
+
+  A blank `<var>_FILE` counts as unset, since a compose file passes one for a variable nobody set. With
+  `<var>_FILE` given, a blank `var` does too; alone, it is returned as it is and judged where it is used.
+
+  `rel/env.sh.eex` holds `RELEASE_COOKIE` to the same rules, before the VM starts.
+
+  `getenv` and `read` are the environment and the file system, for a test to replace.
+  """
+  @spec fetch_secret(String.t(), (String.t() -> String.t() | nil), (Path.t() -> {:ok, binary()} | {:error, term()})) ::
+          {:ok, String.t() | nil} | {:error, String.t()}
+  def fetch_secret(var, getenv \\ &System.get_env/1, read \\ &File.read/1) do
+    file_var = var <> "_FILE"
+    value = getenv.(var)
+
+    case {getenv.(file_var), value} do
+      {blank, _value} when blank in [nil, ""] -> {:ok, value}
+      {path, blank} when blank in [nil, ""] -> read_secret(file_var, path, read)
+      {_path, _value} -> {:error, "both #{var} and #{file_var} are set: keep one of them"}
+    end
+  end
+
+  defp read_secret(file_var, path, read) do
+    with {:ok, contents} <- read.(path),
+         secret = String.replace(contents, ~r/(\r?\n)+\z/, ""),
+         false <- String.trim(secret) == "" do
+      {:ok, secret}
+    else
+      true -> {:error, "the file #{file_var} names (#{path}) is empty"}
+      {:error, reason} -> {:error, "the file #{file_var} names (#{path}) cannot be read: #{:file.format_error(reason)}"}
+    end
+  end
+
+  @doc "`fetch_secret/3` for the boot: the secret, or `nil`, and an error stops the node."
+  @spec secret!(String.t(), (String.t() -> String.t() | nil), (Path.t() -> {:ok, binary()} | {:error, term()})) ::
+          String.t() | nil
+  def secret!(var, getenv \\ &System.get_env/1, read \\ &File.read/1) do
+    case fetch_secret(var, getenv, read) do
+      {:ok, secret} -> secret
+      {:error, message} -> raise message
+    end
+  end
+
+  @doc """
+  Whether the console's port serves HTTPS: `value` is `MALACHI_DASHBOARD_TLS`, `enable_tls` whether the node serves
+  its clients over TLS. Absent or blank follows the node, since both ports use the same certificate, and `false` is
+  the way out, for a node whose console a proxy on the same machine serves.
+
+      iex> Malachi.Config.dashboard_tls(nil, true)
+      true
+
+      iex> Malachi.Config.dashboard_tls("", false)
+      false
+
+      iex> Malachi.Config.dashboard_tls("false", true)
+      false
+
+  Asking for it on a node without TLS stops the boot, as there is no certificate to serve, and so does any other
+  value: a misspelt `false` would otherwise leave the port as it was, and a misspelt `true` would leave it in the
+  clear.
+
+      iex> Malachi.Config.dashboard_tls("no", true)
+      ** (RuntimeError) invalid MALACHI_DASHBOARD_TLS "no" (expected true or false)
+  """
+  @spec dashboard_tls(String.t() | nil, boolean()) :: boolean()
+  def dashboard_tls(value, enable_tls) when value in [nil, ""], do: enable_tls
+  def dashboard_tls("false", _enable_tls), do: false
+  def dashboard_tls("true", true), do: true
+
+  def dashboard_tls("true", false),
+    do: raise("MALACHI_DASHBOARD_TLS=true needs the node's own TLS, which is off: there is no certificate to serve")
+
+  def dashboard_tls(other, _enable_tls),
+    do: raise("invalid MALACHI_DASHBOARD_TLS #{inspect(other)} (expected true or false)")
 
   @doc """
   The cluster's identity as `GET /api/v1/me` reports it, from `MALACHI_CLUSTER_DISPLAY_NAME`,

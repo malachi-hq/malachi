@@ -32,6 +32,18 @@ defmodule Malachi.Console.FanoutTest do
            }
   end
 
+  test "each node can be asked with arguments of its own" do
+    behaviours = %{a@h: {:value, 1}, b@h: {:value, 2}}
+    result = Fanout.call(:thing, &[&1, :x], nodes: [:a@h, :b@h], rpc: rpc(behaviours))
+    assert [{:a@h, {_, _, [:a@h, :x], 1}}, {:b@h, {_, _, [:b@h, :x], 2}}] = result.answers
+  end
+
+  test "the nodes missing from another fan-out of the request are added, each once" do
+    result = %{answers: [], unanswered: [:c@h], unsupported: [], asked: [:c@h], membership_unavailable: false}
+    joined = Fanout.add_missing(result, %{unanswered: [:a@h, :c@h], unsupported: [:b@h]})
+    assert %{unanswered: [:a@h, :c@h], unsupported: [:b@h]} = joined
+  end
+
   test "a slow node, a node that raised and a node that went away are unanswered, and the rest still answer" do
     behaviours = %{a@h: {:value, 1}, b@h: :slow, c@h: :raise, d@h: :down}
     result = Fanout.call(:thing, [], nodes: Map.keys(behaviours), rpc: rpc(behaviours), timeout_ms: 50)

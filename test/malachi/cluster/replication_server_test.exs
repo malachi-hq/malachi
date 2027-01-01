@@ -642,29 +642,31 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
     test "answers what the sealed log holds, idempotently, and the segment refuses writes afterwards" do
       name = start_broker()
-      assert {:ok, 1} = ReplicationServer.replicate(name, @segment, [name], 0, records(["a", "b"]))
+      # A segment of its own: the log is captured from every test running at the time, and others fence theirs.
+      segment = {{"sealed_async_twice", 0}, 0}
+      assert {:ok, 1} = ReplicationServer.replicate(name, segment, [name], 0, records(["a", "b"]))
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :first)
+          :ok = ReplicationServer.seal_async(name, segment, 0, self(), :first)
           assert_receive {:seal_result, :first, {:ok, 2, _bytes}}, @fence_answer_ms
         end)
 
       # the first fence says who asked for it
-      assert log =~ "segment #{inspect(@segment)} fenced at 2 record(s), asked by #{inspect(node())} via seal_async"
-      {:ok, 2, bytes} = ReplicationServer.seal(name, @segment, 0)
+      assert log =~ "segment #{inspect(segment)} fenced at 2 record(s), asked by #{inspect(node())} via seal_async"
+      {:ok, 2, bytes} = ReplicationServer.seal(name, segment, 0)
       assert bytes > 0
 
       # The same numbers again: the resend a caller makes after an unanswered fence is harmless, and says nothing.
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :again)
+          :ok = ReplicationServer.seal_async(name, segment, 0, self(), :again)
           assert_receive {:seal_result, :again, {:ok, 2, ^bytes}}, @fence_answer_ms
         end)
 
-      refute log =~ "fenced at"
+      refute log =~ "segment #{inspect(segment)} fenced at"
 
-      assert {:error, {:sealed, 2}} = ReplicationServer.replicate(name, @segment, [name], 0, records(["late"]))
+      assert {:error, {:sealed, 2}} = ReplicationServer.replicate(name, segment, [name], 0, records(["late"]))
     end
 
     test "the first fence says which request closed it: a call, or a trim to a length" do
@@ -1387,7 +1389,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
       assert active_segment_file_size(directory) == @prealloc
 
-      {:ok, _end_offset, active_bytes} = ReplicationServer.durable_stats(preallocated, @segment, 0)
+      {:ok, _end_offset, %{logical: active_bytes}} = ReplicationServer.durable_stats(preallocated, @segment, 0)
 
       assert active_bytes > 0 and active_bytes < @prealloc
 
@@ -1426,7 +1428,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       {:ok, _last} = ReplicationServer.append(server, @segment, [server], 0, records(["buffered"]))
 
       assert {:ok, 1, bytes} = ReplicationServer.seal(server, @segment, 0)
-      assert bytes == segment_bytes(server, @segment)
+      assert bytes.logical == segment_bytes(server, @segment)
       assert bytes > 0
 
       # Everything the fence counted is readable, which is the property the seal depends on.
@@ -1521,7 +1523,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
     test "a segment this server never stored fences at its base and refuses a stray append" do
       server = start_broker()
 
-      assert {:ok, 7, 0} = ReplicationServer.seal(server, @segment, 7)
+      assert {:ok, 7, %{logical: 0}} = ReplicationServer.seal(server, @segment, 7)
       assert {:error, {:sealed, 7}} = ReplicationServer.append(server, @segment, [server], 7, records(["a"]))
     end
 
@@ -1901,7 +1903,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       # the caller has to be able to tell that from a copy that only gained a marker.
       assert {:ok, 3, bytes, 2} = ReplicationServer.seal_at(server, @segment, 0, 3)
 
-      assert bytes == segment_bytes(server, @segment)
+      assert bytes.logical == segment_bytes(server, @segment)
       assert read_values(server, @segment) == ["a", "b", "c"]
       assert {:error, {:sealed, 3}} = ReplicationServer.replicate(server, @segment, [server], 0, records(["f"]))
     end
@@ -1937,7 +1939,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
       assert {:ok, 2, bytes, 0} = ReplicationServer.seal_at(server, @segment, 0, 9)
 
-      assert bytes == segment_bytes(server, @segment)
+      assert bytes.logical == segment_bytes(server, @segment)
       assert read_values(server, @segment) == ["a", "b"]
       assert {:error, {:sealed, 2}} = ReplicationServer.replicate(server, @segment, [server], 0, records(["c"]))
     end
@@ -1952,7 +1954,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       {:ok, 3, _bytes, 0} = ReplicationServer.seal_at(source, @segment, 0, 3)
       {:ok, held} = ReplicationServer.read(source, @segment, 0, 10)
 
-      assert {:ok, 0, 0, 0} = ReplicationServer.seal_at(target, @segment, 0, 3)
+      assert {:ok, 0, %{logical: 0}, 0} = ReplicationServer.seal_at(target, @segment, 0, 3)
 
       assert {:ok, 2} = ReplicationServer.follow(target, @segment, 0, held)
       assert read_values(target, @segment) == ["a", "b", "c"]

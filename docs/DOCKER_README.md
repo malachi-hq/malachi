@@ -11,7 +11,8 @@
 
 - 🚀 **Append-only log on disk** - CRC-checked segments, sharded into ranges the broker restripes online
 - 🔐 **TLS/SSL Support** - Secure connections with certificate-based auth
-- 📊 **Real-time Dashboard** - Built-in web UI with live metrics
+- 📊 **Web Console** - Topics, ranges, segments, consumers, records and signals in the browser
+- ⌨️ **Terminal Interface** - The same sections over SSH, with `malachi-tui`, which the image carries
 - 🔄 **Consumer groups and streaming** - Server-committed positions, plus server-push with credit-based flow control
 - 🌐 **Multi-language Support** - i18n support (en_US, pt_BR)
 - 🐳 **Production Ready** - Alpine-based image for minimal attack surface
@@ -31,6 +32,7 @@ docker pull hectorcardoso/malachi:latest
 
 ```bash
 docker run \
+  --cap-drop ALL \
   --name malachi \
   -p 127.0.0.1:4040:4040 \
   -p 127.0.0.1:4041:4041 \
@@ -53,9 +55,18 @@ your machine cannot resolve.
 
 **Note**: The image automatically detects your platform (AMD64 or ARM64) and uses the appropriate build.
 
-### Access the dashboard
+### Open the web console
 
 Open [http://localhost:4041](http://localhost:4041) in your browser.
+
+Or stay in the terminal. This shows an address to approve the login at, and takes the code the page gives:
+
+```bash
+docker exec -it malachi malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041
+```
+
+On a node with TLS both addresses are `https`, with a host the certificate names, and `--ca-file` takes the CA when it is
+your own: see [the terminal interface](guides/terminal-ui.md#over-https).
 
 ---
 
@@ -89,11 +100,13 @@ Open [http://localhost:4041](http://localhost:4041) in your browser.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MALACHI_TCP_PORT` | `4040` | TCP server port for clients |
-| `MALACHI_DASHBOARD_PORT` | `4041` | HTTP dashboard port |
+| `MALACHI_DASHBOARD_PORT` | `4041` | HTTP port: web console, health and metrics |
 | `MALACHI_LOCALE` | `en_US` | Language (`en_US`, `pt_BR`) |
-| `MALACHI_ENABLE_TLS` | `false` | Enable TLS encryption on the broker port. It says nothing about the dashboard, which has no TLS path. |
-| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the dashboard session cookie `Secure`. Set it only behind a TLS-terminating proxy; see the ports note below. |
+| `MALACHI_REQUIRE_TLS` | `true` | TLS on both ports, the broker's and the console's. `false` serves plaintext. The image runs the production release, which ignores `MALACHI_ENABLE_TLS`. |
+| `MALACHI_DASHBOARD_TLS` | *(follows the node's TLS)* | `false` keeps plain HTTP on the HTTP port of a node with TLS, for a proxy that ends TLS in front of it. |
+| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Say that a proxy in front serves the console over HTTPS; see the note on proxies below. |
 | `MALACHI_ADMIN_PASS` | *(generated)* | Admin password; if unset, a random one is generated and logged on first boot. Without a persistent ra volume, this happens again on every restart. See Users and credentials. |
+| `MALACHI_ADMIN_PASS_FILE` | *(none)* | A file to read the password from instead. Every secret has this form; see Users and credentials. |
 | `MALACHI_LOG_DATA_DIR` | *(tmp)* | Directory for the durable log segments. Must be an absolute path on a volume; see Data Persistence. |
 | `MALACHI_RA_DATA_DIR` | *(tmp)* | Directory for the ra log (users, ACLs, lockouts). Must be an absolute path on a volume; see Data Persistence. |
 
@@ -109,6 +122,7 @@ start rather than delete them; see *Recovering a single node* in the operations 
 
 ```bash
 docker run \
+  --cap-drop ALL \
   --name malachi \
   --hostname malachi \
   -p 127.0.0.1:4040:4040 \
@@ -131,13 +145,15 @@ Kubernetes manifest use these same paths.
 
 ```bash
 docker run \
+  --cap-drop ALL \
   --name malachi \
   -p 4040:4040 \
   -p 127.0.0.1:4041:4041 \
-  -e MALACHI_ADMIN_PASS="your_secure_password" \
+  -e MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass \
   -e MALACHI_TLS_CERTFILE=/app/priv/cert/server.crt \
   -e MALACHI_TLS_KEYFILE=/app/priv/cert/server.key \
   -e MALACHI_ADVERTISED_HOST=broker.example.com \
+  -v /path/to/secrets:/run/secrets:ro \
   -v /path/to/certs:/app/priv/cert:ro \
   hectorcardoso/malachi:latest
 ```
@@ -147,23 +163,25 @@ server might look is not enough, and a run that only mounts them exits at boot w
 file not configured`. `MALACHI_TLS_CACERTFILE` is the optional third, for verifying client
 certificates.
 
-The two ports are bound differently on purpose, and the asymmetry is the important part. TLS covers
-the broker on 4040, which is why that one is published: encrypting it is what the certificates are
-for. It does not cover the dashboard. `Malachi.Dashboard` listens with `:gen_tcp.listen` and has no
-TLS path at all, so 4041 serves plain HTTP whatever the certificates say, and it is the port carrying
-the login form and the session cookie. Publishing it on every interface would hand those out in
-cleartext next to a broker you had just taken the trouble to encrypt. Reach a remote dashboard
-through a reverse proxy that terminates TLS in front of it, not by widening this binding.
+Both ports serve TLS with that certificate, so the console is at `https://broker.example.com:4041` and answers nothing
+over plain HTTP. Name in the certificate every host a client or a browser dials. The console never asks a browser for a
+certificate, whatever 4040 asks of its clients.
 
-When you do put a proxy in front, set `MALACHI_DASHBOARD_SECURE_COOKIE=true`. That is the one thing
-the server cannot work out for itself: it only ever sees a plain-HTTP connection from the proxy, so
-whether the browser reached it over HTTPS is a fact about your deployment. Leave it off for a
-dashboard reached directly, because a browser refuses to store a `Secure` cookie served over plain
-HTTP: the login page's CSRF cookie is dropped with the session one, and every login is refused with
-"This login page expired", however often the page is reloaded. The boot log states which of the two
-is in effect, and a proxy that forwards `X-Forwarded-Proto: http` gets a warning on each such login. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
-and made every production build mark the cookie `Secure` over plain HTTP; if you run behind a proxy
-and login worked before without setting anything, that is the setting you now need.
+The two ports are bound differently on purpose all the same: 4040 is for every client, while 4041 carries the operator
+console and an API that changes the cluster. Widen its binding only as far as the people who operate it.
+
+**Behind a proxy that ends TLS.** The proxy may speak HTTPS to 4041, and then there is nothing to set. If it speaks plain
+HTTP to it, set `MALACHI_DASHBOARD_TLS=false`, which every boot warns about, and `MALACHI_DASHBOARD_SECURE_COOKIE=true`.
+The second says what the node cannot see, that the browser reaches the proxy over HTTPS: with it the session cookie is
+`Secure` and HSTS is sent. Leave it off for a console reached directly over plain HTTP, because a browser refuses to
+store a `Secure` cookie served that way: the login page's CSRF cookie is dropped with the session one, and every login is
+refused with "This login did not come from the console's login page", however often the page is reloaded. The boot log
+states which of the two is in effect, and a proxy that forwards `X-Forwarded-Proto: http` gets a warning on each such
+login.
+
+**HSTS lasts.** A browser that saw the header uses HTTPS alone, for a year, for every port of that host name, and there is
+no way back from its side. Before you turn the console's TLS off, serve `MALACHI_HSTS_MAX_AGE=0` over HTTPS until the
+browsers have been back.
 
 The mounted files are read at boot and validated then, so a certificate that is expired or unreadable
 stops the container rather than being discovered by a client later.
@@ -181,7 +199,7 @@ services:
     container_name: malachi
     ports:
       - "4040:4040"  # TCP server
-      - "4041:4041"  # Dashboard
+      - "4041:4041"  # Web console, health, metrics
     environment:
       - MALACHI_LOCALE=en_US
       - MALACHI_LOG_DATA_DIR=/app/data/log
@@ -194,8 +212,8 @@ volumes:
   malachi-data:
 ```
 
-The image ships its own `HEALTHCHECK` (probing `http://127.0.0.1:4041/health`), so the service needs no
-`healthcheck:` block. To change only its timings, give `interval`, `timeout`, `retries` or `start_period`
+The image ships its own `HEALTHCHECK` (probing `/health` on `127.0.0.1:4041`, over HTTP and then HTTPS), so the
+service needs no `healthcheck:` block. To change only its timings, give `interval`, `timeout`, `retries` or `start_period`
 without a `test`, and Docker keeps the image's probe.
 
 > These compose defaults are fine for test and development; tune them conservatively for production.
@@ -206,6 +224,7 @@ Two ready-made stacks live in the repository, and both go further than the snipp
 
 ```bash
 docker compose up -d
+deploy/prometheus/create-token.sh   # once: gives Prometheus the credential it scrapes with
 ```
 
 A broker plus **Jaeger** and **Prometheus**, so the thing you just started is one you can watch:
@@ -213,7 +232,7 @@ A broker plus **Jaeger** and **Prometheus**, so the thing you just started is on
 | What | Where |
 |------|-------|
 | Broker (binary protocol) | `localhost:4040` |
-| Dashboard | http://localhost:4041 |
+| Web console | http://localhost:4041 |
 | Traces | http://localhost:16686 |
 | Metrics | http://localhost:9090 |
 
@@ -224,24 +243,38 @@ sampler dropping every span is what makes `Tracer.with_span` free on the produce
 `MALACHI_TRACING_ENABLED=true` and samples everything, which is right for watching a trickle and wrong
 for a busy node (use `MALACHI_TRACING_SAMPLE_RATIO` there).
 
-The metrics side needs one moving part that is worth understanding before you copy it. `/metrics`
-requires an authenticated user and a Malachi session expires, so a token pasted into a scrape config
-works right up until it does not. A small `metrics-token` sidecar logs in and rewrites the file
-Prometheus reads through `credentials_file`, which Prometheus re-reads on every scrape. It shares
-Prometheus's network namespace on purpose: sessions are bound to the IP that created them
-(`MALACHI_SESSION_IP_BINDING`), so the token has to be minted from the address that will use it.
+The metrics side needs that second command because `/metrics` takes a credential. The script creates a
+read-only [API token](guides/authentication.md#api-tokens) inside the node and writes it to a volume that
+only Prometheus keeps mounted, and reads through `credentials_file`. **Until it has run, the Malachi target is down**
+on http://localhost:9090/targets. Token and volume outlive restarts, so it is needed again only after
+`down -v`; running it again replaces the token, and Prometheus picks the new one up on its next scrape.
+
+An earlier release did this with a `metrics-token` sidecar that held the admin password and logged in again
+every half hour. The script removes its container if it is still running; until it has, that sidecar keeps
+overwriting the file.
 
 ### Durable cluster, observable
 
 ```bash
-. scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"   # a cookie and TLS certificates for this cluster
+. scripts/cluster_dist_lib.sh   # in bash
+cluster_dist_setup "$PWD/tmp/dist/durable"          # a cookie and TLS certificates for this cluster
+cluster_secrets_setup "$PWD/tmp/secrets/durable"    # the cookie and the users' passwords, in files
 docker compose -f docker-compose.cluster-durable.yml up -d
+deploy/prometheus/create-token.sh --cluster   # once, in the same shell
 ```
 
-The nodes refuse a committed cookie and plaintext distribution (#385), so `cluster_dist_setup` exports a random
-`MALACHI_COOKIE` and writes the distribution certificates the compose file mounts at `/dist`. Every call makes a
-new cookie and new certificates: keep the shell that set them up for the cluster's `docker compose` commands, or
-set up again and recreate all three nodes together (`up -d --force-recreate`).
+The nodes refuse a committed cookie and plaintext distribution, so `cluster_dist_setup` makes a random cookie and
+the distribution certificates the compose file mounts at `/dist`. `cluster_secrets_setup` writes the cookie and a
+password for each user to `tmp/secrets/durable/files`, which the nodes read through the `_FILE` variables: the
+admin's is in `admin-pass`. It keeps the files that are already there, so the accounts of the volumes stay valid; set
+`MALACHI_ADMIN_PASS` before the first call to choose the password. Every setup makes new certificates: keep the shell
+that set them up for the cluster's `docker compose` commands, or set up again and recreate all three nodes together
+(`up -d --force-recreate`).
+
+Volumes made by an earlier release keep their accounts and passwords, so the random ones of the first
+`cluster_secrets_setup` would not log in. Before that first call, export the passwords in use in `MALACHI_ADMIN_PASS`,
+`MALACHI_PRODUCER_PASS`, `MALACHI_CONSUMER_PASS` and `MALACHI_APP_PASS`. If you never set them, they are the old defaults:
+`malachi-local-only-admin`, `-producer`, `-consumer` and `-app`. Change them afterwards: they are public.
 
 Three brokers forming one replicated control plane at replication factor 3, each on its own named
 volume, plus the same Jaeger and Prometheus. Restart the whole thing and the data is still there,
@@ -258,12 +291,12 @@ resolves (`MALACHI_ADVERTISED_HOST`, and `MALACHI_ADVERTISED_PORT` for a port pu
 number). Every write is quorum-replicated across all three. Prometheus scrapes all three,
 because most Malachi series are per-node facts (BEAM memory, connections, the integrity scrub's
 progress over *that* node's disk) and scraping one would report a third of the cluster while looking
-complete. It uses one scrape job per node, each with its own token: users, ACLs and lockouts are
-replicated across the cluster through the auth `ra` group, but **sessions are not**, so a session
-minted on node 1 is rejected by node 2.
+complete. One API token serves the three, since tokens are replicated with the users, and the three targets
+share one job: `job` is `malachi` on each and `node` tells them apart. Releases that scraped with sessions had
+one job per node (`malachi1` to `malachi3`), so a saved query that selects by `job` there selects by `node` now.
 
-Both stacks ship with placeholder credentials in a public file, with `MALACHI_REQUIRE_TLS=false`, and
-with Jaeger and Prometheus carrying no authentication of their own. Every port they publish is bound
+The single-node stack ships with placeholder credentials in a public file, and both set `MALACHI_REQUIRE_TLS=false`
+and run Jaeger and Prometheus with no authentication of their own. Every port they publish is bound
 to `127.0.0.1` because of that combination rather than in spite of it: on `0.0.0.0` these files would
 hand anyone who can route to the host a plaintext broker whose password is on GitHub, plus every trace
 it has recorded.
@@ -273,16 +306,38 @@ Undoing that takes three separate things, and the middle one is easy to miss:
 ```bash
 MALACHI_ADMIN_PASS="$(openssl rand -base64 32)" \
 MALACHI_REQUIRE_TLS=true \
-MALACHI_TLS_CERTFILE=/certs/server.pem \
-MALACHI_TLS_KEYFILE=/certs/server-key.pem \
-  docker compose up -d
+  docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
 ```
 
 Real passwords in the environment. `MALACHI_REQUIRE_TLS=true`, which is **not** implied by setting the
 certificate paths: with the flag left at `false` the broker reads those files and still serves
-plaintext, a security setting failing in the shape that looks configured. And certificates mounted
-into the container, because those two paths resolve inside it, so add a
-`- /etc/malachi/certs:/certs:ro` volume alongside them.
+plaintext, a security setting failing in the shape that looks configured. And the certificates, which are in a
+`docker-compose.tls.yml` of your own, because their paths resolve inside the container and because Prometheus has to
+follow: with TLS on, port 4041 answers HTTPS alone.
+
+```yaml
+services:
+  malachi:
+    environment:
+      - MALACHI_TLS_CERTFILE=/certs/server.crt
+      - MALACHI_TLS_KEYFILE=/certs/server.key
+    volumes:
+      - /etc/malachi/certs:/certs:ro
+  prometheus:
+    volumes:
+      - ./prometheus-tls.yml:/etc/prometheus/prometheus.yml:ro
+      - /etc/malachi/certs/ca.crt:/etc/prometheus/malachi-ca.crt:ro
+```
+
+`prometheus-tls.yml` is a copy of `deploy/prometheus/single-node.yml` whose `malachi` job has this in place of
+`scheme: http`:
+
+```yaml
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/malachi-ca.crt
+      server_name: broker.example.com   # a name the certificate carries
+```
 
 Only then widen the broker's bindings, and widen only the broker's. Jaeger and Prometheus have no
 authentication to turn on, so they stay on `127.0.0.1` until you have put something in front of them
@@ -324,6 +379,11 @@ random password is generated and logged again. Set credentials explicitly with e
   gets `consume`, and `app` gets both.
 - or a full list via `MALACHI_DEFAULT_USERS` in the form `user:pass:perm,perm;user2:...`.
 
+Any of them can come from a file instead of a variable, which `docker inspect` shows: add `_FILE` to the name and give a
+path inside the container, as in `MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass`. `RELEASE_COOKIE_FILE` and
+`MALACHI_CLUSTER_GOSSIP_SECRET_FILE` are the same for those two. The node runs as uid 1000 and has to be able to read the
+file. It refuses to start when both forms have a value, and when the file is missing or empty.
+
 Set `MALACHI_DISABLE_DEFAULT_USERS=true` to seed no users and manage them entirely through the API.
 
 > ⚠️ The `admin123` / `producer123` / `consumer123` credentials exist only in the dev and test configs,
@@ -333,13 +393,13 @@ Set `MALACHI_DISABLE_DEFAULT_USERS=true` to seed no users and manage them entire
 
 ## Health Check
 
-The dashboard exposes two public probe endpoints (no authentication, so a probe never sends credentials):
+Port 4041 has two public probe endpoints (no authentication, so a probe never sends credentials):
 
 - `/health` - liveness: returns `200 {"status":"ok"}` once the HTTP server is up.
 - `/ready` - readiness: returns `200 {"status":"ready"}` when the log broker is running, else `503`.
 
 ```bash
-wget -q -O - http://localhost:4041/health
+wget -q -O - http://localhost:4041/health    # https on a node with TLS
 ```
 
 The bundled image health check probes `/health` with `wget`; `/metrics` is authenticated and not a health
@@ -375,7 +435,7 @@ make docker-validate
 Checks:
 - ✅ Runtime dependencies (argon2 NIF, crypto NIF loading libcrypto)
 - ✅ ERL_FLAGS configuration with JIT
-- ✅ Service availability (TCP + Dashboard)
+- ✅ Service availability (TCP + HTTP)
 - ✅ Performance benchmarks with throughput metrics
 - ✅ Memory usage validation
 

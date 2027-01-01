@@ -50,12 +50,13 @@ const API = {
   openStream: 26,
   append: 27,
   closeStream: 28,
-  openConsume: 29,
   consumeAck: 30,
-  fetchRange: 31,
   joinGroup: 32,
   groupHeartbeat: 33,
   commitOffsets: 34,
+  // 29 and 31 were these two before a page carried batches as they are stored
+  openConsume: 39,
+  fetchRange: 40,
 };
 
 const OK = 0;
@@ -147,11 +148,13 @@ function encodeFrame(body) {
   return Buffer.concat([u32(body.length), body]);
 }
 
-// The largest frame this client will accept from the server, mirroring the server's own max_frame_size
-// (config/config.exs). Without a cap, a hostile or MITM server can declare a 4 GiB length and dribble
-// bytes, and the client's buffer grows toward it until the process runs out of memory. The server bounds
-// the client's input the same way (frame_too_large in lib/malachi/wire.ex); this bounds the server's.
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+// The largest frame this client will accept from the server: the server's own max_frame_size
+// (config/config.exs), which is also the most an appended batch may inflate to, and room for what the server
+// adds to the one record such a batch can be (the expiry it stamps, its position, the page around it).
+// Without a cap, a hostile or MITM server can declare a 4 GiB length and dribble bytes, and the client's
+// buffer grows toward it until the process runs out of memory. The server bounds the client's input the same
+// way (frame_too_large in lib/malachi/wire.ex); this bounds the server's.
+const MAX_FRAME_BYTES = 16 * 1024 * 1024 + 1024;
 
 // Peels one frame off a buffer: { body, rest }, null if the whole frame is not present yet, or throws on a
 // declared length past the cap (which no honest server would send).
@@ -345,6 +348,7 @@ function decodeListAclsResp(payload) {
 //   <0:u8>                    null (the rule is off)
 //   <1:u8><integer:u64>       a non-negative integer bound
 //   <2:u8><len:u32><bytes>    a string
+//   <3:u8><count:u16>(putStr)*  a list of strings
 //
 // A field left out inherits the cluster's global value, so "inherit", "off" (null) and 0 stay distinct.
 // Fields are [name, value] pairs, in the order given. The server refuses an unknown field by name.
@@ -357,6 +361,11 @@ const POLICY_FIELDS = {
   'retention.max_bytes': 'bound',
   'retention.segment_max_age_ms': 'bound',
   'retention.max_records': 'bound',
+  consumer_groups: 'names',
+  'retention.max_pin_age_ms': 'bound',
+  'retention.max_pin_bytes': 'bound',
+  backlog_max_bytes: 'bound',
+  default_ttl_ms: 'bound',
   spread_by: 'attribute',
 };
 
@@ -370,6 +379,9 @@ function putValue(value) {
     const bytes = Buffer.from(value, 'utf8');
     return Buffer.concat([Buffer.from([2]), u32(bytes.length), bytes]);
   }
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    return Buffer.concat([Buffer.from([3]), u16(value.length), ...value.map(putStr)]);
+  }
   // A number is taken only while it is exact: past 2^53 it has already been rounded, and sending it
   // would set a different bound than the caller wrote. Larger bounds travel as a BigInt, up to the
   // 2^64 - 1 the wire carries.
@@ -379,7 +391,7 @@ function putValue(value) {
   ) {
     return Buffer.concat([Buffer.from([1]), u64(value)]);
   }
-  throw new Error(`a policy value is null, a non-negative integer or a string, got: ${value}`);
+  throw new Error(`a policy value is null, a non-negative integer, a string or a list of strings, got: ${value}`);
 }
 
 function putFields(fields) {
@@ -395,6 +407,12 @@ function readValue(r) {
     return v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v;
   }
   if (tag === 2) return r.bytes(r.u32()).toString('utf8');
+  if (tag === 3) {
+    const count = r.u16();
+    const items = [];
+    for (let i = 0; i < count; i++) items.push(r.str());
+    return items;
+  }
   throw new Error(`unknown policy value tag ${tag}`);
 }
 
@@ -466,13 +484,15 @@ function decodeTopicPolicyResp(payload) {
   return { topic, policy, resolution, definition, effective };
 }
 
-// ---- streams, routing and groups (keys 24 to 34, see lib/malachi/wire.ex) ----
+// ---- streams, routing and groups (keys 24 to 34, 39 and 40, see lib/malachi/wire.ex) ----
 
 const zlib = require('zlib');
 
 const BROKER_STATUSES = ['alive', 'suspect', 'dead'];
 const RANGE_STATES = ['active', 'sealed'];
 const CODECS = ['none', 'zstd'];
+// how the batches of a consume page are framed, by code
+const PAGE_LAYOUTS = ['stored', 'positioned'];
 const PUSH_KINDS = ['append_ack', 'moved', 'records'];
 
 function u8(n) {
@@ -670,8 +690,11 @@ function encodeFetchRangeReq(req) {
 }
 
 // A page (fetch_range's answer, and the body of a records push): where the next page starts, as the token to
-// resume from and commit (`next`) and as the raw position to ack with (`ack`); the batch stays encoded, for
-// decodeBatch.
+// resume from and commit (`next`) and as the raw position to ack with (`ack`), how many records at the front of the
+// first batch the reader already had (`skip`), and its batches, still encoded: { base_offset, batch }. In layout
+// 'stored' they are plain batches as the broker keeps them, the record at place i having the raw position
+// [source, base_offset + i]; in 'positioned' each record has its own and base_offset is null. pageCount and pageEntries
+// read either.
 function readPage(r) {
   const page = {
     next: readToken(r),
@@ -681,8 +704,31 @@ function readPage(r) {
     expired: r.num64(),
     expired_exact: r.u8() === 1,
   };
-  page.batch = readBatch(r);
+  page.source = r.u16();
+  page.layout = codeOf(PAGE_LAYOUTS, r.u8());
+  const count = r.u16();
+  page.batches = [];
+  for (let i = 0; i < count; i++) {
+    const baseOffset = page.layout === 'stored' ? r.num64() : null;
+    page.batches.push({ base_offset: baseOffset, batch: readBatch(r) });
+  }
   return page;
+}
+
+// How many records a page brings its reader, from the batch headers: nothing is inflated.
+function pageCount(page) {
+  const total = page.batches.reduce((sum, { batch }) => sum + batchHeader(batch).count, 0);
+  return Math.max(0, total - page.skip);
+}
+
+// The records a page brings its reader, { position, record, tombstone } each, without the `skip` it already had. No
+// batch may inflate past `maxInflatedBytes`.
+function pageEntries(page, { maxInflatedBytes }) {
+  const entries = page.batches.flatMap(({ base_offset: base, batch }) => {
+    if (page.layout === 'positioned') return decodeBatch(batch, { maxInflatedBytes, layout: 'positioned' });
+    return decodeBatch(batch, { maxInflatedBytes }).map((e, i) => ({ position: [page.source, base + i], ...e }));
+  });
+  return entries.slice(page.skip);
 }
 
 function decodePage(payload) {
@@ -890,6 +936,8 @@ module.exports = {
   encodeConsumeAckReq,
   encodeFetchRangeReq,
   decodePage,
+  pageCount,
+  pageEntries,
   decodePush,
   encodeJoinGroupReq,
   encodeGroupHeartbeatReq,

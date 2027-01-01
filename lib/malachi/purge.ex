@@ -214,7 +214,7 @@ defmodule Malachi.Purge do
     recorded = Map.merge(metadata, %{request_id: request.id, request_reason: request.reason})
 
     case AdminCall.audit_durably(:purge_request_recorded, actor, "record_purge_request", :ok, recorded) do
-      :ok ->
+      {:ok, _event_id} ->
         :ok
 
       {:error, :audit_unavailable} = refused ->

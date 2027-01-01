@@ -26,6 +26,7 @@ defmodule Malachi.Routing do
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.RaCluster
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Cluster.VnodeLocation
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.DataPlaneRouter
@@ -55,12 +56,14 @@ defmodule Malachi.Routing do
   The cluster state from `members` and the ring's vnode tokens. It says the stream keys are on: this build
   always serves them (`Malachi.Wire.encode_cluster_state_resp/1` says why the answer still carries it).
   Brokers are ordered by id; one advertising no address (a node on an older build) has a nil host and
-  port 0.
+  port 0. A node still waiting at the serving gate is left out: it takes replicas, but no clients yet
+  (`Malachi.Cluster.ServingRole`).
   """
   @spec cluster_state([member()], [non_neg_integer()]) :: map()
   def cluster_state(members, vnode_tokens) do
     brokers =
       members
+      |> Enum.filter(fn {_node_name, _status, attributes} -> ServingRole.serving?(attributes) end)
       |> Enum.map(fn {node_name, status, attributes} -> broker(node_name, status, Advertised.of(attributes)) end)
       |> Enum.sort_by(& &1.id)
 
@@ -120,8 +123,15 @@ defmodule Malachi.Routing do
   """
   @spec read_topic_routes(Metadata.topic_name()) :: {:ok, map()} | {:error, term()}
   def read_topic_routes(topic) do
-    with {:ok, metadata} <- read_metadata(topic, @route_keys), do: topic_routes(metadata, topic)
+    with {:ok, metadata} <- read_topic_metadata(topic), do: topic_routes(metadata, topic)
   end
+
+  @doc """
+  What `read_topic_routes/1` answers from, read the same way: the topics, ranges and segments of the vnode that owns
+  `topic`. For a caller that needs more of them than a client is told, such as each range's parents.
+  """
+  @spec read_topic_metadata(Metadata.topic_name()) :: {:ok, Metadata.t()} | {:error, term()}
+  def read_topic_metadata(topic), do: read_metadata(topic, @route_keys)
 
   @doc """
   Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`), read where

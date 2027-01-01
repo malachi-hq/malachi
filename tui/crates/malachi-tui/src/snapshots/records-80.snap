@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  6 Records                                 ● live  ana (admin)
+ Topic audit
+┌ Find records ──────────────────────────────────────────────── enter searches ┐
+│ ▸ Start  [Latest] Earliest  At a time  At a cursor  After a cursor           │
+│   Match  [Exact key] Key prefix     Key  any key_________________            │
+│   Key written as  [Text] Base64     Range  every range_____________          │
+│   Limit   50 [100] 500                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Results ─────────────────────────────────────────────────────────────────────┐
+│ Search to see records                                                        │
+│ Looking at records never moves a consumer group. Each search is written to   │
+│ the audit log.                                                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+ 1-0 section  ← → change  tab field  enter search  : command  ? help  q quit
+ Looking at records never moves a consumer group.            2/3 nodes answered

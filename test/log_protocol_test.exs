@@ -4,6 +4,8 @@ defmodule Malachi.LogProtocolTest do
   # through a stream, console roles, and the admin user, ACL and storage policy keys.
   use ExUnit.Case, async: false
 
+  import Malachi.Test.TeardownHelper
+
   alias Malachi.BrokerServer
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.RetentionCoordinator
@@ -207,6 +209,28 @@ defmodule Malachi.LogProtocolTest do
 
       assert {:ok, _token} = try_auth(username, "New-Pass-456")
       assert {:error, _reason} = try_auth(username, "Old-Pass-123")
+    end
+
+    test "every change of an account is audited under the admin who made it over the wire" do
+      username = "wireaudit_#{System.unique_integer([:positive])}"
+      on_exit(fn -> Malachi.Auth.remove_user(username) end)
+
+      with_session("admin", "admin123", fn socket ->
+        for {code, _payload} <- [
+              create_user(socket, username, "Wire-Pass-123", ["consume"]),
+              change_password(socket, username, "Wire-Pass-456"),
+              grant_acl(socket, username, "produce", "orders.*"),
+              revoke_acl(socket, username, "produce", "orders.*")
+            ],
+            do: assert(ok?(code))
+
+        _ = :sys.get_state(Malachi.AuditLog)
+
+        for event <- [:user_created, :password_changed, :acl_granted, :acl_revoked] do
+          entry = event |> Malachi.AuditLog.get_events_by_type() |> Enum.find(&(&1.metadata[:target] == username))
+          assert %{username: "admin", status: :success} = entry
+        end
+      end)
     end
 
     test "a user created, or a password changed, without a username or a password is malformed_request" do
@@ -542,13 +566,13 @@ defmodule Malachi.LogProtocolTest do
           metadata_source: fn ->
             with_old_sealed_segments(BrokerServer.metadata(Malachi.LogBroker), [ctx.short, ctx.kept], now)
           end,
-          expire_segment: fn segment -> send(parent, {:expired, segment.id}) && :ok end,
+          expire_segment: fn segment, _cause -> send(parent, {:expired, segment.id}) && :ok end,
           policy: %{max_age_ms: nil, max_bytes: nil},
           clock: fn -> now end,
           interval: 3_600_000
         )
 
-      on_exit(fn -> if Process.alive?(coordinator), do: GenServer.stop(coordinator) end)
+      on_exit(fn -> stop_quietly(coordinator) end)
 
       assert RetentionCoordinator.run_now(coordinator) == [{{ctx.short, 0}, :old}]
       assert_received {:expired, {{short, 0}, :old}} when short == ctx.short

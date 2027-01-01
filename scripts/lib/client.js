@@ -4,7 +4,7 @@
  * A reference Malachi client over the binary wire protocol (see ./wire.js).
  *
  * One TCP connection multiplexes many in-flight requests by correlation id, so they can be issued
- * concurrently. The data keys are the stream keys (24 to 34, see "Streams, routing and groups" in
+ * concurrently. The data keys are the stream keys (24 to 34, 39 and 40, see "Streams, routing and groups" in
  * lib/malachi/wire.ex): `openStream` sends an open (`open_stream` or `open_consume`), and once it is
  * answered every later frame under its correlation id belongs to the stream: a push (`append_ack`, `moved`,
  * `records`) or an error frame that refuses one frame the stream sent (`sendOnStream`). The unary ones
@@ -240,7 +240,7 @@ class MalachiClient {
     return true;
   }
 
-  // ---- streams and routing (keys 24 to 34) ----
+  // ---- streams and routing (keys 24 to 34, 39 and 40) ----
 
   // The minimal cluster state any node answers (`cluster_state`, key 24).
   async clusterState() {
@@ -252,7 +252,7 @@ class MalachiClient {
     return wire.decodeTopicRoutesResp(await this._request(wire.API.topicRoutes, wire.encodeTopicRoutesReq(topic)));
   }
 
-  // One page of one range (`fetch_range`, key 31): `req` as encodeFetchRangeReq takes it. Resolves with the
+  // One page of one range (`fetch_range`, key 40): `req` as encodeFetchRangeReq takes it. Resolves with the
   // decoded page (its batch still encoded), or rejects with the refusal.
   async fetchRange(req) {
     return wire.decodePage(await this._request(wire.API.fetchRange, wire.encodeFetchRangeReq(req)));

@@ -1,0 +1,11 @@
+# What a local build of the web console leaves: the image builds its own.
+assets/node_modules
+assets/dist
+assets/coverage
+assets/.vitest
+priv/static/console/*
+
+# The terminal interface is built in the image from its sources.
+tui/target
+tui/dist
+.tui-cache

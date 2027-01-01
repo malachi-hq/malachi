@@ -28,8 +28,8 @@ defmodule Malachi.Wire do
 
   This framing is the compatibility contract with every client: the Node CLI, the Elixir client, and any
   future SDK. Two things are **stable** and must stay so: the byte layout of each frame above, and the
-  `api_key` numbers (currently 0, 1 and 7 to 34, `@auth` through `@commit_offsets`; 2 to 6 are retired and
-  never reused). Clients are compiled against them, so
+  `api_key` numbers (currently 0, 1, 7 to 28, 30 and 32 to 40; 2 to 6, 29 and 31 are retired and never
+  reused). Clients are compiled against them, so
   a running cluster and its clients agree on the wire only as long as both hold.
 
   A change is **breaking** (every deployed client must update in lockstep, so it cannot ship in a normal
@@ -46,7 +46,7 @@ defmodule Malachi.Wire do
   shipped frame is therefore frozen; a change means a new key. This mirrors the discipline the Apache Iggy
   project keeps around its own binary protocol: extend, do not rewrite.
 
-  ## Streams, routing and groups (keys 24 to 34, #275)
+  ## Streams, routing and groups (keys 24 to 40)
 
   The data path NorthGuard describes (transcript 541 to 569): a client bootstraps the cluster's minimal
   state from any node (`cluster_state`, key 24), resolves a topic to its ranges and each range's active
@@ -63,11 +63,14 @@ defmodule Malachi.Wire do
       when it moves are still answered after the `moved`. Only the broker that leads the segment answers an
       append: one refused `not_primary`, or `sealed` when the seal refused it after it was sent, stored
       nothing, so a client sends it again where the routes now say. `close_stream` (28) ends it.
-    * **Consume** is the mirror (`open_consume`, 29): pushes of `records` carry the offset of every record,
-      and `consume_ack` (30) says what was read and can move the window. `fetch_range` (31) is the unary
-      read of one range. A page holds at most `max` records and about `max_bytes` bytes, always at least
-      one record, so `max_bytes` is a soft limit; both are capped by the server. The server sends its pages
-      with codec `none`, so a reader must accept it.
+    * **Consume** is the mirror (`open_consume`, 39): pushes of `records` carry the offset of every record,
+      and `consume_ack` (30) says what was read and can move the window. `fetch_range` (40) is the unary
+      read of one range. A page holds about `max` records and about `max_bytes` bytes, always at least one
+      record; both are capped by the server. It carries whole batches as they are stored, in any codec the
+      reader accepts, whenever each of their records is the reader's (`Malachi.Broker.ServePath`): the first
+      goes whole even past `max`, and past the window when nothing is in flight. Otherwise the server builds
+      one batch with codec `none`, so a reader must accept it. Keys 29 and 31 were these two with a page of
+      one batch of positioned records only: a node answers them `unknown_api_key`.
     * **Groups** live beside the data path, not in it: `join_group` (32) and `group_heartbeat` (33) answer
       a member's assignment, generation and session, a heartbeat whatever generation it names, so a member
       that missed a rebalance learns it there; `commit_offsets` (34) checkpoints its positions, for ranges
@@ -82,8 +85,9 @@ defmodule Malachi.Wire do
 
   A position travels in two forms. Raw, `<<source_index::16, offset::64>>`: the index of a source in the
   range's history (an ancestor before a split, or the range itself) and an offset in that source. A
-  `consume_ack` and the positions beside the records of a consume batch carry it, as NorthGuard's pushes
-  and read acks carry offsets (transcript 562 to 569); it is transport, which a client keeps to itself. As
+  `consume_ack`, a page's `ack` and the positions beside the records of a batch the server built carry it, as
+  NorthGuard's pushes and read acks carry offsets (transcript 562 to 569); the records of a stored batch have
+  theirs from the batch's (`encode_page/1`). It is transport, which a client keeps to itself. As
   a token (`Malachi.Position`), `<<len::8, token::binary-size(len)>>` with `len` at most 64: what an
   application holds, compares and resumes from, and never computes (transcript 862 to 872, 1018 to 1023).
   The start of an `open_consume` or a `fetch_range`, the position an `open_consume` answers, a page's
@@ -150,9 +154,8 @@ defmodule Malachi.Wire do
   @open_stream 26
   @append 27
   @close_stream 28
-  @open_consume 29
   @consume_ack 30
-  @fetch_range 31
+  # 29 and 31 were open_consume and fetch_range with pages of positioned records only. Retired, never reused.
   @join_group 32
   @group_heartbeat 33
   @commit_offsets 34
@@ -164,13 +167,16 @@ defmodule Malachi.Wire do
   @set_topic_hold 36
   @release_topic_hold 37
   @get_topic_hold 38
+  # consume pages that carry batches as they are stored
+  @open_consume 39
+  @fetch_range 40
 
   # error codes (responses): 0 = ok, 1 = error with the reason as a string payload
   @ok 0
   @error 1
 
-  @typedoc "A request operation: 0 and 1, then 7 to 38 (2 to 6 are retired)."
-  @type api_key :: 0..1 | 7..38
+  @typedoc "A request operation: 0 and 1, then 7 to 40 (2 to 6, 29 and 31 are retired)."
+  @type api_key :: 0..1 | 7..28 | 30 | 32..40
   @type error_code :: non_neg_integer()
 
   @spec auth_key() :: api_key()
@@ -451,15 +457,17 @@ defmodule Malachi.Wire do
   #     <<0::8>>                          nil (the rule is off)
   #     <<1::8, integer::64>>             a non-negative integer bound
   #     <<2::8, len::32, bytes::binary>>  a string
+  #     <<3::8, count::16, put_str*>>     a list of strings
   #
   # A field left out of the list is absent from the policy: it inherits the global value, except
-  # `retention.max_records`, which has no global value and is off when left out. So "inherit", "off" and `0`
+  # the fields with no global value (`Malachi.Cluster.Policy.fields/0`), which are off when left out. So "inherit", "off" and `0`
   # stay three different things. Self-describing values mean a decoder never needs the field
-  # table: an older client still parses a response carrying a field it has never heard of, and the server
+  # table: a client still parses a response carrying a field it has never heard of, as long as it knows the
+  # value's type. One written before the list type (3) existed cannot read a response that holds one. The server
   # refuses an unknown field BY NAME (`Malachi.Cluster.Policy.from_pairs/2`) instead of failing to parse.
 
   @typedoc "A policy field as the wire carries it."
-  @type policy_value :: non_neg_integer() | String.t() | nil
+  @type policy_value :: non_neg_integer() | String.t() | [String.t()] | nil
 
   @doc "define_policy (17): `<<put_str(name), fields>>`."
   @spec encode_define_policy_req(String.t(), [{String.t(), policy_value()}]) :: binary()
@@ -680,13 +688,14 @@ defmodule Malachi.Wire do
   defp key_of(map, code),
     do: Enum.find_value(map, fn {key, value} -> if value == code, do: key end) || raise(ArgumentError)
 
-  # ---- streams, routing and groups (keys 24 to 34) ----
+  # ---- streams, routing and groups (keys 24 to 34, 39 and 40) ----
 
   @broker_statuses %{alive: 0, suspect: 1, dead: 2}
   # the longest position token a frame carries (`put_token/1`)
   @max_token 64
   @range_states %{active: 0, sealed: 1}
   @push_kinds %{append_ack: 0, moved: 1, records: 2}
+  @page_layouts %{stored: 0, positioned: 1}
 
   @typedoc """
   A raw position in a range's history, `{source_index, offset}`: what a `consume_ack` carries and what a
@@ -831,8 +840,8 @@ defmodule Malachi.Wire do
   def decode_close_stream_req(<<stream_id::32>>), do: stream_id
 
   @doc """
-  `open_consume` (29): a push stream of one range, from `start`, with a credit `window` in records, at most
-  `max` records and about `max_bytes` bytes per push, in one of the codecs the client `accept`s.
+  `open_consume` (39): a push stream of one range, from `start`, with a credit `window` in records, at most
+  `max` records and about `max_bytes` bytes per push, in the codecs the client `accept`s.
   """
   @spec encode_open_consume_req(map()) :: binary()
   def encode_open_consume_req(%{} = req) do
@@ -889,7 +898,7 @@ defmodule Malachi.Wire do
     %{stream_id: stream_id, position: position, window: window}
   end
 
-  @doc "`fetch_range` (31): one page of one range, waiting up to `wait_ms` for records when there are none yet."
+  @doc "`fetch_range` (40): one page of one range, waiting up to `wait_ms` for records when there are none yet."
   @spec encode_fetch_range_req(map()) :: binary()
   def encode_fetch_range_req(%{} = req) do
     <<put_str(req.topic)::binary, req.range::32, req.routes_version::64, put_start(req.start)::binary, req.max::32,
@@ -916,27 +925,46 @@ defmodule Malachi.Wire do
   @doc """
   A page of one range, as `fetch_range` answers it and as a `records` push carries it: where the next page
   starts twice, as the token a reader resumes from and commits (`next`) and as the raw position it acks
-  with (`ack`, see `encode_consume_ack_req/1`), how many leading records of the batch the reader already
+  with (`ack`, see `encode_consume_ack_req/1`), how many leading records of the first batch the reader already
   had (`skip`, for a position inside a stored batch), how many records the range still holds past this page
-  (`backlog`), the records retention removed before this page (`expired`, exact or an upper bound; a
-  stretch an operator purged is not counted there), and the batch of positioned records.
+  (`backlog`), the records before this page that can no longer be read, removed by retention or lost to damage,
+  declared when their segment sealed or found in every copy that answered (`expired`, exact or an upper bound; a stretch an operator
+  purged is not counted there), and its batches.
 
       <<len::8, next::binary-size(len), ack_source::16, ack_offset::64, skip::32, backlog::64, expired::64,
-        expired_exact::8, batch::binary>>
+        expired_exact::8, source::16, layout::8, batch_count::16, batches::binary>>
+
+  `layout` says how the batches (`Malachi.Wire.Batch`) are framed, and a reader refuses one it does not know:
+
+    * 0, `:stored`: `<<base_offset::64, batch>>` each, a batch of plain records as the producer's bytes are stored. The
+      record at place `i` of a batch, from 0, has the raw position `{source, base_offset + i}`. A batch may start past
+      the end of the one before it.
+    * 1, `:positioned`: `batch` each, of records behind their positions. `source` means nothing.
+
+  A page without records has no batches. `batches` is a list of `{base_offset, batch}`, `base_offset` being `nil` in a
+  positioned page. `page_count/1` and `page_entries/2` read either layout.
   """
   @spec encode_page(map()) :: iodata()
   def encode_page(%{next: next, ack: ack, skip: skip, backlog: backlog, expired: expired, expired_exact: exact} = page) do
     [
-      <<put_token(next)::binary, put_position(ack)::binary, skip::32, backlog::64, expired::64, bool(exact)::8>>,
-      page.batch
+      <<put_token(next)::binary, put_position(ack)::binary, skip::32, backlog::64, expired::64, bool(exact)::8,
+        page.source::16, Map.fetch!(@page_layouts, page.layout)::8, length(page.batches)::16>>
+      | Enum.map(page.batches, &put_page_batch(page.layout, &1))
     ]
   end
+
+  defp put_page_batch(:stored, {base_offset, batch}), do: [<<base_offset::64>>, batch]
+  defp put_page_batch(:positioned, {nil, batch}), do: batch
 
   @spec decode_page(binary()) :: map()
   def decode_page(payload) do
     {next, rest} = take_token(payload)
-    {ack, <<skip::32, backlog::64, expired::64, exact::8, batch::binary>>} = take_position(rest)
-    {_header, <<>>} = Batch.split(batch)
+
+    {ack, <<skip::32, backlog::64, expired::64, exact::8, source::16, layout::8, count::16, rest::binary>>} =
+      take_position(rest)
+
+    layout = page_layout(layout)
+    {batches, <<>>} = take_page_batches(layout, count, rest, [])
 
     %{
       next: next,
@@ -945,8 +973,69 @@ defmodule Malachi.Wire do
       backlog: backlog,
       expired: expired,
       expired_exact: from_bool(exact),
-      batch: batch
+      source: source,
+      layout: layout,
+      batches: batches
     }
+  end
+
+  defp page_layout(0), do: :stored
+  defp page_layout(1), do: :positioned
+  defp page_layout(code), do: raise(ArgumentError, "unknown page layout #{code}")
+
+  defp take_page_batches(_layout, 0, rest, batches), do: {Enum.reverse(batches), rest}
+
+  defp take_page_batches(:stored, count, <<base_offset::64, rest::binary>>, batches) do
+    {batch, rest} = take_batch(rest)
+    take_page_batches(:stored, count - 1, rest, [{base_offset, batch} | batches])
+  end
+
+  defp take_page_batches(:positioned, count, rest, batches) do
+    {batch, rest} = take_batch(rest)
+    take_page_batches(:positioned, count - 1, rest, [{nil, batch} | batches])
+  end
+
+  defp take_batch(binary) do
+    {_header, rest} = Batch.split(binary)
+    {binary_part(binary, 0, byte_size(binary) - byte_size(rest)), rest}
+  end
+
+  @doc "How many records a decoded page brings its reader, counted from the batch headers: nothing is inflated."
+  @spec page_count(map()) :: non_neg_integer()
+  def page_count(%{batches: batches, skip: skip}) do
+    total = Enum.reduce(batches, 0, fn {_base, batch}, total -> total + (batch |> Batch.split() |> elem(0)).count end)
+    max(0, total - skip)
+  end
+
+  @doc """
+  The records a decoded page brings its reader, each with its raw position and whether it is a tombstone, without the
+  `skip` it was past. No batch may inflate past `max_inflated_bytes`; the first that does not read fails the page.
+  """
+  @spec page_entries(map(), pos_integer()) :: {:ok, [Batch.positioned()]} | {:error, Batch.error()}
+  def page_entries(%{batches: batches, skip: skip} = page, max_inflated_bytes) do
+    batches
+    |> Enum.reduce_while({:ok, []}, fn batch, {:ok, read} ->
+      case batch_entries(page, batch, max_inflated_bytes) do
+        {:ok, entries} -> {:cont, {:ok, [entries | read]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, read} -> {:ok, read |> Enum.reverse() |> Enum.concat() |> Enum.drop(skip)}
+      error -> error
+    end
+  end
+
+  defp batch_entries(%{layout: :positioned}, {nil, batch}, max),
+    do: Batch.decode(batch, max_inflated_bytes: max, layout: :positioned)
+
+  defp batch_entries(%{layout: :stored, source: source}, {base_offset, batch}, max) do
+    with {:ok, entries} <- Batch.decode(batch, max_inflated_bytes: max) do
+      {:ok,
+       entries
+       |> Enum.with_index(base_offset)
+       |> Enum.map(fn {{record, tombstone}, offset} -> {{source, offset}, record, tombstone} end)}
+    end
   end
 
   @doc """
@@ -1166,9 +1255,14 @@ defmodule Malachi.Wire do
   (`Malachi.Wire.Batch`).
   """
   @spec encode_record(Record.t()) :: binary()
-  def encode_record(%Record{key: key, value: value, timestamp: ts, headers: headers}) do
-    <<put_str(key)::binary, byte_size(value)::32, value::binary, ts::64, encode_headers(headers)::binary>>
-  end
+  def encode_record(%Record{} = record), do: record |> record_iodata() |> IO.iodata_to_binary()
+
+  @doc """
+  The bytes of `encode_record/1`, for a caller that joins many records: the value is not copied until it does.
+  """
+  @spec record_iodata(Record.t()) :: iodata()
+  def record_iodata(%Record{key: key, value: value, timestamp: ts, headers: headers}),
+    do: [<<put_str(key)::binary, byte_size(value)::32>>, value, <<ts::64, encode_headers(headers)::binary>>]
 
   @spec decode_record(binary()) :: {Record.t(), binary()}
   def decode_record(binary) do
@@ -1176,6 +1270,19 @@ defmodule Malachi.Wire do
     {headers, rest} = take_headers(rest)
     {%Record{key: key, value: value, timestamp: ts, headers: headers, offset: nil}, rest}
   end
+
+  @doc "What follows the record at the front of `binary`, which is walked over without being built."
+  @spec skip_record(binary()) :: binary()
+  def skip_record(binary) do
+    <<value_len::32, _value::binary-size(value_len), _ts::64, headers::32, rest::binary>> = skip_str(binary)
+    skip_headers(rest, headers)
+  end
+
+  defp skip_headers(rest, 0), do: rest
+  defp skip_headers(rest, n), do: rest |> skip_str() |> skip_str() |> skip_headers(n - 1)
+
+  defp skip_str(<<0::8, rest::binary>>), do: rest
+  defp skip_str(<<1::8, len::32, _s::binary-size(len), rest::binary>>), do: rest
 
   # ---- internals ----
 
@@ -1242,6 +1349,9 @@ defmodule Malachi.Wire do
 
   defp put_value(value) when is_binary(value), do: <<2::8, byte_size(value)::32, value::binary>>
 
+  defp put_value(value) when is_list(value),
+    do: <<3::8, length(value)::16, for(item <- value, into: <<>>, do: put_str(item))::binary>>
+
   defp take_fields(<<count::16, rest::binary>>), do: take_fields(rest, count, [])
   defp take_fields(rest, 0, acc), do: {Enum.reverse(acc), rest}
 
@@ -1254,6 +1364,14 @@ defmodule Malachi.Wire do
   defp take_value(<<0::8, rest::binary>>), do: {nil, rest}
   defp take_value(<<1::8, value::64, rest::binary>>), do: {value, rest}
   defp take_value(<<2::8, len::32, value::binary-size(len), rest::binary>>), do: {value, rest}
+  defp take_value(<<3::8, count::16, rest::binary>>), do: take_list(rest, count, [])
+
+  defp take_list(rest, 0, acc), do: {Enum.reverse(acc), rest}
+
+  defp take_list(rest, n, acc) do
+    {item, rest} = take_present_str(rest)
+    take_list(rest, n - 1, [item | acc])
+  end
 
   defp take_policies(rest, 0, acc), do: {Enum.reverse(acc), rest}
 

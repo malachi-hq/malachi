@@ -1,0 +1,58 @@
+[workspace]
+members = ["crates/malachi-client", "crates/malachi-tui-core", "crates/malachi-tui"]
+resolver = "3"
+
+[workspace.package]
+# The release's tag names the version of the binary (MALACHI_TUI_VERSION); nothing here is published.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101.0"
+license = "MIT"
+repository = "https://github.com/malachi-hq/malachi"
+publish = false
+
+[workspace.dependencies]
+malachi-client = { path = "crates/malachi-client" }
+malachi-tui-core = { path = "crates/malachi-tui-core" }
+base64 = "0.23"
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "event-stream", "events"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
+insta = { version = "1", default-features = false }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+lexopt = "0.3"
+portable-pty = "0.9"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustix = { version = "1.1", default-features = false, features = ["event", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = "0.7"
+unicode-width = "0.2"
+vt100 = "0.16"
+zeroize = { version = "1.9", features = ["serde"] }
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+await_holding_lock = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

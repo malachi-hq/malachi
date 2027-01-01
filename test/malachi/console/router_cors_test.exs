@@ -7,7 +7,6 @@ defmodule Malachi.Console.RouterCorsTest do
 
   alias Malachi.Console.Assets
   alias Malachi.Console.Router
-  alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.Test.ConsoleFixture
 
   setup do
@@ -22,18 +21,39 @@ defmodule Malachi.Console.RouterCorsTest do
 
     Application.put_env(:malachi, :dashboard_cors_enabled, true)
     Application.put_env(:malachi, :dashboard_cors_origins, ["*"])
-    %{opts: Router.init(%{manifest: Assets.build(ConsoleFixture.bundle!()), max_header_bytes: 32_768})}
+
+    %{
+      opts:
+        Router.init(%{
+          manifest: Assets.publish(Assets.build(ConsoleFixture.bundle!())),
+          max_header_bytes: 32_768,
+          console: true
+        })
+    }
   end
 
-  test "the console sends no CORS headers even where the dashboard would", %{opts: opts} do
-    # The dashboard grants CORS on /metrics and /stream when it is on; the console serves a page there.
-    assert {"access-control-allow-origin", "*"} in SecurityHeaders.headers("/metrics")
+  test "/metrics, and only /metrics, grants CORS when it is on", %{opts: opts} do
+    # The preflight and the refusal carry the same grant, so a cross-origin caller can read why it failed.
+    for {method, status} <- [{:options, 204}, {:get, 401}] do
+      conn = Router.call(conn(method, "/metrics") |> put_req_header("origin", "https://elsewhere"), opts)
+      assert conn.status == status
+      assert get_resp_header(conn, "access-control-allow-origin") == ["*"]
+      assert get_resp_header(conn, "access-control-allow-methods") == ["GET, OPTIONS"]
+    end
 
-    for path <- ["/metrics", "/stream"] do
-      conn = Router.call(conn(:get, path) |> put_req_header("origin", "https://elsewhere"), opts)
-      assert conn.status == 200, path
+    for path <- ["/stream", "/login", "/users", "/api/v1/topics"], method <- [:get, :options] do
+      conn = Router.call(conn(method, path) |> put_req_header("origin", "https://elsewhere"), opts)
       assert get_resp_header(conn, "access-control-allow-origin") == [], path
-      assert get_resp_header(conn, "access-control-allow-methods") == [], path
+    end
+  end
+
+  test "an explicit whitelist echoes the origin only when it is listed", %{opts: opts} do
+    Application.put_env(:malachi, :dashboard_cors_origins, ["https://a.example"])
+
+    for {origin, allowed} <- [{"https://a.example", ["https://a.example"]}, {"https://b.example", []}] do
+      conn = Router.call(conn(:get, "/metrics") |> put_req_header("origin", origin), opts)
+      assert get_resp_header(conn, "access-control-allow-origin") == allowed
+      assert get_resp_header(conn, "vary") == ["origin"]
     end
   end
 end

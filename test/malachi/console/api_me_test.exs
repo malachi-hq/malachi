@@ -8,14 +8,14 @@ defmodule Malachi.Console.ApiMeTest do
     :ok
   end
 
-  defp me(token, opts \\ []), do: AccessHelper.call(:console, "GET", "/api/v1/me", token, opts)
+  defp me(token, opts \\ []), do: AccessHelper.call("GET", "/api/v1/me", token, opts)
 
   describe "GET /api/v1/me" do
     test "a viewer, an editor and an admin are told their role and what it lets them do" do
       for {role, capabilities} <- [
             viewer: ["read_cluster"],
-            editor: ["read_cluster", "manage_policies"],
-            admin: ["read_cluster", "manage_policies", "manage_users", "manage_acls", "diagnostics"]
+            editor: ["read_cluster", "manage_policies", "inspect_records"],
+            admin: ["read_cluster", "manage_policies", "inspect_records", "manage_users", "manage_acls", "diagnostics"]
           ] do
         token = AccessHelper.account!("me_#{role}", [], role)
         response = me(token)
@@ -92,6 +92,15 @@ defmodule Malachi.Console.ApiMeTest do
       on_exit(fn -> Application.put_env(:malachi, :dashboard_auth_enabled, true) end)
 
       assert %{status: 200, json: %{"username" => nil, "authenticated" => false, "role" => "admin"}} = me(nil)
+      assert %{json: %{"read_only" => false}} = me(nil)
+    end
+
+    test "an API token is read only whatever its owner's role, and a session is not" do
+      session = AccessHelper.account!("me_token_owner", [], :admin)
+      assert %{status: 200, json: %{"read_only" => false, "role" => "admin"}} = me(session)
+
+      token = AccessHelper.api_token!("me_token_owner")
+      assert %{status: 200, json: %{"read_only" => true, "username" => "me_token_owner"}} = me(token)
     end
 
     test "it spends the session's API budget" do
@@ -128,14 +137,14 @@ defmodule Malachi.Console.ApiMeTest do
       assert %{status: 401} = me(nil)
 
       assert %{status: 404, json: %{"type" => "errors.http.not_found"}} =
-               AccessHelper.call(:console, "GET", "/api/v1/nope", nil)
+               AccessHelper.call("GET", "/api/v1/nope", nil)
     end
 
     test "another method on a route is a 405 problem with Allow, before any credential is read" do
-      response = AccessHelper.call(:console, "POST", "/api/v1/me", nil)
+      response = AccessHelper.call("POST", "/api/v1/me", nil)
 
       assert response.status == 405
-      assert AccessHelper.header(response, "allow") == "GET"
+      assert AccessHelper.header(response, "allow") == "GET, HEAD"
       assert response.json == %{"type" => "errors.http.method_not_allowed", "status" => 405}
     end
   end

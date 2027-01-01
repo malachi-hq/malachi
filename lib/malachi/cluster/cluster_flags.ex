@@ -11,14 +11,25 @@ defmodule Malachi.Cluster.ClusterFlags do
 
   ## A set that only grows
 
-  There is no command to turn a flag off. Once a feature is on, peers and on-disk data may already be
-  in the new shape, and going back is a migration, not a toggle. Being grow-only is what makes three
-  other things safe and simple:
+  There is no command to take a flag out of the set. Once a feature is on, peers and on-disk data may already
+  be in the new shape, and going back is a migration, not a toggle. Being grow-only is what makes two other
+  things safe and simple:
 
     * the local cache each node keeps may lag without any risk, because the worst a node that has not
       noticed yet can do is keep using the old behaviour, which every node still understands;
-    * two operators racing the same flag converge, since `enable` is idempotent;
-    * applying the log in any order reaches the same state, so a replay after a restart needs no care.
+    * a node whose build lacks an enabled flag's capability can refuse to start on that alone, since the
+      answer cannot change back while it is down.
+
+  ## A pause
+
+  An operator can pause a flag: it stays in the set, with everything above still true of it, and the feature
+  stops being used for new work. For the batch storage format that means the next segments are opened in the
+  record format. What was already written in the new shape stays, and so does the rollback floor. Whether a
+  flag has anything to pause is the caller's to know (`Malachi.Flags`), for the reason the next section gives.
+
+  A pause makes the order of commands matter, so the commands that move a flag between on and paused carry the
+  state their caller saw and are refused when it moved: an operator who resumes a flag never undoes a pause
+  ordered after they looked.
 
   ## Why the machine does not validate the name
 
@@ -39,31 +50,42 @@ defmodule Malachi.Cluster.ClusterFlags do
 
   # A set held as a map of `flag => true`, the same shape `Malachi.Metadata` holds its migration fence
   # in. A plain map keeps the replicated state a canonical term with nothing opaque in it, which is what
-  # a Raft log and its snapshots want.
+  # a Raft log and its snapshots want. A paused flag holds `:paused` instead of `true`, rather than sitting
+  # in a field of its own: a snapshot an older release took would lack the field, and a member restored
+  # from it would hold another term than one that replayed the log.
   defstruct enabled: %{}
 
-  @typedoc "The flags an operator has switched on."
-  @type t :: %__MODULE__{enabled: %{optional(flag()) => true}}
+  @typedoc "The flags an operator has switched on, and which of them are paused."
+  @type t :: %__MODULE__{enabled: %{optional(flag()) => true | :paused}}
+
+  @typedoc "Where a flag stands."
+  @type state :: :off | :on | :paused
 
   @typedoc "A flag, named after the capability every node must advertise for it (`Malachi.Cluster.Capabilities`)."
   @type flag :: atom()
 
   @typedoc """
-  `{:enable_flag, flag}` switches `flag` on. Idempotent, and there is deliberately no command that
-  switches one off.
+    * `{:enable_flag, flag}` switches `flag` on, whatever its state, except that it leaves a paused one paused.
+      Idempotent.
+    * `{:enable_flag, flag, expected}` switches it on, or resumes it, if it is in the state `expected`.
+    * `{:pause_flag, flag, expected}` pauses it, if it is in the state `expected` and that is not `:off`.
+
+  There is deliberately no command that takes a flag out of the set.
   """
-  @type command :: {:enable_flag, flag()}
+  @type command :: {:enable_flag, flag()} | {:enable_flag, flag(), state()} | {:pause_flag, flag(), state()}
 
   @typedoc """
-  `:ok` for a flag that is now on, or `{:error, :invalid_flag}` for a command whose flag is not an atom.
+  `:ok` when the flag is now in the state the command asks for; `{:error, :flag_changed}` when it was not in the
+  state the caller expected; `{:error, :flag_not_enabled}` for a pause of a flag that is off; or
+  `{:error, :invalid_flag}` for a command whose flag is not an atom.
 
-  The second one is why there is a reply type at all. `Malachi.Cluster.MachineVersion`'s table is keyed
+  The last one is why there is a reply type at all. `Malachi.Cluster.MachineVersion`'s table is keyed
   by a command's **shape**, its tag and arity, which cannot tell `{:enable_flag, :batch_format}` from
   `{:enable_flag, "batch_format"}`. A clause that only accepted the atom would let the binary through
   admission and then raise here, on every replica, on every replay of the log, which is the exact
   failure that module's own documentation gives as the reason the gate exists.
   """
-  @type reply :: :ok | {:error, :invalid_flag}
+  @type reply :: :ok | {:error, :invalid_flag | :flag_changed | :flag_not_enabled}
 
   @behaviour Malachi.Cluster.MachineVersion
 
@@ -73,13 +95,13 @@ defmodule Malachi.Cluster.ClusterFlags do
 
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion
-  def command_versions, do: %{{:enable_flag, 2} => 2}
+  def command_versions, do: %{{:enable_flag, 2} => 2, {:enable_flag, 3} => 19, {:pause_flag, 3} => 19}
 
   @doc """
   Applies a `command`, returning `{new_state, reply}`. Deterministic: no clock, no randomness, no node
   identity, so every replica reaches the same state from the same log.
 
-  `{:enable_flag, flag}` always answers `:ok`, whether or not the flag was already on. An operator who
+  `{:enable_flag, flag}` always answers `:ok`, whether or not the flag was already in the set. An operator who
   re-runs the command, and a coordinator retrying after a timeout it never saw the answer to, both get
   the same answer as the first caller.
 
@@ -90,16 +112,43 @@ defmodule Malachi.Cluster.ClusterFlags do
   """
   @spec apply(t(), command()) :: {t(), reply()}
   def apply(%__MODULE__{} = state, {:enable_flag, flag}) when is_atom(flag) do
-    {%{state | enabled: Map.put(state.enabled, flag, true)}, :ok}
+    {%{state | enabled: Map.put_new(state.enabled, flag, true)}, :ok}
   end
 
   def apply(%__MODULE__{} = state, {:enable_flag, _not_an_atom}), do: {state, {:error, :invalid_flag}}
 
-  @doc "Whether `flag` is switched on."
+  def apply(%__MODULE__{} = state, {tag, flag, _expected})
+      when tag in [:enable_flag, :pause_flag] and not is_atom(flag),
+      do: {state, {:error, :invalid_flag}}
+
+  def apply(%__MODULE__{} = state, {tag, flag, expected}) when tag in [:enable_flag, :pause_flag] do
+    case {tag, state(state, flag)} do
+      {_tag, actual} when actual != expected -> {state, {:error, :flag_changed}}
+      {:pause_flag, :off} -> {state, {:error, :flag_not_enabled}}
+      {:pause_flag, _on_or_paused} -> {%{state | enabled: Map.put(state.enabled, flag, :paused)}, :ok}
+      {:enable_flag, _any} -> {%{state | enabled: Map.put(state.enabled, flag, true)}, :ok}
+    end
+  end
+
+  @doc "Where `flag` stands."
+  @spec state(t(), flag()) :: state()
+  def state(%__MODULE__{} = state, flag) do
+    case Map.fetch(state.enabled, flag) do
+      {:ok, :paused} -> :paused
+      {:ok, true} -> :on
+      :error -> :off
+    end
+  end
+
+  @doc "Whether `flag` was switched on, paused since or not."
   @spec enabled?(t(), flag()) :: boolean()
   def enabled?(%__MODULE__{} = state, flag), do: Map.has_key?(state.enabled, flag)
 
-  @doc "Every switched-on flag, sorted, so two reads of the same state compare equal."
+  @doc "Every switched-on flag, the paused ones included, sorted, so two reads of the same state compare equal."
   @spec enabled(t()) :: [flag()]
   def enabled(%__MODULE__{} = state), do: state.enabled |> Map.keys() |> Enum.sort()
+
+  @doc "Every paused flag, sorted: a subset of `enabled/1`."
+  @spec paused(t()) :: [flag()]
+  def paused(%__MODULE__{} = state), do: Enum.sort(for {flag, :paused} <- state.enabled, do: flag)
 end

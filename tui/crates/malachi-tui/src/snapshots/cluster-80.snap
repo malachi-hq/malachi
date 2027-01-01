@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  7 Cluster                                 ● live  ana (admin)
+ [Nodes]  State machines   Compatibility   Ring   Producers
+ Nodes alive 2/3   Releases running 1   Control plane sharded
+┌ Nodes ──────────────────────────────────────────────────────────────────── 3 ┐
+│ ◌ malachi@node-3 did not answer, so what it holds is missing here.           │
+│   Node            State                     Release             Uptime       │
+│ ▸ malachi@node-1  ● alive                   0.30.0                 1 d       │
+│   malachi@node-2  ● alive                   0.30.0                 1 d       │
+│   malachi@node-3  ▼ suspect did not answer  not measured  not measured       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  [ ] view  / filter  s sort  p pause  : command  ? help  q quit
+ read 2 s ago                                                2/3 nodes answered

@@ -26,10 +26,8 @@ x-malachi-node: &malachi-node
   # read from the environment by the shell, so this file holds none.
   entrypoint: ["sh", "-c", "exec elixir --sname malachi --cookie \"$$MALACHI_COOKIE\" -S mix run --no-halt"]
   cpuset: "${SRV_CPUSET:-4,5,6,7}"
-  # Cluster-formation race: the first node to reach BrokerServer.init tries to form the shared ra group
-  # while its peers' BEAMs are still booting, times out (no quorum), and exits. Restarting on failure is
-  # the standard fix (crash-loop until the peer set is reachable); after one or two restarts all three
-  # form the group and go healthy.
+  # A first start does not need this: one node forms the control plane once every node answers, and the others
+  # wait for it. It is for a node that does stop, as one whose boot timed out waiting for a peer.
   restart: on-failure
   environment: &malachi-env
     # Opportunistic schedulers, measured better than a hard 2-per-node cap: with +S 2:2 a node whose
@@ -98,7 +96,8 @@ x-malachi-node: &malachi-node
     # them tiny, because otherwise no `.idx` exists in a test window and its integrity is untestable.
     MALACHI_LOG_ROLL_MAX_BYTES: "${MALACHI_LOG_ROLL_MAX_BYTES:-}"
     MALACHI_LOG_ROLL_MAX_AGE_MS: "${MALACHI_LOG_ROLL_MAX_AGE_MS:-}"
-    # How new segments frame their records (#202): record by default; the drills also run with batch.
+    # How new segments frame their records, for the images of a release that reads it: a build of this tree takes the
+    # format from the batch_format cluster flag, ignores `record` here and refuses to start on `batch`.
     MALACHI_SEGMENT_FORMAT: "${MALACHI_SEGMENT_FORMAT:-record}"
     # Integrity scrub. Unset keeps the production defaults (enabled, one segment a minute); the
     # storage-chaos drill turns the cadence way up so a repair happens inside a test window, and

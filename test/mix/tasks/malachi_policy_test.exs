@@ -28,6 +28,24 @@ defmodule Mix.Tasks.Malachi.PolicyTest do
       assert pairs == [{"retention.max_bytes", 0}, {"spread_by", "rack"}, {"retention.max_age_ms", nil}]
     end
 
+    test "a list of names takes one per --set, in any position, and a comma is part of the name" do
+      call = recording_call({:ok, :ok})
+      opts = [set: "consumer_groups=a,b", set: "retention.max_bytes=1", set: "consumer_groups=c"]
+
+      assert {:ok, _message} = Task.execute(["define", "p"], opts, call)
+      assert_received {:called, Malachi.Policies, :define, ["p", pairs, _actor]}
+      assert pairs == [{"consumer_groups", ["a,b", "c"]}, {"retention.max_bytes", 1}]
+
+      # set and turned off in one definition is left for the server to refuse by name
+      assert {:ok, _message} =
+               Task.execute(["define", "p"], [set: "consumer_groups=a", off: "consumer_groups"], call)
+
+      assert_received {:called, Malachi.Policies, :define, ["p", [{_, ["a"]}, {"consumer_groups", nil}], _actor]}
+
+      assert {:error, "invalid value in --set consumer_groups="} =
+               Task.execute(["define", "p"], [set: "consumer_groups="], call)
+    end
+
     test "define with no fields sends an empty policy, which inherits every global value" do
       call = recording_call({:ok, :ok})
       assert {:ok, _message} = Task.execute(["define", "p"], [], call)
@@ -120,6 +138,11 @@ defmodule Mix.Tasks.Malachi.PolicyTest do
                  ],
                  "\n"
                )
+
+      listed = Map.merge(topic_policy, %{consumer_groups: {["a", "b"], :policy}, unknown_groups: ["b"]})
+      assert {:ok, report} = Task.execute(["get", "t"], [], recording_call({:ok, {:ok, listed}}))
+      assert report =~ "consumer_groups\ta, b\t(policy)"
+      assert report =~ "unknown group\tb\t(has not read this topic)"
 
       none = %{topic_policy | policy: nil, resolution: :none}
       assert {:ok, "topic\tt\npolicy\t(none)" <> _} = Task.execute(["get", "t"], [], recording_call({:ok, {:ok, none}}))

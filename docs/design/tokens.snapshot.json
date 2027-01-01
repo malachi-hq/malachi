@@ -3881,6 +3881,29 @@
       },
       "reducedMotion": "0ms"
     },
+    "motion-pulse": {
+      "path": "motion.pulse",
+      "type": "duration",
+      "platforms": [
+        "web",
+        "elixir"
+      ],
+      "themed": false,
+      "ref": null,
+      "redeclare": {
+        "dark": false,
+        "modes": []
+      },
+      "light": {
+        "web": "2000ms",
+        "value": "2000ms"
+      },
+      "dark": {
+        "web": "2000ms",
+        "value": "2000ms"
+      },
+      "reducedMotion": "0ms"
+    },
     "ease-standard": {
       "path": "easing.standard",
       "type": "cubic_bezier",

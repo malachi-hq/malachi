@@ -129,9 +129,9 @@ defmodule Malachi.Cluster.PeriodicWorker do
   act on beyond what the broker is already saying about itself.
 
   Skipping the pass is also the safe half of the sweep rule the two of them share: a worker that
-  cannot read the state authorizing it to act must not act. Measured on the reshard drill, where a
-  sharded control plane comes back from a full-cluster restart healthy but unable to serve metadata
-  (see #136): six scrubber crashes in one run, one per tick, for as long as that lasted.
+  cannot read the state authorizing it to act must not act. Measured on the reshard drill, when a
+  sharded control plane still came back from a full-cluster restart healthy but unable to serve
+  metadata: six scrubber crashes in one run, one per tick, for as long as that lasted.
   """
   @spec ask((-> result)) :: {:ok, result} | {:error, term()} when result: term()
   def ask(fun) do

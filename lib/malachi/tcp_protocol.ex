@@ -15,7 +15,6 @@ defmodule Malachi.TCPProtocol do
   the connection.
   """
 
-  alias Malachi.Auth.AclStore
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
   alias Malachi.BrokerServer
@@ -32,11 +31,16 @@ defmodule Malachi.TCPProtocol do
   alias Malachi.Policies
   alias Malachi.Position
   alias Malachi.ProducerStreams
+  alias Malachi.PublishQuota
   alias Malachi.Purge
   alias Malachi.RateLimiter
   alias Malachi.Routing
   alias Malachi.StreamWindow
   alias Malachi.Wire
+
+  # How often, and how many times, a `fetch_range` looks for memory for a large batch: a second in all.
+  @fetch_room_ms 200
+  @fetch_room_tries 6
 
   @coordinator_name Malachi.LogGroupCoordinator
 
@@ -198,7 +202,8 @@ defmodule Malachi.TCPProtocol do
   # stream is open). A refusal uses up no sequence, so the appends after it would break the
   # sequence: it ends the stream, as a client that is refused retires it, and every later append is
   # answered `unknown_stream`. The publish quotas are charged inside `ProducerStreams.append/6`, once
-  # the batch is decoded, by its inflated records and bytes (`charge_publish/3`).
+  # the batch is decoded, by its inflated records and bytes (`Malachi.PublishQuota`). The topic's backlog quota
+  # is asked there too, before the batch is decoded, and its refusal leaves the stream open.
   defp append(correlation_id, stream_id, sequence, batch, session, streams, socket, transport) do
     case ProducerStreams.topic(streams.producers, stream_id) do
       nil ->
@@ -223,32 +228,10 @@ defmodule Malachi.TCPProtocol do
     end
   end
 
-  # Charges a produce's records and bytes to the user's publish quotas (records under `:publish`, bytes
-  # under `:publish_bytes`), both or neither. A cost bigger than a whole window of its quota can never be
-  # admitted, so it is refused as `quota_too_small` rather than as a `rate_limited` the client would retry
-  # forever. The quota charges the attempt: a produce the broker then refuses (overloaded, sealed, a key
-  # outside its range) has spent its records and bytes all the same, since on a path that can fail after
-  # the batch was written (a replication timeout) no refund could tell whether it landed. Unconfigured
-  # quotas, the default, cost five config reads (each quota's limit and window, and whether limiting is
-  # on) and touch no table.
+  # What the wire answers of a refused charge: a client learns nothing it can use from how long is left.
   defp charge_publish(session, records, bytes) do
-    charges = [
-      {:publish, RateLimiter.action_config(:publish), records},
-      {:publish_bytes, RateLimiter.action_config(:publish_bytes), bytes}
-    ]
-
-    case RateLimiter.charge_in_caller(session.username, charges) do
-      :ok ->
-        :ok
-
-      {:error, :rate_limit_exceeded, action, _retry_after_ms} ->
-        Metrics.increment_rate_limit_blocked(action)
-        {:error, :rate_limited}
-
-      {:error, :cost_exceeds_limit, action} ->
-        Metrics.increment_rate_limit_blocked(action)
-        {:error, :quota_too_small}
-    end
+    with {:error, {:rate_limited, _retry_after_ms}} <- PublishQuota.charge(session.username, records, bytes),
+         do: {:error, :rate_limited}
   end
 
   defp max_inflated_batch_bytes, do: Malachi.BatchCodec.max_inflated_bytes()
@@ -382,8 +365,7 @@ defmodule Malachi.TCPProtocol do
   # A consume stream on one range (`Malachi.ConsumeStreams`), opened where the range is served, against
   # the routes the client read, as a producer stream is. It spends one token of the subscribe quota (the
   # `:subscribe` rate-limit action; `read_allowed/2` says when): the credit window, not a quota, bounds what
-  # it reads. The
-  # pages go out with codec `none`, so a client that does not accept it is refused.
+  # it reads. A page the broker builds goes out with codec `none`, so a client that does not accept it is refused.
   defp open_consume(correlation_id, payload, session) do
     req = Wire.decode_open_consume_req(payload)
 
@@ -405,6 +387,7 @@ defmodule Malachi.TCPProtocol do
          window: stream_window(req.window),
          max: fetch_max(req.max),
          max_bytes: page_bytes(req.max_bytes),
+         accept: req.accept,
          # checked again before every page, as an append is: an operator can revoke either while it is open
          allowed: fn -> consume_allowed(session, req.topic) end
        }}
@@ -443,7 +426,8 @@ defmodule Malachi.TCPProtocol do
          start: start,
          wait_ms: fetch_wait(req.wait_ms),
          max: fetch_max(req.max),
-         max_bytes: page_bytes(req.max_bytes)
+         max_bytes: page_bytes(req.max_bytes),
+         accept: req.accept
        }}
     end
   end
@@ -452,8 +436,7 @@ defmodule Malachi.TCPProtocol do
   # handed over, or the refusal.
   defp fetch_answer(correlation_id, fetch, reply) do
     with {:ok, position, view, reporter} <- reply,
-         {:ok, page, _count} <-
-           ConsumeStreams.read_page(view, fetch.range_id, position, fetch.max, fetch.max_bytes, reporter) do
+         {:ok, page, _count} <- fetch_page(fetch, position, view, reporter, @fetch_room_tries) do
       Wire.encode_ok(
         correlation_id,
         IO.iodata_to_binary(Wire.encode_page(ConsumeStreams.wire_page(page, fetch.range_id)))
@@ -461,6 +444,21 @@ defmodule Malachi.TCPProtocol do
     else
       {:moved, _reason, _targets} -> Wire.encode_error(correlation_id, :moved)
       {:error, reason} -> Wire.encode_error(correlation_id, normalize(reason))
+    end
+  end
+
+  # A page whose batch finds no memory on the node (`Malachi.ConsumeLimits`) is tried again for up to a second, whatever
+  # the request's wait: that one is for records to come, and these are here.
+  defp fetch_page(fetch, position, view, reporter, tries) do
+    %{range_id: range_id, max: max, max_bytes: max_bytes, accept: accept} = fetch
+
+    case ConsumeStreams.read_page(view, range_id, position, max, max_bytes, reporter, accept) do
+      {:error, :overloaded} when tries > 1 ->
+        Process.sleep(@fetch_room_ms)
+        fetch_page(fetch, position, view, reporter, tries - 1)
+
+      answer ->
+        answer
     end
   end
 
@@ -708,8 +706,12 @@ defmodule Malachi.TCPProtocol do
       {username, password, perm_strings} = Wire.decode_create_user_req(payload)
 
       case Malachi.Auth.parse_permissions(perm_strings) do
-        {:ok, permissions} -> ok_or_error(correlation_id, Malachi.Auth.add_user(username, password, permissions), <<>>)
-        :error -> Wire.encode_error(correlation_id, :invalid_permissions)
+        {:ok, permissions} ->
+          created = Malachi.Auth.add_user(username, password, permissions, nil, session.username)
+          ok_or_error(correlation_id, created, <<>>)
+
+        :error ->
+          Wire.encode_error(correlation_id, :invalid_permissions)
       end
     end)
   end
@@ -717,14 +719,14 @@ defmodule Malachi.TCPProtocol do
   defp delete_user(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       username = Wire.decode_delete_user_req(payload)
-      ok_or_error(correlation_id, Malachi.Auth.remove_user(username), <<>>)
+      ok_or_error(correlation_id, Malachi.Auth.remove_user(username, session.username), <<>>)
     end)
   end
 
   defp change_password(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       {username, new_password} = Wire.decode_change_password_req(payload)
-      ok_or_error(correlation_id, Malachi.Auth.change_password(username, new_password), <<>>)
+      ok_or_error(correlation_id, Malachi.Auth.change_password(username, new_password, session.username), <<>>)
     end)
   end
 
@@ -759,14 +761,14 @@ defmodule Malachi.TCPProtocol do
   defp grant_acl(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       {username, operation, pattern} = Wire.decode_acl_req(payload)
-      apply_acl(correlation_id, operation, &Malachi.Auth.grant_acl(username, &1, pattern))
+      apply_acl(correlation_id, operation, &Malachi.Auth.grant_acl(username, &1, pattern, session.username))
     end)
   end
 
   defp revoke_acl(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       {username, operation, pattern} = Wire.decode_acl_req(payload)
-      apply_acl(correlation_id, operation, &Malachi.Auth.revoke_acl(username, &1, pattern))
+      apply_acl(correlation_id, operation, &Malachi.Auth.revoke_acl(username, &1, pattern, session.username))
     end)
   end
 
@@ -929,13 +931,7 @@ defmodule Malachi.TCPProtocol do
       else: Wire.encode_error(correlation_id, :permission_denied)
   end
 
-  defp topic_allowed?(session, operation, topic) do
-    strict? = Application.get_env(:malachi, :acl_strict, false)
-
-    Authorization.allow?(session.permissions, operation, strict?, fn ->
-      AclStore.authorized?(session.username, operation, topic)
-    end)
-  end
+  defp topic_allowed?(session, operation, topic), do: Authorization.topic_allowed?(session, operation, topic)
 
   # Whether the session's user is within the configured limit for `action`: `:ok`, or `{:error,
   # :rate_limited}` and a bump of the matching blocked counter, which is what makes
@@ -944,7 +940,7 @@ defmodule Malachi.TCPProtocol do
   # Ordering matters: the callers check it AFTER the permission, so a request the caller was never allowed
   # to make cannot spend tokens from the quota. Unconfigured is the default and the whole cost is two config
   # reads (the limit and the window). An `open_consume` and a `fetch_range` spend one `:subscribe` token; an
-  # append is charged by its records and bytes (`charge_publish/3`).
+  # append is charged by its records and bytes (`Malachi.PublishQuota`).
   #
   # The check runs in this connection's own process (`check_limit_in_caller/3`) rather than through the
   # limiter GenServer, which would put every connection in the system behind one process on the hottest

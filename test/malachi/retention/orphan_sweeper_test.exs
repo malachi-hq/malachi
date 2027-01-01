@@ -370,8 +370,8 @@ defmodule Malachi.Retention.OrphanSweeperTest do
   end
 
   test "an authority that cannot answer skips the pass instead of taking the sweeper down", context do
-    # Measured on the reshard drill: a sharded control plane comes back from a full-cluster restart
-    # healthy but unable to serve metadata (#136), and the scrubber died once per tick for as long as
+    # Measured on the reshard drill, when a sharded control plane still came back from a full-cluster restart
+    # healthy but unable to serve metadata: the scrubber died once per tick for as long as
     # that lasted. A worker that cannot read the state authorizing it to act must not act, and must
     # not die either: the next pass asks again.
     orphan!(context.directory, "gone-r0-s1")

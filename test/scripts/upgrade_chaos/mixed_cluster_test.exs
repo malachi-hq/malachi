@@ -51,9 +51,9 @@ defmodule UpgradeChaos.MixedClusterTest do
   end
 
   describe "the refused rollback" do
-    test "fails when OLD starts on the format 3 directory", ctx do
+    test "fails when OLD starts on the format 4 directory", ctx do
       assert {output, 1} = run_drill(ctx, [{"STUB_REFUSAL", "healthy"}])
-      assert output =~ "FAIL: node 3 on OLD did not exit 78 on a format 3 directory (last state: running 0 healthy)"
+      assert output =~ "FAIL: node 3 on OLD did not exit 78 on a format 4 directory (last state: running 0 healthy)"
     end
 
     test "fails when OLD exits 78 for another reason than the format marker", ctx do
@@ -84,9 +84,9 @@ defmodule UpgradeChaos.MixedClusterTest do
       assert output =~ "FAIL: the control plane did not move to machine version 4 after the pin was removed (at '3')"
     end
 
-    test "fails when a data directory never reaches format 3 after the flip", ctx do
+    test "fails when a data directory never reaches format 4 after the flip", ctx do
       assert {output, 1} = run_drill(ctx, [{"STUB_FORMAT", "1"}])
-      assert output =~ "FAIL: node 1's data directory did not reach format 3 after the flip (at '1')"
+      assert output =~ "FAIL: node 1's data directory did not reach format 4 after the flip (at '1')"
     end
   end
 end

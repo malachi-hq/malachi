@@ -1,7 +1,7 @@
-defmodule Malachi.HttpTransportContract.DashboardTest do
-  use Malachi.Test.HttpContract, target: :dashboard
+defmodule Malachi.HttpTransportContract.ApplicationTest do
+  use Malachi.Test.HttpContract, path: "/"
 end
 
-defmodule Malachi.HttpTransportContract.ConsoleTest do
-  use Malachi.Test.HttpContract, target: :console
+defmodule Malachi.HttpTransportContract.RouteTest do
+  use Malachi.Test.HttpContract, path: "/health"
 end

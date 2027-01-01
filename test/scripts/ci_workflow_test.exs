@@ -187,7 +187,7 @@ defmodule Malachi.CiWorkflowTest do
       tampered = in_job(@ci, "summary", ~s/if [ "${{ needs.quality.result }}" != "success" ]; then/, "if false; then")
       assert unchecked_jobs(tampered) == [{"quality", :not_checked}]
 
-      tampered = in_job(@ci, "summary", "needs: [test, coverage, docker, quality,", "needs: [test, coverage, docker,")
+      tampered = in_job(@ci, "summary", "console, tui, quality,", "console, tui,")
       assert unchecked_jobs(tampered) == [{"quality", :not_needed}]
 
       quality_fails = ~s/echo "❌ Code quality checks failed!"\n            exit 1\n/
@@ -346,7 +346,9 @@ defmodule Malachi.CiWorkflowTest do
     test "the benchmark A/B baseline is an input defaulting to main, never main by name" do
       text = File.read!(WorkflowText.path("benchmark.yml"))
       refute text =~ ~r/^\s+ref: main$/m
-      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 2
+      # one per A/B that checks the baseline out: the storage error path, the publish quota, verbatim
+      # replication, the record search with what a heal pass costs, the message TTL and the batch format flag
+      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 8
 
       assert text =~
                ~r/^      baseline_ref:\n        description: [^\n]+\n        type: string\n        default: 'main'$/m

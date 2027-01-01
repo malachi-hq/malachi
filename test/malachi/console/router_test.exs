@@ -16,7 +16,12 @@ defmodule Malachi.Console.RouterTest do
   setup do
     dir = ConsoleFixture.bundle!()
     manifest = Assets.build(dir)
-    %{dir: dir, manifest: manifest, opts: Router.init(%{manifest: manifest, max_header_bytes: 32_768})}
+
+    %{
+      dir: dir,
+      manifest: manifest,
+      opts: Router.init(%{manifest: Assets.publish(manifest), max_header_bytes: 32_768, console: true})
+    }
   end
 
   defp call(opts, path, headers \\ []), do: request(opts, "GET", path, headers)
@@ -57,7 +62,7 @@ defmodule Malachi.Console.RouterTest do
     end
 
     test "every answer carries the dashboard's security headers and no CORS", ctx do
-      for path <- [@script, "/", "/metrics", "/missing.png"] do
+      for path <- [@script, "/", "/login", "/missing.png"] do
         conn = call(ctx.opts, path)
         assert get_resp_header(conn, "x-frame-options") == ["DENY"], path
         assert get_resp_header(conn, "x-content-type-options") == ["nosniff"], path
@@ -163,8 +168,23 @@ defmodule Malachi.Console.RouterTest do
       end
     end
 
+    test "the page of an object is the index whatever the object is called", ctx do
+      screens = "assets/src/paths.json" |> File.read!() |> JSON.decode!() |> Map.values()
+      pages = for screen <- screens, screen =~ ":", do: String.split(screen, "/", trim: true)
+      assert length(pages) == 3
+
+      for page <- pages, name <- ["events.json", ".internal", "team%2Forders", "a%5Cb", "caf%C3%A9.csv"] do
+        path = "/" <> Enum.map_join(page, "/", &if(String.starts_with?(&1, ":"), do: name, else: &1))
+        conn = call(ctx.opts, path)
+        assert {conn.status, conn.resp_body} == {200, ConsoleFixture.index_body()}, path
+      end
+
+      for path <- ["/topics/%2e%2e", "/consumers/%2e", "/records/orders/%2e%2e"],
+          do: assert(call(ctx.opts, path).status == 400, path)
+    end
+
     test "a missing file with an extension is 404, not the index", ctx do
-      for path <- ["/missing.png", "/topics/x.json", "/assets/missing.js", "/assets/chunk", "/assets/%zz"] do
+      for path <- ["/missing.png", "/topics/orders/x.json", "/assets/missing.js", "/assets/chunk", "/assets/%zz"] do
         conn = call(ctx.opts, path)
         assert conn.status == 404, path
         assert get_resp_header(conn, "cache-control") == ["no-store"], path
@@ -236,7 +256,7 @@ defmodule Malachi.Console.RouterTest do
       link = TmpDir.path("console_root_link")
       File.ln_s!(ctx.dir, link)
       on_exit(fn -> File.rm(link) end)
-      opts = Router.init(%{manifest: Assets.build(link), max_header_bytes: 32_768})
+      opts = Router.init(%{manifest: Assets.publish(Assets.build(link)), max_header_bytes: 32_768, console: true})
 
       assert call(opts, @script).status == 200
       assert call(opts, "/").status == 200
@@ -291,8 +311,16 @@ defmodule Malachi.Console.RouterTest do
   end
 
   describe "the pipeline" do
+    test "an OPTIONS is a 204 with the security headers and no body", ctx do
+      conn = request(ctx.opts, "OPTIONS", "/login")
+      assert conn.status == 204
+      assert conn.resp_body == ""
+      assert get_resp_header(conn, "x-frame-options") == ["DENY"]
+      assert get_resp_header(conn, "access-control-allow-origin") == []
+    end
+
     test "a method other than GET or HEAD is 405 with Allow", ctx do
-      for method <- ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] do
+      for method <- ["POST", "PUT", "DELETE", "PATCH"] do
         conn = request(ctx.opts, method, "/")
         assert conn.status == 405, method
         assert get_resp_header(conn, "allow") == ["GET, HEAD"]
@@ -303,7 +331,7 @@ defmodule Malachi.Console.RouterTest do
       opts =
         capture_log(fn -> send(self(), Assets.build(ConsoleFixture.headless_bundle!())) end)
         |> then(fn _ -> receive do: (manifest -> manifest) end)
-        |> then(&Router.init(%{manifest: &1, max_header_bytes: 32_768}))
+        |> then(&Router.init(%{manifest: Assets.publish(&1), max_header_bytes: 32_768, console: true}))
 
       for path <- ["/", "/assets/app.js", "/index.html"] do
         conn = call(opts, path)
@@ -313,7 +341,44 @@ defmodule Malachi.Console.RouterTest do
       end
     end
 
-    test "headers past the byte budget are 431 with the dashboard's problem body", ctx do
+    test "without the console its application, its API and the browser login are gone, and nothing else is", ctx do
+      opts = %{ctx.opts | console: false}
+
+      for path <- ["/", "/topics", "/login", @script] do
+        conn = call(opts, path)
+        assert conn.status == 404, path
+        assert conn.resp_body =~ "switched off"
+        assert get_resp_header(conn, "cache-control") == ["no-store"]
+      end
+
+      for {method, path} <- [
+            {"GET", "/csrf"},
+            {"POST", "/login"},
+            {"POST", "/cli/authorize"},
+            {"POST", "/cli/token"},
+            {"GET", "/api/v1/me"},
+            {"GET", "/api/v1/topics"},
+            {"POST", "/api/v1/policies/p/define"}
+          ] do
+        conn = request(opts, method, path)
+        assert conn.status == 404, path
+        assert Jason.decode!(conn.resp_body) == %{"type" => "errors.http.not_found", "status" => 404}
+        assert get_resp_header(conn, "x-frame-options") == ["DENY"]
+      end
+
+      # a session opened by the scripts' login can still be ended, and what an operator scrapes is still there
+      for {method, path, status} <- [
+            {"GET", "/health", 200},
+            {"GET", "/metrics", 401},
+            {"GET", "/users", 401},
+            {"POST", "/token", 415},
+            {"POST", "/logout", 415},
+            {"OPTIONS", "/metrics", 204}
+          ],
+          do: assert(request(opts, method, path).status == status, path)
+    end
+
+    test "headers past the byte budget are 431 with a problem body", ctx do
       opts = %{ctx.opts | max_header_bytes: 100}
 
       assert call(opts, "/", [{"x-a", String.duplicate("a", 90)}]).status == 200

@@ -11,8 +11,9 @@ a consumer that processes slower than the producer appends accumulates an unboun
 runs out of memory. The consumer never gets to say "stop".
 
 Malachi makes the consumer's capacity explicit. A **consume stream** (`open_consume`, `Malachi.Wire` key
-29) reads one range, and declares a **window**: the maximum number of records that may be in flight on
-it, meaning pushed but not yet acked. The broker will not exceed it.
+39) reads one range, and declares a **window**: how many records may be in flight on
+it, meaning pushed but not yet acked. The broker goes past it in one case only: a stored batch larger than the whole
+window is sent, alone, when nothing else is in flight.
 
 ```mermaid
 sequenceDiagram
@@ -29,12 +30,23 @@ sequenceDiagram
 > you hand plates back (each `consume_ack` returns credit). A slow consumer simply gets fewer plates, and
 > the kitchen never buries it under a pile it cannot clear.
 
-Each push is a `records` page: at most `max` records and about `max_bytes` bytes, always at least one
+Each push is a `records` page: about `max` records and about `max_bytes` bytes, always at least one
 record however large, so the byte limit is a soft one. The server caps them: a window at 10,000 records, a
 page at 1,000 records and at `MALACHI_MAX_INFLATED_BATCH_BYTES` (16 MiB by default). Every record in a page
-comes with its raw position in the range's history, and the page says where the next one starts twice:
-raw, for `consume_ack`, and as an opaque token, to resume from or commit. When the
-stream's credit reaches zero the broker stops pushing on it and does no further work for it. Backpressure
+has its raw position in the range's history, and the page says where the next one starts twice:
+raw, for `consume_ack`, and as an opaque token, to resume from or commit.
+
+A topic whose segments are in the [batch format](operations.md#the-batch-storage-format) is served in whole batches
+where it can be ([serving consumers](../ARCHITECTURE.md#serving-consumers)), and a batch is not cut to fit `max` or the
+credit. So:
+
+- a page can hold more than `max` records, when its first batch does;
+- a batch that needs more credit than the stream has left waits for acks until it fits, or until nothing is in flight;
+- **ack every page as you read it.** A client that acks only once its window is full can wait for a push while the
+  broker waits for its ack, because the next batch does not fit in the credit that is left. The clients in the
+  repository ack each page.
+
+When the stream's credit reaches zero the broker stops pushing on it and does no further work for it. Backpressure
 here is the absence of sends, not a queue building up somewhere.
 
 A stream pushes only records below the range's durable end: every record whose produce the node serving
@@ -136,6 +148,18 @@ but that never heartbeats looks exactly like a dead one.
 
 > **Analogy.** A heartbeat is answering roll call. A member that stays silent, even if it is busy reading,
 > is eventually marked absent and has its work handed to someone else.
+
+## When consumers hold producers back
+
+The window protects a consumer from the broker. It does nothing for the data: a consumer that falls far
+enough behind reaches the topic's retention limits, and what it had not read is deleted.
+
+A storage policy can list the groups that matter, keep what they have not read up to two caps, and refuse
+producers while the slowest of them is too far behind (`backlog_max_bytes`). An append to such a topic is
+answered `backlog_full` at its sequence and the producer stream stays open; it takes appends again once the
+group has committed far enough. What counts is the **committed** position, so a consumer that reads
+quickly and never commits holds producers back too. See
+[Waiting for consumer groups](per-topic-retention.md#waiting-for-consumer-groups).
 
 ## Choosing between push and poll
 

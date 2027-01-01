@@ -23,6 +23,14 @@ defmodule Malachi.Cluster.MachineVersionTest do
     on_exit(fn -> Application.delete_env(:malachi, :ra_machine_version_pin) end)
   end
 
+  test "every version this build implements names the release it came in, and none goes back in time" do
+    releases = Enum.map(1..MachineVersion.code_version(), &MachineVersion.first_release/1)
+    assert Enum.all?(releases, &match?({:ok, _}, Version.parse(&1)))
+    assert releases == Enum.sort(releases, Version)
+    # 0.12.0 and 0.12.1 have no machine versions: their members are at 0, and stop under a group at 1.
+    assert hd(releases) == "0.12.2"
+  end
+
   describe "apply/5" do
     test "applies a command introduced at or below the effective version" do
       assert {[{{:old, 1}, 1}], :applied} = MachineVersion.apply(meta(1), {:old, 1}, [], @table, &recording_apply/3)
@@ -171,6 +179,16 @@ defmodule Malachi.Cluster.MachineVersionTest do
       name = :"mv_check_#{System.unique_integer([:positive])}"
       on_exit(fn -> StuckRaMember.cleanup({name, node()}) end)
       %{name: name}
+    end
+
+    test "effective_version/1 reads a running member's version and is nil for one that is not registered",
+         %{name: name} do
+      assert MachineVersion.effective_version({name, node()}) == nil
+
+      {:ok, _member} = RaCluster.start(MetadataMachine, name, [node()])
+      current = StuckRaMember.effective_version()
+
+      assert eventually(fn -> MachineVersion.effective_version({name, node()}) == current end)
     end
 
     test "a member that supports the effective version is :ok, with telemetry and no log", %{name: name} do

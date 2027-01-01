@@ -3,7 +3,7 @@ defmodule Malachi.BrokerServer do
   A `GenServer` that owns a `Malachi.Broker` (the control-plane router) and a local
   `Malachi.Cluster.ReplicationServer` (segment storage/replication), serializing concurrent
   access. It wires the broker's injected effect functions to the replication server:
-  `produce` replicates through it and `read`/`stream_history` read segments from it.
+  `produce` replicates through it and `read`/`read_consume` read segments from it.
 
   Writes are durable on return: by default each batch is fsynced on a quorum by the replication
   server before it commits, so there is no buffering. With group commit enabled (`:group_commit`,
@@ -37,18 +37,25 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.BrokerServer.ConsumeIndex
+  alias Malachi.BrokerServer.TtlDefaults
   alias Malachi.Cluster.BoundedFanout
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.Policy
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.ReplicatedMetadata
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.ReplicaTracker
+  alias Malachi.Cluster.RingBoot
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Consumer.CoordinatorRouter
+  alias Malachi.CrashReport
   alias Malachi.I18n
+  alias Malachi.Log.Expiry
   alias Malachi.Metadata
   alias Malachi.Retention.SkipReporter
   alias Malachi.StreamWindow
@@ -62,7 +69,8 @@ defmodule Malachi.BrokerServer do
   # instead: see `fence_and_seal/2` for why a waited-on network call belongs on one and not the other.
   @default_fence_timeout 1_000
   # Produce call timeout: must exceed every server-side completion path (replication no_quorum ~5s,
-  # the async-produce safety timer at 6s), so callers get a real error reply, never a call exit.
+  # the async-produce safety timer at 6s, and before it up to 3s for the topic's policy, see
+  # `Malachi.Cluster.PolicyStore.fetch_confirmed/2`), so callers get a real error reply, never a call exit.
   @produce_call_timeout 10_000
   # Safety net for an async produce whose replication result never arrives (e.g. the cast to a dead
   # primary was silently dropped): reply an error instead of leaving the caller to time out.
@@ -153,6 +161,11 @@ defmodule Malachi.BrokerServer do
     * `:skip_reporter` - the `Malachi.Retention.SkipReporter` that consume streams and `fetch_range`
       report skipped data to. Defaults to `Malachi.Retention.SkipReporter.name_for/1` of `:name` (nil, so no reporting,
       for an unnamed server).
+    * `:policy_reader` - `(policy_name -> {:ok, policy | nil} | {:error, reason})`, how the default TTL of a
+      topic's storage policy is read (default `&Malachi.Cluster.PolicyStore.fetch_confirmed/1`). Runs in a
+      task. `nil` must mean that nothing defines the name, not that this node has not heard of it.
+    * `:clock` - the wall clock in epoch ms that stamps and judges message expiry (default
+      `&Malachi.Log.Expiry.now_ms/0`).
     * remaining options are forwarded to a started `Malachi.Cluster.ReplicationServer` (segment log
       options such as `:max_bytes`, `:flush_bytes`, `:index_interval`); ignored with `:brokers`.
     * standard `GenServer` options (`:name`, etc.) are honored.
@@ -176,6 +189,16 @@ defmodule Malachi.BrokerServer do
           :ok | {:error, term()}
   def bind_topic_policy(server, topic, policy_name),
     do: GenServer.call(server, {:bind_topic_policy, topic, policy_name}, @bind_call_timeout_ms)
+
+  @doc "The compare-and-set binding (`Malachi.Broker.bind_topic_policy/4`)."
+  @spec bind_topic_policy(
+          GenServer.server(),
+          Malachi.Metadata.topic_name(),
+          Malachi.Metadata.policy_name() | nil,
+          Malachi.Metadata.binding()
+        ) :: :ok | {:error, term()}
+  def bind_topic_policy(server, topic, policy_name, expected),
+    do: GenServer.call(server, {:bind_topic_policy, topic, policy_name, expected}, @bind_call_timeout_ms)
 
   @doc """
   Purges `topic` up to `point` (#198, `Malachi.Broker.purge/3`): moves the logical start of the ranges
@@ -206,6 +229,35 @@ defmodule Malachi.BrokerServer do
   def topic_policy_name(server, topic), do: GenServer.call(server, {:topic_policy_name, topic})
 
   @doc """
+  What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`), as
+  this node's view of the control plane has it, each with how old that view is (`age_ms`): a refresh that fails
+  leaves the last one in place, so the caller decides how old is too old. A topic whose vnode this node has
+  not heard from yet is not in it, like one bound to none of them.
+  """
+  @spec backlog_views(GenServer.server(), %{Malachi.Metadata.policy_name() => [Malachi.Metadata.group()]}) ::
+          [Malachi.Metadata.backlog_view()]
+  def backlog_views(server, groups_by_policy), do: GenServer.call(server, {:backlog_views, groups_by_policy})
+
+  @doc """
+  Where each range this node leads ends for its readers, for the topics some consumer group committed on
+  (`Malachi.Broker.range_ends/2`). A range that is not in it is led elsewhere, or is one this node knows nothing of.
+  """
+  @spec range_ends(GenServer.server(), timeout()) :: %{
+          Malachi.Metadata.range_id() => non_neg_integer() | :unknown
+        }
+  def range_ends(server, timeout \\ 5_000), do: GenServer.call(server, :range_ends, timeout)
+
+  @doc """
+  Those of `groups` that have neither joined nor committed on `topic` (`Malachi.Broker.unknown_groups/3`), as
+  this node's view of the control plane has it, or `{:error, :metadata_unavailable}` while this node has not
+  yet heard from the topic's vnode.
+  """
+  @spec unknown_groups(GenServer.server(), Malachi.Metadata.topic_name(), [Malachi.Metadata.group()]) ::
+          {:ok, [Malachi.Metadata.group()]} | {:error, :metadata_unavailable}
+  def unknown_groups(_server, _topic, []), do: {:ok, []}
+  def unknown_groups(server, topic, groups), do: GenServer.call(server, {:unknown_groups, topic, groups})
+
+  @doc """
   Places a legal hold on `topic` or releases it with `nil` (#307, `Malachi.Broker.set_topic_hold/3`).
   """
   @spec set_topic_hold(GenServer.server(), Malachi.Metadata.topic_name(), Malachi.Metadata.hold_request()) ::
@@ -221,9 +273,25 @@ defmodule Malachi.BrokerServer do
           {:ok, Malachi.Metadata.legal_hold() | nil} | {:error, :no_such_topic | :metadata_unavailable}
   def legal_hold(server, topic), do: GenServer.call(server, {:legal_hold, topic})
 
-  @doc "Deletes `topic` from the control plane (`Malachi.Broker.delete_topic/2`); a held topic is refused."
-  @spec delete_topic(GenServer.server(), Malachi.Metadata.topic_name()) :: :ok | {:error, term()}
-  def delete_topic(server, topic), do: GenServer.call(server, {:delete_topic, topic}, @bind_call_timeout_ms)
+  @doc """
+  How often a broker tries to read the control plane again, in milliseconds, when nothing configures it: how long a
+  node may go on answering from the view it has after a change made through another one.
+  """
+  @spec default_brokers_refresh_interval_ms() :: pos_integer()
+  def default_brokers_refresh_interval_ms, do: @default_brokers_refresh_interval
+
+  @doc """
+  Deletes the topic `topic` whose root range is `root_seq` from the control plane (`Malachi.Broker.delete_topic/3`); a
+  held topic is refused, and so is another topic of that name.
+
+  The request carries the caller's deadline, as `purge/4` does: one still queued when its caller gave up is refused
+  without being submitted, so a delete that was answered `timeout` while it waited here never happens later.
+  """
+  @spec delete_topic(GenServer.server(), Malachi.Metadata.topic_name(), non_neg_integer()) :: :ok | {:error, term()}
+  def delete_topic(server, topic, root_seq) do
+    deadline = System.monotonic_time(:millisecond) + @bind_call_timeout_ms
+    GenServer.call(server, {:delete_topic, topic, root_seq, deadline}, @bind_call_timeout_ms)
+  end
 
   @doc "The topics bound to the policy `name`, sorted."
   @spec topics_bound_to(GenServer.server(), Malachi.Metadata.policy_name()) :: [Malachi.Metadata.topic_name()]
@@ -280,7 +348,16 @@ defmodule Malachi.BrokerServer do
   def refresh_consume(server, token), do: GenServer.cast(server, {:refresh_consume, token})
 
   @doc """
-  The read of one page of `range_id` from `start` (`fetch_range`, wire key 31), served where the range is
+  `Malachi.Broker.scan_view/2` of `topic` on this frontend, for a record search to read through outside
+  the broker's loop: `{:ok, view}`, `{:error, :no_such_topic}`, or `{:error, :metadata_unavailable}` while
+  this frontend has not heard from the control plane that holds the topic.
+  """
+  @spec scan_view(GenServer.server(), Metadata.topic_name(), timeout()) ::
+          {:ok, ReadView.t()} | {:error, :no_such_topic | :metadata_unavailable}
+  def scan_view(server, topic, timeout \\ 5_000), do: GenServer.call(server, {:scan_view, topic}, timeout)
+
+  @doc """
+  The read of one page of `range_id` from `start` (`fetch_range`, wire key 40), served where the range is
   read, as `open_consume/4` is: `{:ok, position, view, skip_reporter}` once the range holds records past
   `position`, or after `wait_ms` without any (the read then finds none), for the caller to read through
   `view`. `{:moved, reason, targets}` or `{:error, reason}` as `open_consume/4` answers.
@@ -319,12 +396,38 @@ defmodule Malachi.BrokerServer do
     do: :gen_server.send_request(server, {:stream_produce, range_id, records, ctx}, label, reqids)
 
   @doc """
+  The append of `send_stream_produce/6`, sent without a stream and waited for up to `timeout` ms: `{:ok, placements}`,
+  its refusal, or `{:error, {:no_answer, why}}` when the broker did not answer, which says nothing of whether the
+  records were stored. The exit's own text holds the request, records included, so only its kind is returned. As with
+  `produce/3`, whoever puts a client's records in here must ask the topic's backlog quota first.
+  """
+  @spec append(GenServer.server(), Malachi.Metadata.range_id(), [Malachi.Log.Record.t()], timeout()) ::
+          {:ok, %{Malachi.Metadata.range_id() => {non_neg_integer(), non_neg_integer()}}} | {:error, term()}
+  def append(server, range_id, records, timeout \\ @produce_call_timeout) do
+    {reply, _scale} = GenServer.call(server, {:stream_produce, range_id, records, Ctx.get_current()}, timeout)
+    reply
+  catch
+    :exit, {reason, _call} when reason in [:timeout, :noproc] -> {:error, {:no_answer, reason}}
+    :exit, {{:nodedown, _node}, _call} -> {:error, {:no_answer, :nodedown}}
+    :exit, _reason -> {:error, {:no_answer, :crashed}}
+  end
+
+  @doc """
   Routes, replicates and commits records; returns `{:ok, placements}` or an error. The in-process produce
   of a whole topic: from any node, each range's records are planned into its active segment wherever that
   segment is led, unlike a producer stream's append (`send_stream_produce/6`), which is refused with
   `:not_primary` when it cannot be written as one append into one segment its node leads. A record written
   through a node that does not lead its segment is readable where the range is read once its segment seals
   or that node answers a later produce on the range (`Malachi.Broker.durable_end/2`).
+
+  Nothing outside this node reaches it, and it does not ask for the topic's backlog quota
+  (`Malachi.Retention.BacklogQuota`), which `Malachi.ProducerStreams` asks before every append: a caller that
+  puts a client's records in here must ask it too.
+
+  A record with a lifetime, its own or its topic's, is stored with the expiry this broker gives it
+  (`Malachi.Log.Expiry`). `{:error, :invalid_ttl}` refuses records whose `malachi-ttl-ms` is not a lifetime, and
+  `{:error, :policy_unavailable}`, which a caller retries, a produce to a topic whose policy this node has never
+  managed to read.
   """
   @spec produce(GenServer.server(), Malachi.Metadata.topic_name(), [Malachi.Log.Record.t()]) ::
           {:ok, %{Malachi.Metadata.range_id() => {non_neg_integer(), non_neg_integer()}}}
@@ -349,12 +452,6 @@ defmodule Malachi.BrokerServer do
   def read_consume(server, range_id, cursor, max_records),
     do: GenServer.call(server, {:read_consume, range_id, cursor, max_records})
 
-  @doc "Streams one bounded page of a range's cross-epoch history (see `Malachi.Broker.stream_history/5`)."
-  @spec stream_history(GenServer.server(), Malachi.Metadata.range_id(), Broker.history_cursor(), pos_integer()) ::
-          {:ok, [Malachi.Log.Record.t()], Broker.history_cursor()} | {:error, term()}
-  def stream_history(server, range_id, cursor \\ :start, max_records \\ 1000),
-    do: GenServer.call(server, {:stream_history, range_id, cursor, max_records})
-
   @doc """
   Whether this broker has read every metadata vnode at least once since boot. Until it has, a topic
   whose vnode is still silent is represented by an empty placeholder in the local cache, and every read
@@ -363,6 +460,17 @@ defmodule Malachi.BrokerServer do
   """
   @spec metadata_ready?(GenServer.server(), timeout()) :: boolean()
   def metadata_ready?(server, timeout \\ 1_000), do: GenServer.call(server, :metadata_ready?, timeout)
+
+  @typedoc """
+  What a broker says of itself: `:metadata`, `:local` with no control plane to read, `:unread` while some vnode was
+  never read, or `{:read, age_ms}` with how long ago the one read longest ago was; and whether the brokers it knows
+  alive are too few for a new segment (`Malachi.Broker.below_replica_floor?/2`).
+  """
+  @type standing :: %{metadata: :local | :unread | {:read, non_neg_integer()}, below_replica_floor: boolean()}
+
+  @doc "What this broker says of itself, from its state alone (`t:standing/0`). It exits when the broker does not answer."
+  @spec standing(GenServer.server(), timeout()) :: standing()
+  def standing(server, timeout \\ 5_000), do: GenServer.call(server, :standing, timeout)
 
   @doc """
   Runs one control plane reconcile **synchronously** and returns once its result has been applied.
@@ -399,12 +507,34 @@ defmodule Malachi.BrokerServer do
   def active_range_ids(server, topic), do: GenServer.call(server, {:active_range_ids, topic})
 
   @doc "Removes a sealed segment from the control plane (retention); returns the control-plane reply."
-  @spec delete_segment(GenServer.server(), Malachi.Metadata.segment_id()) :: term()
-  def delete_segment(server, segment_id), do: GenServer.call(server, {:delete_segment, segment_id})
+  @spec delete_segment(GenServer.server(), Malachi.Metadata.segment_id(), Malachi.Cluster.Retention.cause()) :: term()
+  def delete_segment(server, segment_id, cause \\ :retention),
+    do: GenServer.call(server, {:delete_segment, segment_id, cause})
 
   @doc "The current control-plane metadata (e.g. for a healing coordinator to inspect)."
   @spec metadata(GenServer.server()) :: Malachi.Metadata.t()
   def metadata(server), do: GenServer.call(server, :metadata)
+
+  @doc "The segments of `ids` the control plane knows (`Malachi.Broker.segments_named/2`), copying no other."
+  @spec segments_named(GenServer.server(), [Malachi.Metadata.segment_id()]) :: [Malachi.Metadata.segment_meta()]
+  def segments_named(server, ids), do: GenServer.call(server, {:segments_named, ids})
+
+  @doc """
+  What changed in the metadata since the version `since`, which an earlier call answered: the version of now, and the
+  changes to apply (`Malachi.Cluster.DSRSM.apply_changes/2`), `nil` when there are none. From any other `since`, the
+  whole of it, to apply over nothing. For one reader that asks again and again (`Malachi.Console.MetadataMirror`): the
+  server remembers the last answer alone.
+  """
+  @spec metadata_changes(GenServer.server(), reference() | nil, timeout()) ::
+          {reference(), {:from_nothing, DSRSM.changes()} | {:from_last, DSRSM.changes() | nil}}
+  def metadata_changes(server, since, timeout), do: GenServer.call(server, {:metadata_changes, since}, timeout)
+
+  @doc """
+  The failure domain policy placements are held to (`Malachi.Broker.failure_domains/1`), a few fields read from
+  the state, so a reader counts the violations over its own copy of the metadata instead of here.
+  """
+  @spec failure_domains(GenServer.server(), timeout()) :: Broker.failure_domains() | nil
+  def failure_domains(server, timeout \\ 5_000), do: GenServer.call(server, :failure_domains, timeout)
 
   @doc """
   The `Malachi.Cluster.ReplicationServer` this broker owns, or `nil` when it was given an external
@@ -418,9 +548,10 @@ defmodule Malachi.BrokerServer do
   def replication_ref(server), do: GenServer.call(server, :replication_ref)
 
   @doc """
-  The per-topic overview (`Malachi.Metadata.overview/1`) annotated with each topic's failure-domain
-  violation count (`Malachi.Broker.domain_violations/2`), computed from a single merged-metadata view.
+  The per-topic overview (`Malachi.Metadata.overview/1`). The answer holds no range or segment, so it stays small as
+  segments grow.
   """
+  @spec topics_overview(GenServer.server()) :: [map()]
   def topics_overview(server), do: GenServer.call(server, :topics_overview)
 
   @doc """
@@ -529,6 +660,8 @@ defmodule Malachi.BrokerServer do
     {bootstrap_orchestrator, opts} = Keyword.pop(opts, :bootstrap_orchestrator, fn -> true end)
     {bootstrap_gate, opts} = pop_bootstrap_gate(opts)
     {skip_reporter, opts} = Keyword.pop(opts, :skip_reporter)
+    {policy_reader, opts} = Keyword.pop(opts, :policy_reader, &PolicyStore.fetch_confirmed/1)
+    {clock, opts} = Keyword.pop(opts, :clock, &Expiry.now_ms/0)
     {external_brokers, log_opts} = Keyword.pop(opts, :brokers)
 
     # With an external broker set we use it as-is; otherwise we own a single local store.
@@ -543,14 +676,14 @@ defmodule Malachi.BrokerServer do
       end
 
     {broker_opts, metadata_refresh, bootstrap} =
-      [brokers: brokers, replication_factor: replication_factor]
+      [brokers: brokers, replication_factor: replication_factor, clock: clock]
       |> maybe_put(:segment_max_bytes, segment_max_bytes)
       |> maybe_put(:spread_by, spread_by)
       |> maybe_put(:min_domains, min_domains)
       |> maybe_put(:placement_policy, placement_policy)
       |> Keyword.put(
         :segment_format,
-        Keyword.get(opts, :segment_format, Application.get_env(:malachi, :segment_format, :record))
+        Keyword.get(opts, :segment_format, &flagged_segment_format/0)
       )
       |> with_metadata_authority(
         metadata_cluster,
@@ -613,12 +746,12 @@ defmodule Malachi.BrokerServer do
       # at boot; picks up writes made through other nodes). `nil` for in-memory metadata. Run by
       # `run_reconcile/3` and applied by `apply_reconcile/2`.
       metadata_refresh: metadata_refresh,
-      # The metadata vnodes this broker has read at least once since boot (see `seen_vnodes/3`). Empty
+      # When this broker last read each metadata vnode, in monotonic ms (see `vnodes_read_at/4`). Empty
       # at boot even when the boot snapshot succeeded: the reconcile that follows `init` fills it, and
       # treating the boot snapshot as authoritative would mean trusting a snapshot taken before the ra
       # clusters were necessarily up. Meaningless without `metadata_refresh` (in-memory metadata is
       # already local truth), which is why `metadata_ready?/2` checks that first.
-      seen_vnodes: MapSet.new(),
+      vnodes_read_at: %{},
       # Sharded control plane only: `%{orchestrator?: (-> boolean), vnodes: [{id, token, nodes}],
       # replicated: ReplicatedDSRSM.t(), formed: MapSet.t() | :unknown, universe: (-> [node] | :unknown),
       # probe: probe | nil, warned: MapSet.t()}`. The reconcile loop uses it to bootstrap missing vnodes
@@ -629,6 +762,9 @@ defmodule Malachi.BrokerServer do
       # Where a consume stream or a `fetch_range` reports the data it moved its reader past (handed to it
       # with each view, see `wake_ranges/2`); nil = nowhere.
       skip_reporter: skip_reporter,
+      # Reads one policy by name, off the loop, for its default TTL, and what those reads learned.
+      policy_reader: policy_reader,
+      ttl_defaults: TtlDefaults.new(),
       # Group commit (NorthGuard fps-store style): when on, produce buffers the batch and defers the
       # client reply until the next flush (~`gc_interval` ms), so many concurrent producers coalesce into
       # one fsync. Gated on rf=1 (the append path does no follower fan-out). `pending_produce` holds the
@@ -655,6 +791,8 @@ defmodule Malachi.BrokerServer do
       # segment and primary each was opened on. A stream whose range moves on is sent `{:stream_moved, ...}`
       # and dropped (`sweep_streams/1`).
       streams: %{},
+      # What the last `metadata_changes/3` answered from, as {version, vnodes}: the next is told what changed since.
+      metadata_answered: nil,
       # Open consume streams and waiting `fetch_range` calls, by range (`ConsumeIndex`).
       consume: ConsumeIndex.new(),
       # The view of each range whose readers were woken, built once per view epoch
@@ -673,7 +811,10 @@ defmodule Malachi.BrokerServer do
       unexpected_shapes: MapSet.new()
     }
 
-    # Refresh the placement inputs (live broker set and their attributes) from the given sources.
+    # Refresh the placement inputs (live broker set and their attributes) from the given sources: once now, before
+    # any produce can open a segment, and then periodically. Until the first refresh the broker places on every
+    # configured node, as a broker that serves, a joiner still waiting at the serving gate included.
+    state = refresh_placement(state)
     if live_brokers || broker_attributes, do: schedule_refresh(state)
 
     # A replicated control plane reconciles right after boot (bootstrap missing vnodes if leader; seed
@@ -696,14 +837,23 @@ defmodule Malachi.BrokerServer do
     {:reply, reply, %{state | broker: broker}}
   end
 
+  def handle_call({:bind_topic_policy, topic, policy_name, expected}, _from, state) do
+    {broker, reply} = Broker.bind_topic_policy(state.broker, topic, policy_name, expected)
+    {:reply, reply, %{state | broker: broker}}
+  end
+
   def handle_call({:set_topic_hold, topic, request}, _from, state) do
     {broker, reply} = Broker.set_topic_hold(state.broker, topic, request)
     {:reply, reply, %{state | broker: broker}}
   end
 
-  def handle_call({:delete_topic, topic}, _from, state) do
-    {broker, reply} = Broker.delete_topic(state.broker, topic)
-    {:reply, reply, %{state | broker: broker}}
+  def handle_call({:delete_topic, topic, root_seq, deadline}, _from, state) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      {:reply, {:error, :timeout}, state}
+    else
+      {broker, reply} = Broker.delete_topic(state.broker, topic, root_seq)
+      {:reply, reply, %{state | broker: broker}}
+    end
   end
 
   def handle_call({:legal_hold, topic}, _from, state) do
@@ -739,6 +889,25 @@ defmodule Malachi.BrokerServer do
       {:reply, {:error, :metadata_unavailable}, state}
     end
   end
+
+  def handle_call({:unknown_groups, topic, groups}, _from, state) do
+    if topic_metadata_ready?(state, topic) do
+      {:reply, {:ok, Broker.unknown_groups(state.broker, topic, groups)}, state}
+    else
+      {:reply, {:error, :metadata_unavailable}, state}
+    end
+  end
+
+  def handle_call({:backlog_views, groups_by_policy}, _from, state) do
+    views =
+      for view <- Broker.backlog_views(state.broker, groups_by_policy),
+          age_ms = topic_metadata_age(state, view.topic),
+          do: Map.put(view, :age_ms, age_ms)
+
+    {:reply, views, state}
+  end
+
+  def handle_call(:range_ends, _from, state), do: {:reply, Broker.range_ends(state.broker, &local_ref?/1), state}
 
   def handle_call({:topics_bound_to, name}, _from, state) do
     {:reply, Broker.topics_bound_to(state.broker, name), state}
@@ -803,12 +972,11 @@ defmodule Malachi.BrokerServer do
   # An append on a producer stream: the produce of one range, refused whole when a key falls outside it or
   # when a segment it would be planned into is led by another node (`lead_append/3`), answered with the
   # produce's own reply and how much of its window the range's load leaves.
-  def handle_call({:stream_produce, range_id, records, ctx}, from, state) do
-    {topic, _seq} = range_id
-
-    with {:keys, true} <- {:keys, Broker.keys_in_range?(state.broker, range_id, records)},
+  def handle_call({:stream_produce, {topic, _seq} = range_id, records, ctx} = request, from, state) do
+    with {:ok, records, state} <- stamp(state, topic, records, {request, from}),
+         {:keys, true} <- {:keys, Broker.keys_in_range?(state.broker, range_id, records)},
          {:ok, state} <- lead_append(state, topic, records) do
-      case handle_call({:produce, topic, records, ctx}, {:stream, from, range_id}, state) do
+      case do_produce({:stream, from, range_id}, topic, records, ctx, state) do
         {:reply, reply, state} ->
           reply_produce({:stream, from, range_id}, reply, state)
           {:noreply, state}
@@ -817,29 +985,17 @@ defmodule Malachi.BrokerServer do
           noreply
       end
     else
+      {:wait, state} -> {:noreply, state}
       {:keys, false} -> {:reply, {{:error, :key_outside_range}, stream_load(state, range_id)}, state}
       {:error, reason, state} -> {:reply, {{:error, reason}, stream_load(state, range_id)}, state}
     end
   end
 
-  def handle_call({:produce, topic, records, ctx}, from, state) do
-    # Attach the caller's context so the broker span is a child of the caller's (for a stream append, the
-    # `malachi.produce` span `Malachi.ProducerStreams` opened), and the downstream replication span
-    # (started inside Broker.produce) is a grandchild. Detach after.
-    token = Ctx.attach(ctx)
-
-    try do
-      Tracer.with_span "malachi.broker.produce" do
-        Tracer.set_attributes(%{"malachi.topic" => topic, "malachi.records" => length(records)})
-
-        if state.group_commit do
-          produce_grouped(from, topic, records, state)
-        else
-          produce_async(from, topic, records, state)
-        end
-      end
-    after
-      Ctx.detach(token)
+  def handle_call({:produce, topic, records, ctx} = request, from, state) do
+    case stamp(state, topic, records, {request, from}) do
+      {:ok, records, state} -> do_produce(from, topic, records, ctx, state)
+      {:wait, state} -> {:noreply, state}
+      {:error, reason, state} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -847,17 +1003,24 @@ defmodule Malachi.BrokerServer do
     {:reply, all_vnodes_seen?(state), state}
   end
 
+  def handle_call(:standing, _from, %{broker: broker} = state) do
+    {:reply,
+     %{metadata: metadata_standing(state), below_replica_floor: Broker.below_replica_floor?(broker, broker.brokers)},
+     state}
+  end
+
   def handle_call({:read, range_id, offset, max_records}, _from, state) do
     {:reply, Broker.read(state.broker, range_id, offset, max_records, &read_replica/4), state}
   end
 
-  def handle_call({:read_consume, range_id, cursor, max_records}, _from, state) do
-    {:reply, Broker.read_consume(state.broker, range_id, cursor, max_records, &read_replica/4), state}
+  def handle_call({:scan_view, topic}, _from, state) do
+    if topic_metadata_ready?(state, topic),
+      do: {:reply, Broker.scan_view(state.broker, topic), state},
+      else: {:reply, {:error, :metadata_unavailable}, state}
   end
 
-  def handle_call({:stream_history, range_id, cursor, max_records}, _from, state) do
-    reply = Broker.stream_history(state.broker, range_id, cursor, max_records, &read_replica/4)
-    {:reply, reply, state}
+  def handle_call({:read_consume, range_id, cursor, max_records}, _from, state) do
+    {:reply, Broker.read_consume(state.broker, range_id, cursor, max_records, &read_replica/4), state}
   end
 
   def handle_call(:sync, _from, state) do
@@ -903,20 +1066,37 @@ defmodule Malachi.BrokerServer do
     {:reply, Broker.metadata(state.broker), state}
   end
 
+  def handle_call({:segments_named, ids}, _from, state) do
+    {:reply, Broker.segments_named(state.broker, ids), state}
+  end
+
+  def handle_call({:metadata_changes, since}, _from, state) do
+    vnodes = Broker.vnodes(state.broker)
+
+    case state.metadata_answered do
+      {^since, answered} ->
+        changes = DSRSM.changes(answered, vnodes)
+        version = if changes, do: make_ref(), else: since
+        {:reply, {version, {:from_last, changes}}, %{state | metadata_answered: {version, vnodes}}}
+
+      _another_or_none ->
+        version = make_ref()
+
+        {:reply, {version, {:from_nothing, DSRSM.changes(%{}, vnodes)}},
+         %{state | metadata_answered: {version, vnodes}}}
+    end
+  end
+
+  def handle_call(:failure_domains, _from, state) do
+    {:reply, Broker.failure_domains(state.broker), state}
+  end
+
   def handle_call(:replication_ref, _from, state) do
     {:reply, state.replication, state}
   end
 
   def handle_call(:topics_overview, _from, state) do
-    metadata = Broker.metadata(state.broker)
-    violations = Broker.domain_violations(state.broker, metadata)
-
-    overview =
-      metadata
-      |> Metadata.overview()
-      |> Enum.map(fn topic -> Map.put(topic, :domain_violations, Map.get(violations, topic.name, 0)) end)
-
-    {:reply, overview, state}
+    {:reply, state.broker |> Broker.metadata() |> Metadata.overview(), state}
   end
 
   def handle_call({:apply_heal, commands}, _from, state) do
@@ -924,8 +1104,8 @@ defmodule Malachi.BrokerServer do
     {:reply, reply, sweep_streams(%{state | broker: broker})}
   end
 
-  def handle_call({:delete_segment, segment_id}, _from, state) do
-    {broker, reply} = Broker.delete_segment(state.broker, segment_id)
+  def handle_call({:delete_segment, segment_id, cause}, _from, state) do
+    {broker, reply} = Broker.delete_segment(state.broker, segment_id, cause)
     {:reply, reply, %{state | broker: broker}}
   end
 
@@ -1087,11 +1267,11 @@ defmodule Malachi.BrokerServer do
 
   # The task answered. Apply it only if the ring it read is still the current one: an `:adopt_topology`
   # that landed while it ran bumped the generation, and installing what it read would revert the split.
-  def handle_info({ref, {:reconciled, generation, {warned, result}}}, %{reconcile_task: %{ref: ref}} = state) do
+  def handle_info({ref, {:reconciled, generation, {warned, read_at, result}}}, %{reconcile_task: %{ref: ref}} = state) do
     state = finish_reconcile_task(state)
 
     if generation == state.reconcile_generation,
-      do: {:noreply, state |> put_warned(warned) |> apply_reconcile(result)},
+      do: {:noreply, state |> put_warned(warned) |> apply_reconcile(result, read_at)},
       else: {:noreply, state}
   end
 
@@ -1136,6 +1316,21 @@ defmodule Malachi.BrokerServer do
 
   # --- end of the reconcile task's replies ---
 
+  # A read of a policy's default TTL ended (`read_ttl_default/2`): with its value, with the store's error, or
+  # with the task gone. The last two are the same to the produces that waited for it.
+  def handle_info({ref, answer}, %{ttl_defaults: %{reading: reading}} = state) when is_map_key(reading, ref) do
+    Process.demonitor(ref, [:flush])
+
+    case answer do
+      {:ttl_default, ttl} -> {:noreply, finish_ttl_read(state, ref, {:ok, ttl})}
+      _error -> {:noreply, finish_ttl_read(state, ref, :error)}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{ttl_defaults: %{reading: reading}} = state)
+      when is_map_key(reading, ref),
+      do: {:noreply, finish_ttl_read(state, ref, :error)}
+
   # A producer or consume stream's connection went away: drop the stream.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{streams: streams} = state)
       when is_map_key(streams, ref) do
@@ -1161,13 +1356,8 @@ defmodule Malachi.BrokerServer do
   end
 
   def handle_info(:refresh_brokers, state) do
-    broker =
-      state.broker
-      |> refresh_broker_set(state.live_brokers)
-      |> refresh_broker_attributes(state.broker_attributes)
-
     schedule_refresh(state)
-    {:noreply, %{state | broker: broker}}
+    {:noreply, refresh_placement(state)}
   end
 
   # Also where a roll whose fence went unanswered is sent again: a range that stops producing would
@@ -1217,7 +1407,8 @@ defmodule Malachi.BrokerServer do
           end
         catch
           :exit, reason ->
-            Logger.warning(I18n.t(:group_flush_failed, pipeline: inspect(pipeline), reason: inspect(reason)))
+            reason = inspect(CrashReport.reason(reason))
+            Logger.warning(I18n.t(:group_flush_failed, pipeline: inspect(pipeline), reason: reason))
             false
         end
       end)
@@ -1255,6 +1446,9 @@ defmodule Malachi.BrokerServer do
     if state.replication && Process.alive?(state.replication), do: GenServer.stop(state.replication)
     :ok
   end
+
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status)
 
   # --- internals ---
 
@@ -1932,10 +2126,12 @@ defmodule Malachi.BrokerServer do
 
   # The remote half of a reconcile, and the ONLY half that may run off this server's loop. It takes and
   # returns plain data: handing it `state.broker` and applying what it gave back would discard every
-  # produce, seal and fence the loop handled while it ran.
+  # produce, seal and fence the loop handled while it ran. The time is from before the read, so a view is
+  # never taken for younger than it is.
   defp run_reconcile(bootstrap, metadata_refresh, read_timeout) do
     warned = bootstrap_missing_vnodes(bootstrap, read_timeout)
-    {warned, metadata_refresh.()}
+    read_at = now_ms()
+    {warned, read_at, metadata_refresh.()}
   end
 
   # What a pass logged, kept on the bootstrap so the next pass logs only what changed. Kept as it was
@@ -2009,7 +2205,7 @@ defmodule Malachi.BrokerServer do
   defp reconcile_synchronously(%{metadata_refresh: nil} = state), do: state
 
   defp reconcile_synchronously(state) do
-    {warned, result} = run_reconcile(state.bootstrap, state.metadata_refresh, state.reconcile_read_timeout)
+    {warned, read_at, result} = run_reconcile(state.bootstrap, state.metadata_refresh, state.reconcile_read_timeout)
 
     # A task already in flight read the control plane BEFORE this pass did, so its result would install
     # that older read over the one this pass is about to install. The journal cannot repair it either:
@@ -2019,12 +2215,12 @@ defmodule Malachi.BrokerServer do
     state
     |> Map.update!(:reconcile_generation, &(&1 + 1))
     |> put_warned(warned)
-    |> apply_reconcile(result)
+    |> apply_reconcile(result, read_at)
   end
 
   # The local half: pure with respect to the network, and applied to the CURRENT broker, whichever pass
   # produced the data.
-  defp apply_reconcile(state, result) do
+  defp apply_reconcile(state, result, read_at) do
     case result do
       nil ->
         # The single ra cluster answered nothing this tick, so the cache keeps the view it holds. The
@@ -2057,7 +2253,7 @@ defmodule Malachi.BrokerServer do
         sweep_streams(%{
           state
           | broker: broker,
-            seen_vnodes: seen_vnodes(state, dsrsm, unreachable)
+            vnodes_read_at: vnodes_read_at(state, dsrsm, unreachable, read_at)
         })
         |> wake_all_ranges()
     end
@@ -2071,10 +2267,11 @@ defmodule Malachi.BrokerServer do
 
   # The vnodes this broker has read at least once since boot. A vnode that has never answered has no
   # view to fall back on, so its topics cannot be served at all, and that is the difference between a
-  # cache that is stale and one that is blank. Monotone: once seen, a later outage does not unsee it.
-  defp seen_vnodes(state, dsrsm, unreachable) do
+  # cache that is stale and one that is blank. Monotone: once seen, a later outage does not unsee it, and
+  # leaves the time of the last read that answered (`topic_metadata_age/2`).
+  defp vnodes_read_at(state, dsrsm, unreachable, read_at) do
     read = DSRSM.vnode_ids(dsrsm) -- unreachable
-    MapSet.union(state.seen_vnodes, MapSet.new(read))
+    Map.merge(state.vnodes_read_at, Map.new(read, &{&1, read_at}))
   end
 
   # Bootstrap step: only the leader acts, and only on vnodes whose cluster is not yet ready, and of those
@@ -2187,6 +2384,16 @@ defmodule Malachi.BrokerServer do
   # alive, and letting that exit take this broker down would cost every client its connection over a
   # refresh that can simply wait for the next tick. A single node runs that server too (it is a
   # one-member cluster), so this is the path every deployment takes.
+  # The live broker set and their attributes, from their sources (a source that is nil is not refreshed).
+  defp refresh_placement(state) do
+    broker =
+      state.broker
+      |> refresh_broker_set(state.live_brokers)
+      |> refresh_broker_attributes(state.broker_attributes)
+
+    %{state | broker: broker}
+  end
+
   defp refresh_broker_set(broker, nil), do: broker
 
   defp refresh_broker_set(broker, live_brokers) do
@@ -2252,7 +2459,19 @@ defmodule Malachi.BrokerServer do
   defp all_vnodes_seen?(%{metadata_refresh: nil}), do: true
 
   defp all_vnodes_seen?(state) do
-    state.broker.dsrsm |> DSRSM.vnode_ids() |> Enum.all?(&MapSet.member?(state.seen_vnodes, &1))
+    state.broker.dsrsm |> DSRSM.vnode_ids() |> Enum.all?(&is_map_key(state.vnodes_read_at, &1))
+  end
+
+  defp metadata_standing(%{metadata_refresh: nil}), do: :local
+
+  defp metadata_standing(state) do
+    if all_vnodes_seen?(state) do
+      vnodes = DSRSM.vnode_ids(state.broker.dsrsm)
+      now = now_ms()
+      {:read, vnodes |> Enum.map(&max(0, now - Map.fetch!(state.vnodes_read_at, &1))) |> Enum.max(fn -> 0 end)}
+    else
+      :unread
+    end
   end
 
   # Whether this broker holds a view of `topic`'s metadata that it is entitled to answer from. Without a
@@ -2264,9 +2483,113 @@ defmodule Malachi.BrokerServer do
 
   defp topic_metadata_ready?(state, topic) do
     case DSRSM.vnode_for(state.broker.dsrsm, topic) do
-      {:ok, vnode_id} -> MapSet.member?(state.seen_vnodes, vnode_id)
+      {:ok, vnode_id} -> is_map_key(state.vnodes_read_at, vnode_id)
       # An empty ring routes nowhere; there is no vnode to have heard from, so nothing to gate on.
       {:error, :empty} -> true
+    end
+  end
+
+  # How long ago this broker last read `topic`'s vnode, in ms, and `nil` while it never has: the gate of
+  # `topic_metadata_ready?/2`, with the age. Without a metadata authority the local copy is never old.
+  defp topic_metadata_age(%{metadata_refresh: nil}, _topic), do: 0
+
+  defp topic_metadata_age(state, topic) do
+    with {:ok, vnode_id} <- DSRSM.vnode_for(state.broker.dsrsm, topic),
+         {:ok, read_at} <- Map.fetch(state.vnodes_read_at, vnode_id) do
+      max(0, now_ms() - read_at)
+    else
+      _never_read -> nil
+    end
+  end
+
+  # The one place a record gets its expiry (`Malachi.Log.Expiry`), before anything is measured, planned or parked:
+  # what a fence or a roll holds back and plans again is the stamped record, so waiting never lengthens a life.
+  # `request` waits here when the topic's policy has to be read first (`Malachi.BrokerServer.TtlDefaults`).
+  defp stamp(state, topic, records, request) do
+    case ttl_default(state, topic, request) do
+      {{:ok, default}, state} ->
+        case Expiry.stamp(records, default, state.broker.clock.()) do
+          {:ok, records} -> {:ok, records, state}
+          {:error, reason} -> {:error, reason, state}
+        end
+
+      {:wait, state} ->
+        {:wait, state}
+    end
+  end
+
+  defp ttl_default(state, topic, request) do
+    case Broker.topic_policy_name(state.broker, topic) do
+      {:ok, name} when is_binary(name) ->
+        {verdict, due} = TtlDefaults.lookup(state.ttl_defaults, name, now_ms())
+        state = if due == :read, do: read_ttl_default(state, name), else: state
+
+        if verdict == :wait,
+          do: {:wait, %{state | ttl_defaults: TtlDefaults.wait(state.ttl_defaults, name, request)}},
+          else: {verdict, state}
+
+      # a topic that does not exist is refused by the produce itself
+      _no_policy_or_topic ->
+        {{:ok, nil}, state}
+    end
+  end
+
+  defp read_ttl_default(state, name) do
+    reader = state.policy_reader
+
+    task =
+      Task.Supervisor.async_nolink(Malachi.TaskSupervisor, fn ->
+        with {:ok, policy} <- reader.(name),
+             do: {:ttl_default, policy |> Policy.effective_policy_only(:default_ttl_ms) |> elem(0)}
+      end)
+
+    %{state | ttl_defaults: TtlDefaults.reading(state.ttl_defaults, task.ref, name)}
+  end
+
+  defp finish_ttl_read(state, ref, answer) do
+    {verdict, waiting, defaults} = TtlDefaults.finish(state.ttl_defaults, ref, answer, now_ms())
+    Enum.reduce(waiting, %{state | ttl_defaults: defaults}, &resume_produce(&2, verdict, &1))
+  end
+
+  defp resume_produce(state, :run, {request, from}) do
+    case handle_call(request, from, state) do
+      {:reply, reply, state} ->
+        GenServer.reply(from, reply)
+        state
+
+      {:noreply, state} ->
+        state
+    end
+  end
+
+  defp resume_produce(state, :refuse, {{:stream_produce, range_id, _records, _ctx}, from}) do
+    reply_produce({:stream, from, range_id}, {:error, :policy_unavailable}, state)
+    state
+  end
+
+  defp resume_produce(state, :refuse, {{:produce, _topic, _records, _ctx}, from}) do
+    reply_produce(from, {:error, :policy_unavailable}, state)
+    state
+  end
+
+  defp do_produce(from, topic, records, ctx, state) do
+    # Attach the caller's context so the broker span is a child of the caller's (for a stream append, the
+    # `malachi.produce` span `Malachi.ProducerStreams` opened), and the downstream replication span
+    # (started inside Broker.produce) is a grandchild. Detach after.
+    token = Ctx.attach(ctx)
+
+    try do
+      Tracer.with_span "malachi.broker.produce" do
+        Tracer.set_attributes(%{"malachi.topic" => topic, "malachi.records" => length(records)})
+
+        if state.group_commit do
+          produce_grouped(from, topic, records, state)
+        else
+          produce_async(from, topic, records, state)
+        end
+      end
+    after
+      Ctx.detach(token)
     end
   end
 
@@ -2567,15 +2890,10 @@ defmodule Malachi.BrokerServer do
   defp with_metadata_authority(opts, nil, _nodes, _no_vnodes, _orchestrator?, _read_timeout), do: {opts, nil, nil}
 
   defp with_metadata_authority(opts, cluster_name, nodes, _no_vnodes, _orchestrator?, read_timeout) do
-    {:ok, server_id} = MetadataServer.start(cluster_name, nodes)
+    {server_id, seed} = boot_metadata(cluster_name, nodes)
     # Consumer-group coordination follows this group's leader, so members connected to any node reach one
     # coordinator rather than each node's own.
     CoordinatorRouter.put_leader(server_id)
-    # Left at ra's default on purpose, unlike every read the reconcile makes. This one is matched on
-    # `{:ok, _}`, so bounding it would turn a control plane that is merely slow to elect at boot into a
-    # broker that refuses to start. The single cluster is also all or nothing: there is no partial view
-    # to fall back on here, which is exactly what makes waiting the right answer.
-    {:ok, seed} = MetadataServer.query(server_id, &Function.identity/1)
 
     new_opts =
       opts
@@ -2583,6 +2901,41 @@ defmodule Malachi.BrokerServer do
       |> Keyword.put(:command_fun, raft_command_fun(server_id))
 
     {new_opts, single_cluster_refresh(server_id, read_timeout), nil}
+  end
+
+  # The member of the unsharded metadata this broker goes through, and the state it starts from. Its membership is
+  # the configured nodes: a node that never ran it asks them before it forms it, and again while the member is
+  # awaited, as at a first formation whose nodes start together. A group without a leader is waited for too (one
+  # being elected, or one `Malachi.Cluster.GroupRecovery` has yet to complete): the single cluster is all or
+  # nothing, with no partial view to start on. One deadline, the ring's, covers the start and the read. Past it
+  # the broker stops saying what it waited for: exiting in `init/1` answers `{:error, reason}` to its starter.
+  defp boot_metadata(cluster_name, nodes) do
+    timeout_ms = Application.get_env(:malachi, :log_ring_boot_timeout_ms, 60_000)
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    attempt = fn ->
+      left = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      with {:ok, server_id} <- MetadataServer.start_awaited(cluster_name, nodes, timeout_ms: left),
+           {:ok, seed} <- MetadataServer.query(server_id, &Function.identity/1) do
+        {:ok, {server_id, seed}}
+      else
+        {:awaiting, _member} = awaiting -> {:error, awaiting}
+        {:error, _reason} = error -> error
+      end
+    end
+
+    case RingBoot.read_until(attempt, timeout_ms: timeout_ms) do
+      {:ok, server_and_seed} ->
+        server_and_seed
+
+      {:error, reason} ->
+        Logger.error(
+          I18n.t(:boot_metadata_unavailable, store: inspect(cluster_name), timeout: timeout_ms, reason: inspect(reason))
+        )
+
+        exit({:metadata_unavailable, reason})
+    end
   end
 
   # Builds the sharded control plane's ReplicatedDSRSM as routing-only: every vnode keeps its seed and is
@@ -2722,6 +3075,9 @@ defmodule Malachi.BrokerServer do
       DSRSM.update_vnode(dsrsm, topic, &ReplicatedMetadata.apply_command(server_id, &1, command))
     end
   end
+
+  # The format the next segment is opened in: batch frames once the cluster flag is on and while it is not paused.
+  defp flagged_segment_format, do: if(ClusterFlagsCache.active?(:batch_format), do: :batch, else: :record)
 
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)

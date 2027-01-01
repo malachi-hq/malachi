@@ -176,6 +176,7 @@ defmodule Malachi.UI.Tokens do
     "motion-instant" => %{type: :duration, light: "0ms", dark: "0ms"},
     "motion-fast" => %{type: :duration, light: "100ms", dark: "100ms"},
     "motion-base" => %{type: :duration, light: "150ms", dark: "150ms"},
+    "motion-pulse" => %{type: :duration, light: "2000ms", dark: "2000ms"},
     "ease-standard" => %{type: :cubic_bezier, light: "cubic-bezier(0.2, 0, 0, 1)", dark: "cubic-bezier(0.2, 0, 0, 1)"}
   }
 
@@ -313,6 +314,7 @@ defmodule Malachi.UI.Tokens do
     "motion-instant",
     "motion-fast",
     "motion-base",
+    "motion-pulse",
     "ease-standard"
   ]
 

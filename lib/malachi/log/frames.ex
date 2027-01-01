@@ -10,14 +10,16 @@ defmodule Malachi.Log.Frames do
   walks a directory, the scrub or the chaos checker, reads each file correctly without being told.
 
   Every scan works on a frame's summary: where it starts in the offsets, how many records it holds, what
-  they weigh in the record frame (the logical size every replica comparison uses), and the CRC of its
-  logical content with the length it covers. The CRCs chain with `:erlang.crc32_combine/3` into the segment's
+  they weigh in the record frame (the logical size every replica comparison uses), the CRC of its
+  logical content with the length it covers, and what its records say about expiry
+  (`t:Malachi.Log.Expiry.tally/0`), for which a frame is read only when it can hold a stamp. The CRCs chain with `:erlang.crc32_combine/3` into the segment's
   logical hash, without inflating a batch or decoding a record: for a record segment the logical content is
   the record payloads, for a batch segment the inflated entries.
   """
 
   alias Malachi.BatchCodec
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
 
   @record_magic 0x4D51
@@ -36,8 +38,17 @@ defmodule Malachi.Log.Frames do
           count: pos_integer(),
           logical_bytes: non_neg_integer(),
           crc: non_neg_integer(),
-          crc_size: non_neg_integer()
+          crc_size: non_neg_integer(),
+          expiry: Expiry.tally()
         }
+
+  @typedoc """
+  How a summary learns what a frame's records say about expiry: `:read` looks at the frame; `:unstamped` is for a
+  caller that searched the bytes the frame is in and did not find a stamp's name
+  (`Malachi.Log.Expiry.maybe_stamped?/1`), so that only a compressed batch is still looked at; `:skip` is for one that
+  does not keep it, and answers `:unknown`. Reading can cost inflating a batch.
+  """
+  @type expiry_scan :: :read | :unstamped | :skip
 
   @doc "The formats, the default first."
   @spec formats() :: [format()]
@@ -52,20 +63,37 @@ defmodule Malachi.Log.Frames do
   @doc """
   The summary of the frame at the front of `binary`, checked against its CRC, or where the scan stops:
   `:incomplete`, `:blank` or `{:error, reason}` (see `Malachi.Log.Record` and `Malachi.Log.BatchFrame`).
+
+  `expiry` says whether to read what the records say about expiry (`t:expiry_scan/0`).
   """
-  @spec summarize_one(format() | nil, binary()) ::
+  @spec summarize_one(format() | nil, binary(), expiry_scan()) ::
           {:ok, summary(), pos_integer(), binary()} | :incomplete | :blank | {:error, term()}
+  def summarize_one(format, binary, expiry \\ :read)
+
   # A file with no format holds no frame (`Malachi.Storage.ElixirStore` leaves it undecided): either format reads
   # its zeros as blank and any written byte without a magic as damage, so it is read as the record format reads it.
-  def summarize_one(nil, binary), do: summarize_one(:record, binary)
-  def summarize_one(:record, binary), do: Record.summarize_one(binary)
+  def summarize_one(nil, binary, expiry), do: summarize_one(:record, binary, expiry)
+  def summarize_one(:record, binary, expiry), do: Record.summarize_one(binary, expiry)
 
-  def summarize_one(:batch, binary) do
+  def summarize_one(:batch, binary, expiry) do
     case BatchFrame.split(binary) do
-      {:ok, header, size, rest} -> {:ok, batch_summary(header), size, rest}
+      {:ok, header, size, rest} -> {:ok, batch_summary(header, expiry), size, rest}
       other -> other
     end
   end
+
+  @doc """
+  Where the whole frame at the front of `binary` starts in the offsets and how many records it says it holds, read off
+  its header: its CRC is NOT checked, so this is for a caller that hands the frame to one that does. Anything but a
+  whole frame answers as `summarize_one/3` does.
+  """
+  @spec peek_one(format() | nil, binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: pos_integer()}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, term()}
+  def peek_one(:batch, binary), do: BatchFrame.peek_one(binary)
+  def peek_one(_record_or_none, binary), do: Record.peek_one(binary)
 
   @doc """
   Every record of every complete, valid frame at the front of `binary`, with its offset, and how many bytes
@@ -141,13 +169,19 @@ defmodule Malachi.Log.Frames do
   @spec empty_hash() :: non_neg_integer()
   def empty_hash, do: :erlang.crc32(<<>>)
 
-  defp batch_summary(header) do
+  # A compressed payload does not show the stamp's name, whatever a search of the file's bytes said.
+  defp scan_expiry(:skip, _header), do: :unknown
+  defp scan_expiry(:unstamped, %{codec: :none}), do: Expiry.empty()
+  defp scan_expiry(_read, header), do: BatchFrame.expiry(header)
+
+  defp batch_summary(header, expiry) do
     %{
       base_offset: header.base_offset,
       count: header.count,
       logical_bytes: header.logical_bytes,
       crc: header.entries_crc,
-      crc_size: header.inflated_size
+      crc_size: header.inflated_size,
+      expiry: scan_expiry(expiry, header)
     }
   end
 

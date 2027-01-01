@@ -38,12 +38,11 @@ config :malachi,
 
 config :malachi,
   # Every listener binds a port the operating system picks, so two `mix test` runs on one host (two
-  # worktrees) never fight for 4040/4041/4042. Tests ask the listener which port it got
-  # (`Malachi.TCPAcceptorPool.port/0`, `Malachi.Dashboard.port/0`, `Malachi.Console.Endpoint.port/0`),
+  # worktrees) never fight for 4040/4041. Tests ask the listener which port it got
+  # (`Malachi.TCPAcceptorPool.port/0`, `Malachi.Console.Endpoint.port/0`),
   # never the config, which stays 0.
   tcp_port: 0,
   dashboard_port: 0,
-  console_port: 0,
   # The application's console serves no bundle in tests, whatever a developer built into
   # priv/static/console: tests that need one build a fixture and start an endpoint over it.
   console_static_dir: "/nonexistent/malachi-console-bundle",
@@ -56,7 +55,7 @@ config :malachi,
   tls_versions: [:"tlsv1.3", :"tlsv1.2"],
   tls_verify: "verify_none",
   tls_fail_if_no_peer_cert: false,
-  hsts_include_subdomains: true,
+  hsts_include_subdomains: false,
   # Enable dashboard authentication for security tests
   dashboard_auth_enabled: true,
   # Enable rate limiting for security tests
@@ -65,6 +64,8 @@ config :malachi,
   connection_limit_enabled: true,
   # Longer snapshot interval to avoid crashes during test setup
   metrics_snapshot_interval_ms: 60_000,
+  # Tests open sessions for names that are no user's, so a test that wants the sweep asks for it
+  removed_users_sweep_ms: :infinity,
   # Very permissive rate limits for testing (integration tests make many connections)
   auth_rate_limit: 10_000,
   auth_rate_window_ms: 1_000,

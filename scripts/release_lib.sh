@@ -66,9 +66,10 @@ pr_number() {
   fi
 }
 
-# has_label <labels> <name>: whether one line of <labels> is exactly <name>.
+# has_label <labels> <name>: whether one line of <labels> is exactly <name>. Not a pipe: grep -q leaves at the
+# first match, and under pipefail a writer that was still at it would turn a label that is there into a failure.
 has_label() {
-  printf '%s\n' "$1" | grep -qxF -- "$2"
+  grep -qxF -- "$2" <<< "$1"
 }
 
 # bump_for <subject> <labels>: major, minor, patch, none or unknown, from the table above.

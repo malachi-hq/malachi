@@ -15,7 +15,20 @@ defmodule Malachi.Cluster.VnodeMember do
   alias Malachi.Cluster.RaResume
 
   @system :default
-  @machine {:module, MetadataMachine, %{}}
+  # The machines a member may be started with, by the remote entry that takes one
+  # (`start_local_member/8`): the control plane's own stores. A guard against a bug that would start a
+  # store over another store's machine, not a security boundary (any node in the distribution can already
+  # run code here).
+  @control_plane_machines [
+    MetadataMachine,
+    Malachi.Auth.UserMachine,
+    Malachi.Auth.LockoutMachine,
+    Malachi.Auth.AclMachine,
+    Malachi.Cluster.PolicyMachine,
+    Malachi.Cluster.ClusterFlagsMachine,
+    Malachi.Cluster.RingMachine,
+    Malachi.Cluster.LeaseMachine
+  ]
   @start_timeout_ms 10_000
   # ra's own default for a membership request, and how long a change refused while an earlier one
   # settles is retried
@@ -46,7 +59,8 @@ defmodule Malachi.Cluster.VnodeMember do
           | {:error, term()}
 
   @typedoc "What `start_local_member/7` is asked to do: see its doc."
-  @type start_mode :: :resume_only | :resume_or_create | :replace_uncounted | :stop_uncounted | :delete_uncounted
+  @type start_mode ::
+          :resume_only | :resume_or_create | :create_voter | :replace_uncounted | :stop_uncounted | :delete_uncounted
 
   @typedoc """
   How long a step may still act under the lease its run started with: `{:ok, remaining_ms}`, or
@@ -274,7 +288,11 @@ defmodule Malachi.Cluster.VnodeMember do
   Seams, defaulting to live `ra`: `:erpc` (`(node, module, function, args, timeout) -> term`, how
   `start_local_member/7` runs on `new_node`), `:join` (`(server_id, member, timeout) -> ra answer`),
   `:members_info` (as on `member_roles/3`), `:query` (`(server_id, query, timeout) -> ra answer`, the
-  barrier), `:new_uid` (`(-> binary)`), `:poll_ms` (default 100) and `:start_timeout_ms`. `:budget`
+  barrier), `:new_uid` (`(-> binary)`), `:poll_ms` (default 100) and `:start_timeout_ms`. `:machine` (default
+  `Malachi.Cluster.MetadataMachine`, a vnode) is the store's machine module, started on `new_node` through
+  `start_local_member/8` for any other; `:on_foreign` (`:replace` by default) set to `:refuse` leaves alone
+  a server on `new_node` the group does not count that is stopped or believes itself a voter, answering
+  `{:error, {:foreign_member, uid}}`, where `:replace` deletes it (below). `:budget`
   (`t:budget/0`, `no_budget/0` by default) bounds everything; once it has expired nothing more is sent
   and the answer is `{:error, :lease_expired}`. `:roles` skips the first read.
   """
@@ -304,7 +322,9 @@ defmodule Malachi.Cluster.VnodeMember do
       read_opts: Keyword.take(opts, [:members_info]),
       new_uid: Keyword.get(opts, :new_uid, fn -> :ra.new_uid(Atom.to_string(vnode_id)) end),
       poll_ms: Keyword.get(opts, :poll_ms, @change_retry_sleep_ms),
-      start_timeout_ms: Keyword.get(opts, :start_timeout_ms, @start_timeout_ms)
+      start_timeout_ms: Keyword.get(opts, :start_timeout_ms, @start_timeout_ms),
+      machine: Keyword.get(opts, :machine, MetadataMachine),
+      on_foreign: Keyword.get(opts, :on_foreign, :replace)
     }
   end
 
@@ -558,6 +578,9 @@ defmodule Malachi.Cluster.VnodeMember do
   # promotable, otherwise replaced (see `ra_add_member/4`).
   defp adopt(ctx, uid, {:running, :promotable}), do: join_then_await(ctx, uid)
   defp adopt(ctx, _uid, {:running, :unknown}), do: {:error, {:membership_settling, ctx.node}}
+  # A store added with `on_foreign: :refuse`: a server the group does not count that is stopped or believes
+  # itself a voter may hold a history of its own (a cluster formed apart), so it is left as it is.
+  defp adopt(%{on_foreign: :refuse}, old_uid, _stopped_or_counting_itself), do: {:error, {:foreign_member, old_uid}}
   defp adopt(ctx, old_uid, _stopped_or_counting_itself), do: replace_uncounted(ctx, old_uid)
 
   defp replace_uncounted(ctx, old_uid) do
@@ -724,14 +747,20 @@ defmodule Malachi.Cluster.VnodeMember do
   # Runs `start_local_member/7` on `new_node`, bounded by the budget, and checks every uid it answers.
   defp start_local(ctx, mode, expected_uid, new_uid) do
     with {:ok, timeout} <- request_timeout(ctx.budget, ctx.start_timeout_ms) do
-      args = [mode, ctx.server_id, expected_uid, new_uid, ctx.server_ids, timeout]
+      args = [mode, ctx.server_id, expected_uid, new_uid, ctx.server_ids, timeout] ++ machine_arg(ctx.machine)
 
-      # Through `Malachi.Cluster.Rebalance`, the remote entry point a node of an older release also has.
+      # Through `Malachi.Cluster.Rebalance`, the remote entry point a node of an older release also has. A vnode
+      # keeps calling the one without a machine, which every release has; any other store calls the one that
+      # takes it, which an older release lacks, so its node answers `undef` and is never started over the
+      # wrong machine.
       ctx.erpc
       |> safe_erpc(ctx.node, Malachi.Cluster.Rebalance, :start_local_member, args, timeout)
       |> started(ctx)
     end
   end
+
+  defp machine_arg(MetadataMachine), do: []
+  defp machine_arg(machine), do: [machine, []]
 
   defp started({kind, uid} = result, ctx) when kind in [:resumed, :created, :stopped, :deleted],
     do: checked_uid(result, uid, ctx)
@@ -757,6 +786,9 @@ defmodule Malachi.Cluster.VnodeMember do
 
     * `:resume_only`: resumes the registered server; `{:error, :unregistered}` when there is none.
     * `:resume_or_create`: the same, but with none registered, creates it as promotable under `new_uid`.
+    * `:create_voter`: with none registered, creates it as a **voter** under `new_uid`; a registered one is left
+      untouched and answered as `{:other, uid, liveness}`. Only for a group proven never to have accepted a command
+      (`Malachi.Cluster.GroupRecovery`): in any other, an empty voter is what `repair_member/4` avoids.
     * `:replace_uncounted`: deletes the server registered under `expected_uid` (stopping it first when it
       runs, bounded by `timeout`) and creates it as promotable under `new_uid`. One that believes itself
       promotable, or whose role is not known yet, is left untouched. The caller has confirmed, in a
@@ -791,7 +823,39 @@ defmodule Malachi.Cluster.VnodeMember do
           timeout(),
           keyword()
         ) :: start_result()
-  def start_local_member(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, ra \\ []) do
+  def start_local_member(mode, server_id, expected_uid, new_uid, server_ids, timeout, ra \\ []) when is_list(ra),
+    do: start_member(mode, server_id, expected_uid, new_uid, server_ids, timeout, MetadataMachine, ra)
+
+  @doc """
+  `start_local_member/7` for a member of another control-plane store than a vnode, created over `machine`
+  (a module of the control plane's stores, given as a plain atom: anything else answers
+  `{:error, {:machine_not_allowed, machine}}` and starts nothing). The remote entry a store's leader calls
+  when it adds a node (`Malachi.Cluster.ControlPlaneGrowth`). Its arguments are those of
+  `start_local_member/7` with `machine` before the seams.
+  """
+  @spec start_local_member(
+          start_mode(),
+          RaCluster.server_id(),
+          binary() | nil,
+          binary() | nil,
+          [RaCluster.server_id()],
+          timeout(),
+          module(),
+          keyword()
+        ) :: start_result()
+  def start_local_member(mode, server_id, expected_uid, new_uid, server_ids, timeout, machine, ra)
+      when is_atom(machine) and machine in @control_plane_machines,
+      do: start_member(mode, server_id, expected_uid, new_uid, server_ids, timeout, machine, ra)
+
+  def start_local_member(_mode, _server_id, _expected_uid, _new_uid, _server_ids, _timeout, machine, _ra),
+    do: {:error, {:machine_not_allowed, machine}}
+
+  @doc "The control plane's machines `start_local_member/8` accepts."
+  @spec control_plane_machines() :: [module()]
+  def control_plane_machines, do: @control_plane_machines
+
+  defp start_member(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, machine, ra) do
+    ra = Keyword.put(ra, :machine, machine)
     lock = Keyword.get(ra, :lock, &name_lock/2)
 
     case lock.(name, fn -> start_locked(mode, server_id, expected_uid, new_uid, server_ids, timeout, ra) end) do
@@ -801,7 +865,6 @@ defmodule Malachi.Cluster.VnodeMember do
   end
 
   @removal_modes [:stop_uncounted, :delete_uncounted]
-  @uncounted_modes [:replace_uncounted | @removal_modes]
 
   defp start_locked(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, ra) do
     uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
@@ -822,7 +885,7 @@ defmodule Malachi.Cluster.VnodeMember do
       ^expected_uid when mode == :delete_uncounted ->
         delete_stopped(server_id, expected_uid, timeout, ra)
 
-      uid when mode not in @uncounted_modes and (expected_uid == nil or uid == expected_uid) ->
+      uid when mode in [:resume_only, :resume_or_create] and (expected_uid == nil or uid == expected_uid) ->
         resume_registered(server_id, uid, ra)
 
       uid ->
@@ -867,8 +930,10 @@ defmodule Malachi.Cluster.VnodeMember do
 
   defp create_unregistered(:resume_only, _server_id, _new_uid, _server_ids, _ra), do: {:error, :unregistered}
 
-  defp create_unregistered(_mode, server_id, new_uid, server_ids, ra) do
-    case create(server_id, new_uid, server_ids, ra) do
+  defp create_unregistered(mode, server_id, new_uid, server_ids, ra) do
+    membership = if mode == :create_voter, do: :voter, else: :promotable
+
+    case create(server_id, new_uid, server_ids, membership, ra) do
       :ok -> {:created, new_uid}
       {:error, reason} -> if registered_meanwhile?(reason), do: registered_as(server_id, ra), else: {:error, reason}
     end
@@ -879,7 +944,7 @@ defmodule Malachi.Cluster.VnodeMember do
 
     with :replaceable <- replaceable(liveness(server_id, ra)),
          :ok <- force_delete.(@system, server_id, timeout),
-         :ok <- create(server_id, new_uid, server_ids, ra) do
+         :ok <- create(server_id, new_uid, server_ids, :promotable, ra) do
       {:created, new_uid}
     else
       {:keep, running} -> {:other, old_uid, running}
@@ -902,9 +967,10 @@ defmodule Malachi.Cluster.VnodeMember do
     end
   end
 
-  defp create({vnode_id, _node} = server_id, uid, server_ids, ra) do
+  defp create({name, _node} = server_id, uid, server_ids, membership, ra) do
     start_server = Keyword.get(ra, :start_server, &:ra.start_server/5)
-    start_server.(@system, vnode_id, %{id: server_id, uid: uid, membership: :promotable}, @machine, server_ids)
+    machine = {:module, Keyword.get(ra, :machine, MetadataMachine), %{}}
+    start_server.(@system, name, %{id: server_id, uid: uid, membership: membership}, machine, server_ids)
   end
 
   # A start that lost a race with another one for the same name: answer what is registered now.

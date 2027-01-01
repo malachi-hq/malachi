@@ -233,4 +233,22 @@ defmodule Malachi.Cluster.Rebalance do
         ) :: start_result()
   defdelegate start_local_member(mode, server_id, expected_uid, new_uid, server_ids, timeout, ra \\ []),
     to: VnodeMember
+
+  @doc """
+  The entry point other nodes call through `:erpc` to run `Malachi.Cluster.VnodeMember.start_local_member/8`
+  on this node: a member of a control-plane store other than a vnode, created over `machine`. A node of an
+  older release has no such function and answers `undef`, so it is never started over the wrong machine.
+  """
+  @spec start_local_member(
+          VnodeMember.start_mode(),
+          RaCluster.server_id(),
+          binary() | nil,
+          binary() | nil,
+          [RaCluster.server_id()],
+          timeout(),
+          module(),
+          keyword()
+        ) :: start_result()
+  defdelegate start_local_member(mode, server_id, expected_uid, new_uid, server_ids, timeout, machine, ra),
+    to: VnodeMember
 end

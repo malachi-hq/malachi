@@ -7,8 +7,7 @@ name: Release & Publish
 # holds the rule; a release sets the version in mix.exs, commits the bump to main, tags it and builds the image
 # from the tag. The image of main itself is docker-build.yml's, tagged `main` and `sha-<sha>`, never a version.
 #
-# main takes changes only through a reviewed pull request, and the daily OCI run executes whatever main holds, so
-# no workflow token may write to it. The bump is the one exception, and it is pushed with a short-lived token of
+# main takes changes only through a reviewed pull request, so no workflow token may write to it. The bump is the one exception, and it is pushed with a short-lived token of
 # the malachi-release GitHub App, the only actor the branch protection lets skip the pull request. The App's key
 # lives in the `release` environment, whose deployment branches are main alone: a workflow running for a pull
 # request cannot read it. That is why this runs on a push to main and not on the pull request's closed event,
@@ -287,6 +286,85 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run pages.yml --ref main
+
+  # The terminal interface, for hosts that do not run the image: built from the tag, one archive for each architecture.
+  tui:
+    needs: release
+    # Empty when the release job found the commit already released, or skipped it.
+    if: needs.release.outputs.new_version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.release.outputs.new_version }}
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Build, check and pack the binary
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          MALACHI_TUI_VERSION: ${{ needs.release.outputs.new_version }}
+        run: |
+          scripts/tui.sh build "$ARCH-unknown-linux-musl"
+          scripts/tui-static-check.sh "$PLATFORM" "tui/dist/$ARCH-unknown-linux-musl/malachi-tui"
+          scripts/tui-package.sh "$MALACHI_TUI_VERSION" "$ARCH" tui/dist/release
+
+      - name: Hand the archive over
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: malachi-tui-${{ matrix.arch }}
+          path: tui/dist/release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Apart from the build, so that nothing that compiles third party code can write to the repository.
+  tui-assets:
+    needs: [release, tui]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Take the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: malachi-tui-*
+          path: archives
+          merge-multiple: true
+
+      # --clobber, so that running the job again after a failure completes the same release.
+      - name: Attach them to the release, with their digests
+        working-directory: archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.release.outputs.new_version }}
+        run: |
+          sha256sum \
+            "malachi-tui-$VERSION-x86_64-linux-musl.tar.gz" \
+            "malachi-tui-$VERSION-aarch64-linux-musl.tar.gz" > SHA256SUMS
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS ./*.tar.gz
 
   # Opens the release's communication checklist issue (#373), from the template that holds the routine. A job
   # of its own so the release job, which holds the App's key, does not also hold issues: write; and a failure

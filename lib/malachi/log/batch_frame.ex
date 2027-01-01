@@ -55,6 +55,7 @@ defmodule Malachi.Log.BatchFrame do
 
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
 
   @magic 0x4D42
@@ -68,6 +69,9 @@ defmodule Malachi.Log.BatchFrame do
   @max_stored_inflated 268_435_456
   # Where `size` starts in the body: every fixed field before it.
   @size_at 40
+  # The smallest entry a batch holds: flags(1) + an absent key(1) + value_length(4) + timestamp(8) +
+  # header_count(4), with an empty value and no headers.
+  @min_entry_size 18
 
   @typedoc "A frame's header fields, its payload, and where it sits in the offsets."
   @type header :: %{
@@ -95,6 +99,21 @@ defmodule Malachi.Log.BatchFrame do
   @doc "The bytes before the body: magic, base offset, CRC and body length."
   @spec header_size() :: pos_integer()
   def header_size, do: @header_size
+
+  @doc """
+  The smallest batch frame: the header and the fixed body fields, with an empty payload. Every batch frame
+  on disk takes at least this many bytes.
+  """
+  @spec min_frame_size() :: pos_integer()
+  def min_frame_size, do: @header_size + @fixed_body_size
+
+  @doc """
+  The most records one stored batch frame can hold: its entries inflate to at most `max_stored_inflated/0`
+  bytes, and none is smaller than 18. With `min_frame_size/0`, it bounds how many offsets a stretch of
+  unreadable batch bytes can have held.
+  """
+  @spec max_count() :: pos_integer()
+  def max_count, do: div(@max_stored_inflated, @min_entry_size)
 
   @doc "The magic number that opens every batch frame."
   @spec magic() :: non_neg_integer()
@@ -194,6 +213,24 @@ defmodule Malachi.Log.BatchFrame do
   def split(binary, _max_frame) when byte_size(binary) < 2, do: :incomplete
   def split(_binary, _max_frame), do: {:error, :bad_magic}
 
+  @doc "What `Malachi.Log.Frames.peek_one/2` answers of a batch frame: read off its header, the CRC not checked."
+  @spec peek_one(binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: pos_integer()}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, error()}
+  def peek_one(
+        <<@magic::16, base::64, _crc::32, length::32, _version_attributes_codec::32, count::32,
+          _body::binary-size(length - 8), rest::binary>>
+      )
+      when length >= @fixed_body_size and count > 0,
+      do: {:ok, %{base_offset: base, count: count}, @header_size + length, rest}
+
+  # Not a whole frame: what it is instead is told as for any other scan.
+  def peek_one(binary) do
+    with {:ok, header, size, rest} <- split(binary), do: {:ok, Map.take(header, [:base_offset, :count]), size, rest}
+  end
+
   @doc """
   How many bytes the frame starting at `bytes` claims, from its header alone, or `0` when `bytes` does not
   start a believable frame: another magic, a header cut short, or a length past `max_frame`. Recovery uses
@@ -241,6 +278,31 @@ defmodule Malachi.Log.BatchFrame do
   @spec records(header(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error() | :bad_entries}
   def records(header, max_inflated \\ @max_stored_inflated) do
     with {:ok, entries} <- entries(header, max_inflated), do: {:ok, Enum.map(entries, &elem(&1, 0))}
+  end
+
+  @doc """
+  The records of a checked frame from position `skip` on, at most `take` of them, with their offsets
+  (`Malachi.BatchCodec.slice/4`). For a reader that starts, or stops, inside the batch.
+  """
+  @spec slice(header(), non_neg_integer(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error()}
+  def slice(header, skip, take) do
+    with {:ok, entries} <- BatchCodec.slice(header, @max_stored_inflated, skip, take) do
+      {:ok, entries |> Enum.with_index(header.base_offset + skip) |> Enum.map(&(&1 |> with_offset() |> elem(0)))}
+    end
+  end
+
+  @doc """
+  What the records of a checked frame say about expiry (`Malachi.BatchCodec.stored_expiry/5`). A payload that does
+  not read is `:unknown`: its CRC passed, so this is for the readers of its records to report.
+  """
+  @spec expiry(header()) :: Expiry.tally()
+  def expiry(header) do
+    code = BatchCodec.codec_code(header.codec)
+
+    case BatchCodec.stored_expiry(code, header.count, header.inflated_size, header.payload, @max_stored_inflated) do
+      {:ok, tally} -> tally
+      {:error, _reason} -> :unknown
+    end
   end
 
   @doc "The end offset (exclusive) of a checked frame."

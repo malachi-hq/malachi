@@ -48,7 +48,23 @@ defmodule Malachi.Cluster.MachineVersion do
   version 11 is where it introduced the legal hold (`{:set_topic_hold, topic, request}`), and version 12 is
   where `Malachi.Cluster.Policy` introduced the `retention.max_records` field, and version 13 is where
   `Malachi.Metadata` introduced the arc a vnode cedes in a split (`{:cede_arc, arc}` and
-  `{:reclaim_arc, arc}`), so each time the others moved with nothing but that no-op.
+  `{:reclaim_arc, arc}`), and version 14 is where `Malachi.Cluster.Policy` introduced the consumer group
+  fields (`consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
+  `backlog_max_bytes`) and `Malachi.Metadata` the delete that retires a topic's ids (`{:retire_topic, topic}`
+  and `{:raise_floors, range_seq, group_epoch}`), and version 15 is where `Malachi.Metadata` introduced the
+  seal that declares the offsets a single copy lost (`{:seal_segment, id, length, logical, stored, at, lost}`),
+  version 16 is where `Malachi.Auth.UserRegistry` introduced the API tokens
+  (`{:put_api_token, owner, name, hash, ttl_ms}` and `{:revoke_api_token, owner, name}`), version 17 is where
+  the compare-and-set forms of the policy commands and of the binding came in, version 18 is where
+  `Malachi.Metadata` introduced the seal of a blocked segment (`:seal_blocked_segment`) and the registration that
+  names the primary's process (`:register_segment` with an `:opened_by`), and version 19 is where
+  `Malachi.Cluster.ClusterFlags` introduced the pause of a flag (`{:pause_flag, flag, expected}`) and the
+  compare-and-set form of its enable command, and version 20 is where `Malachi.Metadata` introduced the delete
+  that names the topic's root range (`{:retire_topic, topic, root_seq}`), and version 21 is where
+  `Malachi.Cluster.Policy` introduced the `default_ttl_ms` field and `Malachi.Metadata` the seals that record
+  when a segment's messages expire (`{:seal_segment, id, length, logical, stored, at, lost, expiry}` and
+  `:seal_blocked_segment` with an expiry) and the delete of a segment whose messages all have
+  (`{:delete_segment, id, :ttl}`), so each time the others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -63,8 +79,10 @@ defmodule Malachi.Cluster.MachineVersion do
   lack the key, so `Malachi.Cluster.SegmentRoll` treats a missing key as unknown and leaves the segment
   alone rather than raising or rolling it. The same holds for a topic export that carries the field
   (`:insert_topic`): a destination on older code stores a key it never reads, so the export format does
-  not move for it. A field an older member would act on, or one carried in the command, still takes a
-  new shape at a new version.
+  not move for it. A consumer group's times (`Malachi.Metadata.group_active_at/3`) are filled the same way,
+  by its opening and its commits, and so is where it stood in a range that has split or merged since
+  (`Malachi.Metadata.last_positions/3`); an older member carries them along untouched. A field an older
+  member would act on, or one carried in the command, still takes a new shape at a new version.
 
   ## Holding the version during an upgrade
 
@@ -116,7 +134,56 @@ defmodule Malachi.Cluster.MachineVersion do
   # released.
   # 13 introduces the arc a vnode cedes in a split in `Malachi.Metadata`: `{:cede_arc, arc}` and
   # `{:reclaim_arc, arc}`, at the next version since 12 is released.
-  @code_version 13
+  # 14 introduces the `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
+  # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, and `{:retire_topic, topic}` and
+  # `{:raise_floors, range_seq, group_epoch}` in `Malachi.Metadata`, at the next version since 13 is released.
+  # 15 introduces the seal that declares lost offsets in `Malachi.Metadata`: `{:seal_segment, id, length,
+  # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
+  # 16 introduces the API tokens in `Malachi.Auth.UserRegistry`: `{:put_api_token, owner, name, hash, ttl_ms}`
+  # and `{:revoke_api_token, owner, name}`. The name alphabet and the longest `ttl_ms` are frozen with them.
+  # 17 introduces the compare-and-set forms the console's mutation contract submits:
+  # `{:define_policy, name, policy, expected}` and `{:delete_policy, name, expected}` in
+  # `Malachi.Cluster.PolicyRegistry`, and `{:bind_topic_policy, topic, name, expected}` in `Malachi.Metadata`.
+  # A wider tuple is a new command, so each takes the next version, and an older member refuses it.
+  # 18 introduces the seal an operator orders for a blocked segment in `Malachi.Metadata`: `{:seal_blocked_segment,
+  # id, expected_set, head, accept_offset, next_offset, sizes, at}`, and the topic export format that carries its mark.
+  # And `{:register_segment, range, id, set, start_offset, format, opened_by}`, which names the process of the primary
+  # the segment was opened with, and whose refusal brings the segments the caller missed.
+  # 19 introduces the pause of a cluster flag in `Malachi.Cluster.ClusterFlags`: `{:pause_flag, flag, expected}`,
+  # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
+  # 20 introduces the delete of the topic an operator saw in `Malachi.Metadata`: `{:retire_topic, topic, root_seq}`,
+  # refused when the topic of that name has another root range.
+  # 21 introduces the per-message TTL: the `default_ttl_ms` policy field in `Malachi.Cluster.Policy`, and in
+  # `Malachi.Metadata` `{:seal_segment, id, length, byte_size, stored_bytes, at, lost, expiry}`,
+  # `{:seal_blocked_segment, id, expected_set, head, accept_offset, next_offset, sizes, at, expiry}`,
+  # `{:delete_segment, id, :ttl}` and the topic export format that carries what they record.
+  @code_version 21
+
+  # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
+  # A new version is added with the release it is planned for.
+  @first_release %{
+    1 => "0.12.2",
+    2 => "0.14.0",
+    3 => "0.14.2",
+    4 => "0.17.0",
+    5 => "0.21.0",
+    6 => "0.22.0",
+    7 => "0.22.1",
+    8 => "0.23.0",
+    9 => "0.25.0",
+    10 => "0.26.0",
+    11 => "0.27.0",
+    12 => "0.29.0",
+    13 => "0.29.2",
+    14 => "0.30.0",
+    15 => "0.30.0",
+    16 => "0.30.0",
+    17 => "0.30.0",
+    18 => "0.30.0",
+    19 => "0.30.0",
+    20 => "0.30.0",
+    21 => "0.30.0"
+  }
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}
@@ -254,9 +321,22 @@ defmodule Malachi.Cluster.MachineVersion do
   def refusal?(_reply), do: false
 
   @doc """
+  The first release that supports machine version `version`, or `nil` for one this build does not know.
+
+      iex> Malachi.Cluster.MachineVersion.first_release(10)
+      "0.26.0"
+
+      iex> Malachi.Cluster.MachineVersion.first_release(0)
+      nil
+
+  """
+  @spec first_release(non_neg_integer()) :: String.t() | nil
+  def first_release(version), do: Map.get(@first_release, version)
+
+  @doc """
   What an operator is told when the control plane refused a command, or a policy field, because the
   group's effective version is below the one that introduced it. One text for every surface that can
-  meet the refusal (`mix malachi.flag`, `Malachi.Policies`).
+  meet the refusal (`Malachi.Flags`, `Malachi.Policies`).
 
   ## Examples
 
@@ -304,10 +384,18 @@ defmodule Malachi.Cluster.MachineVersion do
     end
   end
 
-  defp effective_version(server_id) do
+  @doc """
+  The machine version a local `ra` member applies with, read from its counters, or `nil` when the member's
+  counters are not registered (not started yet, or stopped).
+
+  It is the version every command the member applies is judged at (`apply/5`): a command whose shape is
+  newer than it is refused, whatever this release's code supports.
+  """
+  @spec effective_version({atom(), node()}) :: non_neg_integer() | nil
+  def effective_version(server_id) do
     case :ra_counters.counters(server_id, [:effective_machine_version]) do
       %{effective_machine_version: effective} -> effective
-      _undefined -> nil
+      _not_registered -> nil
     end
   end
 

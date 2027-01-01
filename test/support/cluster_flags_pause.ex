@@ -31,8 +31,8 @@ defmodule Malachi.Test.ClusterFlagsPause do
   # What the cache held, as a function that puts it back exactly, unread included.
   defp snapshot do
     if ClusterFlagsCache.read?() do
-      published = ClusterFlagsCache.enabled()
-      fn -> ClusterFlagsCache.put(published) end
+      {enabled, paused} = {ClusterFlagsCache.enabled(), ClusterFlagsCache.paused()}
+      fn -> ClusterFlagsCache.put(enabled, paused) end
     else
       &ClusterFlagsCache.forget/0
     end

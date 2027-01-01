@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  5 Consumers › billing                     ● live  ana (admin)
+┌ billing · Consumer group on orders ──────────────────────────────────────────┐
+│ Coordinator  malachi@node-1                                                  │
+│ Generation   4                                                               │
+│ Last commit  1.5 s ago                                                       │
+└─────────┌ Go to ───────────────────────────────────────────────────┐─────────┘
+┌ Position│ : ord___________________________________________________ │─────────┐
+│   Range │ ▸ Topic           orders                                 │         │
+│ ▸     0 │   Section         Records                              6 │         │
+│       1 │   Consumer group  billing · orders                       │         │
+│         │   Consumer group  search · orders                        │         │
+│ Headroom│   Command         Reverse the order                    S │ks an    │
+│ estimate└──────────────────────────────────────────────────────────┘         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Members ────────────────────────────────────────────────────────────────── 2 ┐
+│   Member     Ranges  Idle for                                                │
+│   billing-1  1         300 ms                                                │
+│   billing-2  2         450 ms                                                │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+ enter choose  esc close
+ read 0 s ago                                                2/3 nodes answered

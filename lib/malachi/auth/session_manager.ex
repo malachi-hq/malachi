@@ -9,6 +9,9 @@ defmodule Malachi.Auth.SessionManager do
   - **Activity Tracking**: Tracks last activity for dynamic timeout
   - **Session Revocation**: Allows manual revocation of specific sessions or all sessions for a user
 
+  What is audited, logged or listed names a session by `:session`, its digest
+  (`Malachi.Console.Access.session_digest/1`), which is not a credential, and never by any part of its token.
+
   ## Configuration
 
   - `session_timeout_seconds` - Session expiration time (default: 3600 = 1 hour)
@@ -34,10 +37,15 @@ defmodule Malachi.Auth.SessionManager do
   Sessions created from IPs in these ranges will have IP binding disabled.
   """
   require Logger
+  alias Malachi.ConnectionRegistry
+  alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.IPAddress
 
   @table_sessions :malachi_sessions
+
+  @typedoc "How a session was opened."
+  @type via :: :login | :terminal
 
   ## Client API
 
@@ -51,6 +59,11 @@ defmodule Malachi.Auth.SessionManager do
   - `client_ip` - Client IP address (tuple)
   - `user_agent` - User-Agent string stored on the session (compared on validation when session_ua_binding is on)
 
+  - `user_created_at` - When the user who logged in was created, read before their credentials were checked. It tells
+    them from another user given the same name later (`Malachi.Auth.RemovedUsers`), which ends a session without it
+  - `via` - How it was opened: `:login`, or `:terminal` for one a terminal got through the browser
+    (`Malachi.Console.CliLogin`), which approves no other terminal (`Malachi.Console.Access`)
+
   ## Returns
 
   - `{:ok, token}` - Token of the created session
@@ -60,7 +73,8 @@ defmodule Malachi.Auth.SessionManager do
       iex> SessionManager.create_session("admin", [:admin], {192, 168, 1, 1}, "")
       {:ok, "abc123..."}
   """
-  def create_session(username, permissions, client_ip, user_agent \\ "") do
+  @spec create_session(String.t(), [atom()], term(), String.t(), integer() | nil, via()) :: {:ok, String.t()}
+  def create_session(username, permissions, client_ip, user_agent \\ "", user_created_at \\ nil, via \\ :login) do
     token = generate_token()
     now = System.system_time(:second)
     timeout = Application.get_env(:malachi, :session_timeout_seconds, 3600)
@@ -71,6 +85,8 @@ defmodule Malachi.Auth.SessionManager do
 
     session_data = %{
       username: username,
+      user_created_at: user_created_at,
+      via: via,
       permissions: permissions,
       ip: client_ip,
       user_agent: user_agent,
@@ -89,7 +105,8 @@ defmodule Malachi.Auth.SessionManager do
       "create_session",
       :success,
       %{
-        token_prefix: String.slice(token, 0, 8),
+        session: Access.session_digest(token),
+        via: via,
         ip_binding_disabled: ip_binding_disabled
       }
     )
@@ -150,7 +167,7 @@ defmodule Malachi.Auth.SessionManager do
           %{username: session_data.username},
           "validate_session",
           :expired,
-          %{token_prefix: String.slice(token, 0, 8)}
+          %{session: Access.session_digest(token)}
         )
 
         {:error, :session_expired}
@@ -160,14 +177,24 @@ defmodule Malachi.Auth.SessionManager do
         {:error, :session_hijack_attempt}
 
       {:valid, session_data} ->
-        # Updates last activity
-        updated_session = %{session_data | last_activity: System.system_time(:second)}
-        :ets.insert(@table_sessions, {token, updated_session})
-        {:ok, session_data}
+        touch(token, session_data)
 
       :unknown ->
         {:error, :invalid_session}
     end
+  end
+
+  @doc false
+  # Records activity on a session read as valid, and answers what its validation does. It updates the row and
+  # never inserts one: an insert would bring back a session revoked since the caller read `session_data`. That
+  # one is answered as the next request would be.
+  @spec touch(String.t(), map()) :: {:ok, map()} | {:error, :invalid_session}
+  def touch(token, session_data) do
+    touched = %{session_data | last_activity: System.system_time(:second)}
+
+    if :ets.update_element(@table_sessions, token, {2, touched}),
+      do: {:ok, session_data},
+      else: {:error, :invalid_session}
   end
 
   @doc """
@@ -225,7 +252,7 @@ defmodule Malachi.Auth.SessionManager do
           %{username: session_data.username},
           "revoke_session",
           :success,
-          %{token_prefix: String.slice(token, 0, 8)}
+          %{session: Access.session_digest(token)}
         )
 
         :ok
@@ -235,92 +262,171 @@ defmodule Malachi.Auth.SessionManager do
     end
   end
 
-  @doc """
-  Revokes all sessions for a user.
+  @typedoc "Who opened a session: the username, and when the user who had it then was created."
+  @type opener :: {String.t(), integer() | nil}
 
-  ## Parameters
-
-  - `username` - Username
-
-  ## Returns
-
-  - `{:ok, count}` - Number of sessions revoked
-  """
-  def revoke_all_sessions(username) do
-    # Collect every session token belonging to this user
-    sessions =
-      :ets.select(@table_sessions, [
-        {{:"$1", %{username: :"$2"}}, [{:==, :"$2", username}], [:"$1"]}
-      ])
-
-    count = length(sessions)
-
-    # Remove todas
-    Enum.each(sessions, fn token ->
-      :ets.delete(@table_sessions, token)
-    end)
-
-    if count > 0 do
-      Malachi.AuditLog.log_event(
-        :session_revoked,
-        %{username: username},
-        "revoke_all_sessions",
-        :success,
-        %{session_count: count}
-      )
-    end
-
-    {:ok, count}
+  @doc "Everyone with something open on this node: a live session, or a wire connection one opened."
+  @spec openers() :: [opener()]
+  def openers do
+    row = {:_, %{username: :"$1", user_created_at: :"$2", expires_at: :"$3"}}
+    live = [{row, [{:>, :"$3", System.system_time(:second)}], [{{:"$1", :"$2"}}]}]
+    Enum.uniq(:ets.select(@table_sessions, live) ++ ConnectionRegistry.openers())
   end
 
   @doc """
-  Lists active sessions.
+  The active sessions of this node, of `username` or of everyone (`:all`), each named by
+  `Malachi.Console.Access.session_digest/1` and never by any part of its token:
 
-  ## Parameters
-
-  - `username` - Username (`:all` for all sessions)
-
-  ## Returns
-
-  List of maps with session information:
-  ```elixir
-  [
-    %{
-      token_prefix: "abc123...",
-      username: "admin",
-      ip: "192.168.1.1",
-      created_at: 1234567890,
-      expires_at: 1234571490,
-      last_activity: 1234570000,
-      ip_binding_disabled: false
-    },
-    ...
-  ]
-  ```
+      [
+        %{
+          session: "40FsQ0Kwn03nptcatOCLiQ",
+          username: "admin",
+          ip: "192.168.1.1",
+          created_at: 1234567890,
+          expires_at: 1234571490,
+          last_activity: 1234570000,
+          ip_binding_disabled: false,
+          time_until_expiry: 1490
+        }
+      ]
   """
+  @spec list_sessions(String.t() | :all) :: [map()]
   def list_sessions(username \\ :all) do
     now = System.system_time(:second)
 
-    for {token, session_data} <- active_sessions(username, now) do
-      session_data
-      |> describe(now)
-      |> Map.put(:token_prefix, String.slice(token, 0, 8))
+    for {token, session_data} <- active_sessions(username, now),
+        do: session_data |> describe(now) |> Map.put(:session, Access.session_digest(token))
+  end
+
+  @doc "How many active sessions this node has, counted where they are: no session is copied and none is named."
+  @spec count_active() :: non_neg_integer()
+  def count_active do
+    active = [{{:_, %{expires_at: :"$1"}}, [{:>, :"$1", System.system_time(:second)}], [true]}]
+    :ets.select_count(@table_sessions, active)
+  end
+
+  @typedoc "What identifies a session to an operator: whose it is and when it was created."
+  @type identity :: %{username: String.t(), created_at: integer()}
+
+  @doc """
+  The session of this node that `identify` names `name`, or `nil`: a live one, or one that is gone (logged out or
+  expired) while a wire connection it opened still works.
+  """
+  @spec find_identified((String.t() -> String.t()), String.t()) :: identity() | nil
+  def find_identified(identify, name) when is_function(identify, 1), do: identify |> find_live(name) |> identity(name)
+
+  defp identity({_token, session}, _name), do: Map.take(session, [:username, :created_at])
+
+  defp identity(nil, name) do
+    case ConnectionRegistry.sessions_of({:session, name}) do
+      [link | _same_session] -> Map.take(link, [:username, :created_at])
+      [] -> nil
     end
   end
 
   @doc """
-  The active sessions of this node, each named by `identify.(token)` instead of any part of its token, for
-  a reader that must not see one (the operator console names a session by
-  `Malachi.Console.Access.session_digest/1`). Otherwise as `list_sessions/1`: `:session` in place of
-  `:token_prefix`.
+  The live session of this node that `identify` names `name`, as `%{username, user_created_at}`, or `nil`. Unlike
+  `find_identified/2`, one that has ended is not found, even while a wire connection it opened still works.
   """
-  @spec list_sessions_identified((String.t() -> term())) :: [map()]
-  def list_sessions_identified(identify) when is_function(identify, 1) do
-    now = System.system_time(:second)
+  @spec live_session((String.t() -> String.t()), String.t()) ::
+          %{username: String.t(), user_created_at: integer() | nil} | nil
+  def live_session(identify, name) when is_function(identify, 1) do
+    with {_token, session} <- find_live(identify, name), do: Map.take(session, [:username, :user_created_at])
+  end
 
-    for {token, session_data} <- active_sessions(:all, now) do
-      session_data |> describe(now) |> Map.put(:session, identify.(token))
+  @doc """
+  The sessions `username` has on this node, oldest first, each `%{session: name, created_at: seconds}` with
+  `name` from `identify`: the live ones, and those gone while a wire connection they opened still works.
+  """
+  @spec user_sessions((String.t() -> String.t()), String.t()) :: [%{session: String.t(), created_at: integer()}]
+  def user_sessions(identify, username) when is_function(identify, 1) do
+    live =
+      for {token, session} <- active_sessions(username, System.system_time(:second)),
+          do: %{session: identify.(token), created_at: session.created_at}
+
+    connected =
+      for link <- ConnectionRegistry.sessions_of({:user, username}), do: Map.take(link, [:session, :created_at])
+
+    (live ++ connected) |> Enum.uniq_by(& &1.session) |> Enum.sort_by(&{&1.created_at, &1.session})
+  end
+
+  @doc """
+  Revokes the session of this node that `identify` names `name`, if it is still the one `expected` describes, and
+  ends the wire connections it opened. Returns how many connections that was, or `{:error, :session_changed}`
+  when there is no such session any more. Audits nothing: the caller knows who asked.
+  """
+  @spec revoke_identified((String.t() -> String.t()), String.t(), identity()) ::
+          {:ok, %{connections_closed: non_neg_integer()}} | {:error, :session_changed}
+  def revoke_identified(identify, name, expected) when is_function(identify, 1) do
+    live = find_live(identify, name)
+
+    if identity(live, name) == expected do
+      taken = if live, do: :ets.take(@table_sessions, elem(live, 0)), else: []
+      # After the row is gone, so no login can validate against it once its connections were looked up.
+      closed = ConnectionRegistry.close({:session, name})
+      if taken == [] and closed == 0, do: {:error, :session_changed}, else: {:ok, %{connections_closed: closed}}
+    else
+      {:error, :session_changed}
     end
+  end
+
+  @doc """
+  Revokes every session `username` has on this node and ends every wire connection they opened, those whose
+  session was already gone included. `sessions_revoked` counts the sessions that were live. Audits nothing:
+  the caller knows who asked. `answering` as in `Malachi.ConnectionRegistry.close/2`.
+  """
+  @spec revoke_user_sessions(String.t(), pid() | nil) :: %{
+          sessions_revoked: non_neg_integer(),
+          connections_closed: non_neg_integer()
+        }
+  def revoke_user_sessions(username, answering \\ nil),
+    do: revoke_matching(%{username: username}, {:user, username}, answering)
+
+  @doc "As `revoke_user_sessions/2`, only for what `opener` opened: another user of the same name keeps theirs."
+  @spec revoke_opened_by(opener()) :: %{
+          sessions_revoked: non_neg_integer(),
+          connections_closed: non_neg_integer()
+        }
+  def revoke_opened_by({username, user_created_at}) do
+    revoke_matching(
+      %{username: username, user_created_at: user_created_at},
+      {:opener, username, user_created_at},
+      nil
+    )
+  end
+
+  defp revoke_matching(session, owner, answering) do
+    now = System.system_time(:second)
+    tokens = :ets.select(@table_sessions, [{{:"$1", session}, [], [:"$1"]}])
+    revoked = for token <- tokens, {_token, session} <- :ets.take(@table_sessions, token), do: session
+
+    %{
+      sessions_revoked: Enum.count(revoked, &(&1.expires_at > now)),
+      connections_closed: ConnectionRegistry.close(owner, answering)
+    }
+  end
+
+  @scan_batch 500
+
+  # The table is keyed by the token, which nobody but its holder has, so finding a session by its name means
+  # naming each. Expired ones are left out inside ETS, and the rest are copied a batch at a time. The table is
+  # fixed for the scan: unfixed, a login that grows it between two batches could make the scan skip a session.
+  defp find_live(identify, name) do
+    live = [{{:"$1", %{expires_at: :"$2"}}, [{:>, :"$2", System.system_time(:second)}], [:"$_"]}]
+    :ets.safe_fixtable(@table_sessions, true)
+
+    try do
+      scan(:ets.select(@table_sessions, live, @scan_batch), identify, name)
+    after
+      :ets.safe_fixtable(@table_sessions, false)
+    end
+  end
+
+  defp scan(:"$end_of_table", _identify, _name), do: nil
+
+  defp scan({rows, continuation}, identify, name) do
+    Enum.find(rows, fn {token, _session} -> identify.(token) == name end) ||
+      scan(:ets.select(continuation), identify, name)
   end
 
   defp active_sessions(username, now) do
@@ -351,6 +457,7 @@ defmodule Malachi.Auth.SessionManager do
       created_at: session_data.created_at,
       expires_at: session_data.expires_at,
       last_activity: session_data.last_activity,
+      via: session_data.via,
       ip_binding_disabled: Map.get(session_data, :ip_binding_disabled, false),
       time_until_expiry: session_data.expires_at - now
     }
@@ -369,7 +476,7 @@ defmodule Malachi.Auth.SessionManager do
   defp maybe_log_hijack_attempt([], _session_data, _token, _client_ip), do: :ok
 
   defp maybe_log_hijack_attempt(mismatches, session_data, token, client_ip) when is_list(mismatches) do
-    token_prefix = String.slice(token, 0, 8)
+    session = Access.session_digest(token)
 
     Logger.warning(
       I18n.t(:session_hijack_attempt, username: session_data.username, ip: IPAddress.format(client_ip)),
@@ -377,7 +484,7 @@ defmodule Malachi.Auth.SessionManager do
       session_ip: IPAddress.format(session_data.ip),
       request_ip: IPAddress.format(client_ip),
       mismatch: mismatches,
-      token_prefix: token_prefix
+      session: session
     )
 
     Malachi.AuditLog.log_event(
@@ -391,7 +498,7 @@ defmodule Malachi.Auth.SessionManager do
         # Which binding(s) differed: [:ip], [:user_agent], or both. A UA-only mismatch has request_ip ==
         # session_ip, so alerting must key off this rather than assuming the IP changed.
         mismatch: mismatches,
-        token_prefix: token_prefix
+        session: session
       }
     )
   end

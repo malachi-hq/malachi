@@ -34,6 +34,7 @@ defmodule Malachi.BatchCodec do
   entries that were actually read, never from a header the sender wrote.
   """
 
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.Wire
 
@@ -76,7 +77,8 @@ defmodule Malachi.BatchCodec do
       * `first_timestamp`, `max_timestamp`: of the first entry, and the largest of all;
       * `logical_bytes`: what the records weigh in the record frame (`Malachi.Log.Record.encoded_size/1`),
         the measure every replica comparison uses whatever the format;
-      * `entries_crc`: `:erlang.crc32/1` of the inflated entries, which chains into a segment's logical hash.
+      * `entries_crc`: `:erlang.crc32/1` of the inflated entries, which chains into a segment's logical hash;
+      * `expiry`: how many records carry an expiry stamp, and the latest one (`t:Malachi.Log.Expiry.tally/0`).
 
     Build one with `Malachi.BatchCodec.validate/5` or `Malachi.BatchCodec.build/2`, never by hand.
     """
@@ -89,7 +91,8 @@ defmodule Malachi.BatchCodec do
       :first_timestamp,
       :max_timestamp,
       :logical_bytes,
-      :entries_crc
+      :entries_crc,
+      :expiry
     ]
     defstruct @enforce_keys
 
@@ -101,7 +104,8 @@ defmodule Malachi.BatchCodec do
             first_timestamp: non_neg_integer(),
             max_timestamp: non_neg_integer(),
             logical_bytes: non_neg_integer(),
-            entries_crc: non_neg_integer()
+            entries_crc: non_neg_integer(),
+            expiry: Malachi.Log.Expiry.tally()
           }
   end
 
@@ -180,6 +184,36 @@ defmodule Malachi.BatchCodec do
     end
   end
 
+  @doc """
+  The entries of a stored payload from position `skip` on, at most `take` of them, with the refusals of `decode/6`.
+  The ones before are walked over without being built, and the ones after are not looked at: a reader that takes part
+  of a batch pays for that part. The inflated bytes must hash to `entries_crc`, which is not computed for a payload
+  stored as it is: the CRC of its frame already covers it.
+  """
+  @spec slice(map(), non_neg_integer(), non_neg_integer(), pos_integer()) :: {:ok, [plain()]} | {:error, error()}
+  def slice(%{codec: codec, count: count, inflated_size: inflated_size} = stored, cap, skip, take) do
+    with :ok <- within(inflated_size, cap),
+         {:ok, inflated} <- inflate(codec, stored.payload, inflated_size),
+         :ok <- hashes_to(codec, inflated, stored.entries_crc) do
+      slice_entries(inflated, min(skip, count), min(take, max(0, count - skip)))
+    end
+  end
+
+  defp hashes_to(:none, _inflated, _crc), do: :ok
+
+  defp hashes_to(_codec, inflated, crc),
+    do: if(:erlang.crc32(inflated) == crc, do: :ok, else: {:error, :malformed_batch})
+
+  defp slice_entries(inflated, skip, take) do
+    {entries, _unread} = inflated |> skip_entries(skip) |> take_entries(take, :plain, [])
+    {:ok, entries}
+  rescue
+    _malformed in [MatchError, FunctionClauseError, CaseClauseError] -> {:error, :malformed_batch}
+  end
+
+  defp skip_entries(rest, 0), do: rest
+  defp skip_entries(<<_flags::8, rest::binary>>, n), do: rest |> Wire.skip_record() |> skip_entries(n - 1)
+
   defp validated(codec, payload, inflated, entries) do
     {count, first, max, logical} =
       Enum.reduce(entries, {0, nil, 0, 0}, fn {%Record{timestamp: ts} = record, _tombstone}, {n, first, max, bytes} ->
@@ -194,8 +228,35 @@ defmodule Malachi.BatchCodec do
       first_timestamp: first,
       max_timestamp: max,
       logical_bytes: logical,
-      entries_crc: :erlang.crc32(inflated)
+      entries_crc: :erlang.crc32(inflated),
+      expiry: expiry(entries)
     }
+  end
+
+  @doc """
+  What the records of a stored payload say about expiry (`t:Malachi.Log.Expiry.tally/0`), with the arguments and the
+  refusals of `decode/6`. The payload is inflated, and its records are read only when it can hold a stamp
+  (`Malachi.Log.Expiry.maybe_stamped?/1`).
+  """
+  @spec stored_expiry(non_neg_integer(), pos_integer(), non_neg_integer(), binary(), pos_integer()) ::
+          {:ok, Expiry.tally()} | {:error, error()}
+  def stored_expiry(code, count, inflated_size, payload, cap) do
+    with {:ok, codec} <- codec(code),
+         :ok <- within(inflated_size, cap),
+         {:ok, inflated} <- inflate(codec, payload, inflated_size) do
+      if Expiry.maybe_stamped?(inflated),
+        do: with({:ok, entries} <- entries(inflated, count, :plain), do: {:ok, expiry(entries)}),
+        else: {:ok, Expiry.empty()}
+    end
+  end
+
+  @doc "What plain `entries` say about expiry (`t:Malachi.Log.Expiry.tally/0`)."
+  @spec expiry([plain()]) :: Expiry.tally()
+  def expiry(entries) do
+    Enum.reduce(entries, Expiry.empty(), fn
+      {%Record{headers: []}, _tombstone}, tally -> tally
+      {%Record{headers: headers}, _tombstone}, tally -> Expiry.merge(tally, Expiry.tally(Expiry.expires_at(headers)))
+    end)
   end
 
   defp nonempty(0), do: {:error, :malformed_batch}
@@ -287,8 +348,9 @@ defmodule Malachi.BatchCodec do
   defp encode_entry({%Record{} = record, tombstone}, :plain), do: flagged(record, tombstone)
 
   defp encode_entry({{source, offset}, %Record{} = record, tombstone}, :positioned),
-    do: <<source::16, offset::64, flagged(record, tombstone)::binary>>
+    do: [<<source::16, offset::64>> | flagged(record, tombstone)]
 
+  # Not joined here: a page is built for every consumer, and each record joined on its own is a copy more of its value.
   defp flagged(record, tombstone) when is_boolean(tombstone),
-    do: <<if(tombstone, do: 1, else: 0)::8, Wire.encode_record(record)::binary>>
+    do: [if(tombstone, do: 1, else: 0) | Wire.record_iodata(record)]
 end

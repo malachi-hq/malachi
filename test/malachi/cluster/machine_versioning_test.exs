@@ -67,10 +67,17 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # a compare-and-swap on the expected replica set, 8 where `Malachi.Metadata` introduced the group
         # fence, 9 where `Malachi.Metadata` introduced the manual purge, 10 where `Malachi.Metadata`
         # introduced the batch storage format, 11 where `Malachi.Metadata` introduced the legal hold, 12
-        # where `Malachi.Cluster.Policy` introduced `retention.max_records`, and 13 where `Malachi.Metadata`
-        # introduced the arc a vnode cedes in a split; each time the others moved with it, paying nothing but
-        # a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 13
+        # where `Malachi.Cluster.Policy` introduced `retention.max_records`, 13 where `Malachi.Metadata`
+        # introduced the arc a vnode cedes in a split, 14 where `Malachi.Cluster.Policy` introduced the
+        # consumer group fields, 15 where `Malachi.Metadata` introduced the seal that declares lost offsets,
+        # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, 17 where the policy store and
+        # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands, 18 where
+        # `Malachi.Metadata` introduced the seal of a blocked segment, 19 where `Malachi.Cluster.ClusterFlags`
+        # introduced the pause and the compare-and-set form of its enable command, 20 where `Malachi.Metadata`
+        # introduced the delete that names the topic's root range, and 21 where `Malachi.Cluster.Policy` introduced
+        # `default_ttl_ms` and `Malachi.Metadata` the seals and the delete of the per-message TTL; each time the
+        # others moved with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 21
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -97,8 +104,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # raises where the pure module has no clause (lease, ring) and is skipped where it has a
         # catch-all (metadata, the auth registries), which is the divergence the gate exists to stop.
         state = unquote(machine).init(%{})
-        # Taken from @type command rather than from the table, so this reads the same before and after.
-        {tag, arity} = unquote(pure) |> command_keys() |> Enum.sort() |> hd()
+        # Taken from @type command rather than from the table, so this reads the same before and after. The
+        # widest shape of the tag, so the wider one is unknown even where a later version widened it already.
+        keys = command_keys(unquote(pure))
+        {tag, _arity} = keys |> Enum.sort() |> hd()
+        arity = keys |> Enum.filter(&(elem(&1, 0) == tag)) |> Enum.map(&elem(&1, 1)) |> Enum.max()
         wider = List.to_tuple([tag | List.duplicate(:filler, arity)])
 
         assert {^state, {:error, {:unknown_command, {^tag, _wider_arity}, 1}}} =
@@ -162,14 +172,35 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     export = Metadata.export_topic(state, "events")
     assert export.export_format == 9
 
+    # the process a segment was opened with stays behind: an older member would keep what this one forgets
+    named = Metadata.register_command(root, {root, 0}, [:a], 1, :record, <<1::128>>)
+    {named_state, :ok} = Metadata.apply(state, named, 1)
+    named_export = Metadata.export_topic(named_state, "events")
+    assert named_export.export_format == 9
+    assert %{state: :active} = segment = named_export.segments[{root, 0}]
+    refute Map.has_key?(segment, :opened_by)
+
     # a batch segment is what format 10 adds
     {batch_state, :ok} = Metadata.apply(state, Metadata.register_command(root, {root, 0}, [:a], 1, :batch), 1)
     assert Metadata.export_topic(batch_state, "events").export_format == 10
 
-    # a legal hold is what the current format, 11, adds
+    # a legal hold is what format 11 adds
     {held_state, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "r", actor: "admin"}}, 1)
-    assert Metadata.export_topic(held_state, "events").export_format == Metadata.export_format()
-    assert Metadata.export_format() == 11
+    assert Metadata.export_topic(held_state, "events").export_format == 11
+
+    # a segment sealed with lost offsets is what format 15 adds
+    assert Metadata.export_topic(sealed_with_losses(held_state, root), "events").export_format == 15
+
+    # the mark of a segment an operator sealed while it was blocked is what format 18 adds
+    {blocked, :ok} = Metadata.apply(state, {:register_segment, root, {root, 0}, [:a, :b, :c], 1}, 1)
+    seal = {:seal_blocked_segment, {root, 0}, [:a, :b, :c], :b, 5, 9, 1, 1}
+    {blocked, :ok} = Metadata.apply(blocked, seal, 1)
+    assert Metadata.export_topic(blocked, "events").export_format == 18
+
+    # what a seal says of its messages' TTL is what the current format, 21, adds
+    {sealed, :ok} = Metadata.apply(batch_state, {:seal_segment, {root, 0}, 1, 9, 9, 1, [], :none}, 1)
+    assert Metadata.export_topic(sealed, "events").export_format == Metadata.export_format()
+    assert Metadata.export_format() == 21
 
     assert {_without, ^export} = Metadata.extract_topic(state, "events")
 
@@ -203,6 +234,25 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     {inserted, :ok} = MetadataMachine.apply(meta(11), {:insert_topic, export}, empty)
     assert Metadata.legal_hold(inserted, "events") == %{reason: "case 7", actor: "admin", since_ms: 42}
     assert {_inserted, {:error, :legal_hold}} = MetadataMachine.apply(meta(11), {:delete_topic, "events"}, inserted)
+  end
+
+  test "an export with lost offsets is refused by a vnode below version 15, and keeps them at 15" do
+    {state, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "events", 2})
+    export = state |> sealed_with_losses(root) |> Metadata.export_topic("events")
+    empty = Metadata.new()
+
+    assert {^empty, {:error, {:unsupported_export_format, 15, 14}}} =
+             MetadataMachine.apply(meta(14), {:insert_topic, export}, empty)
+
+    {inserted, :ok} = MetadataMachine.apply(meta(15), {:insert_topic, export}, empty)
+    assert inserted |> Metadata.get_segment({root, 0}) |> Metadata.lost() == [{3, 2, :exact}]
+  end
+
+  # One single-copy segment of `root`, from 0 to 10, sealed with offsets 3 and 4 lost.
+  defp sealed_with_losses(state, root) do
+    {state, :ok} = Metadata.apply(state, {:register_segment, root, {root, 0}, [:a], 0}, 1)
+    {state, :ok} = Metadata.apply(state, {:seal_segment, {root, 0}, 10, 800, 800, 2, [{3, 2, :exact}]})
+    state
   end
 
   test "an export above the group's effective version is refused by the metadata machine" do
@@ -240,6 +290,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       StreamData.tuple({StreamData.constant(:create_topic), topic, StreamData.integer(1..3)}),
       StreamData.tuple({StreamData.constant(:seal_topic), topic}),
       StreamData.tuple({StreamData.constant(:delete_topic), topic}),
+      # Introduced at version 14.
+      StreamData.tuple({StreamData.constant(:retire_topic), topic}),
+      # Introduced at version 20.
+      StreamData.tuple({StreamData.constant(:retire_topic), topic, StreamData.integer(0..3)}),
+      StreamData.tuple({StreamData.constant(:raise_floors), StreamData.integer(-1..3), StreamData.integer(0..3)}),
       StreamData.tuple({StreamData.constant(:set_topic_hold), topic, hold_request()}),
       StreamData.tuple({StreamData.constant(:begin_migration), topic}),
       StreamData.tuple({StreamData.constant(:end_migration), topic}),
@@ -254,6 +309,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       ),
       # Introduced at version 4, so the property sees it refused below that and applied at it.
       StreamData.tuple({StreamData.constant(:bind_topic_policy), topic, StreamData.member_of(["p", nil])}),
+      # The shape version 21 introduced, with an expiry that is one and one that is not.
+      StreamData.map(
+        StreamData.tuple({topic, StreamData.integer(0..3), StreamData.member_of([:none, {:all, 5}, :soon])}),
+        fn {topic, length, expiry} -> {:seal_segment, {{topic, 0}, 0}, length, 9, 9, 1, [], expiry} end
+      ),
       # Introduced at version 9 (#198).
       StreamData.tuple(
         {StreamData.constant(:set_range_starts), topic,
@@ -310,7 +370,12 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       ),
       StreamData.tuple({StreamData.constant(:delete_user), user}),
       StreamData.tuple({StreamData.constant(:update_password), user, StreamData.constant("hash2")}),
-      StreamData.map(user, &{:import_users, [{&1, "hash", [:consume]}]})
+      StreamData.map(user, &{:import_users, [{&1, "hash", [:consume]}]}),
+      StreamData.map(
+        StreamData.tuple({user, StreamData.integer(0..3), StreamData.member_of([nil, 1_000])}),
+        fn {owner, seed, ttl} -> {:put_api_token, owner, "token", <<seed::256>>, ttl} end
+      ),
+      StreamData.map(user, &{:revoke_api_token, &1, "token"})
     ])
   end
 

@@ -48,7 +48,8 @@ defmodule Malachi.Release.Post do
       cpu_model: false
     },
     %{file: "chaos-node.json", kind: :chaos, label: "Chaos certification, node faults"},
-    %{file: "chaos-upgrade.json", kind: :chaos, label: "Chaos certification, rolling upgrade"}
+    %{file: "chaos-upgrade.json", kind: :chaos, label: "Chaos certification, rolling upgrade"},
+    %{file: "chaos-format.json", kind: :chaos, label: "Chaos certification, batch format activation"}
   ]
 
   @typedoc "A draft: its file name under site/blog and its Markdown."

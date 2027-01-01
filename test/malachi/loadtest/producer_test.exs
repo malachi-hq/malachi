@@ -98,7 +98,9 @@ defmodule Malachi.Loadtest.ProducerTest do
       backlog: 0,
       expired: 0,
       expired_exact: true,
-      batch: Batch.encode([], :none)
+      source: 0,
+      layout: :positioned,
+      batches: []
     }
 
   # The id and correlation id of the stream `key`'s lane streams on.

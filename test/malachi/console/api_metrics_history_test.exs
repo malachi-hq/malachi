@@ -12,7 +12,7 @@ defmodule Malachi.Console.ApiMetricsHistoryTest do
     %{token: AccessHelper.account!("history_viewer", [], :viewer)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   # A sample in the history table at `timestamp`, as `Malachi.Metrics` takes them, with a recognizable run
   # queue so the test reads its own points among the node's.

@@ -33,28 +33,60 @@ defmodule Malachi.Auth.AclStore do
   unreachable ACL store returns `false` (deny): authorization must not grant access it cannot verify.
   """
   @spec authorized?(String.t(), AclRegistry.operation(), String.t()) :: boolean()
-  def authorized?(username, operation, topic) do
+  def authorized?(username, operation, topic), do: check(username, operation, topic) == {:ok, true}
+
+  @doc """
+  Whether `username` has a grant for `operation` on `topic`, from the local replica, or
+  `{:error, :unavailable}` when the replica did not answer: `authorized?/3` without the fail closed step, for
+  a caller that has to tell the two apart.
+  """
+  @spec check(String.t(), AclRegistry.operation(), String.t()) :: {:ok, boolean()} | {:error, :unavailable}
+  def check(username, operation, topic) do
     case AclServer.authorized?(server_id(), username, operation, topic) do
-      {:ok, allowed?} -> allowed?
-      {:error, _reason} -> false
+      {:ok, allowed?} -> {:ok, allowed?}
+      {:error, _reason} -> {:error, :unavailable}
     end
   end
 
   @doc "The grants for `username` as `{operation, resource}` (empty on error)."
   @spec list_grants(String.t()) :: [{AclRegistry.operation(), AclRegistry.resource()}]
   def list_grants(username) do
-    case AclServer.list_grants(server_id(), username) do
+    case fetch_grants(username) do
       {:ok, grants} -> grants
       {:error, _reason} -> []
     end
   end
 
+  @doc "`list_grants/1` for a caller that must not show an empty list nobody read: the error is handed back."
+  @spec fetch_grants(String.t()) :: {:ok, [{AclRegistry.operation(), AclRegistry.resource()}]} | {:error, term()}
+  def fetch_grants(username), do: AclServer.list_grants(server_id(), username)
+
   @doc "Every grant across all users as `{username, operation, resource}` (empty on error)."
   @spec list_all() :: [AclRegistry.grant()]
   def list_all do
-    case AclServer.list_all(server_id()) do
+    case fetch_all() do
       {:ok, grants} -> grants
       {:error, _reason} -> []
+    end
+  end
+
+  @doc """
+  `list_all/0` for a caller that must not show an account with no grants because nobody could read them: an
+  unreachable replica is `{:error, reason}`.
+  """
+  @spec fetch_all() :: {:ok, [AclRegistry.grant()]} | {:error, term()}
+  def fetch_all, do: AclServer.list_all(server_id())
+
+  @doc """
+  How many grants cover `topic`, by its name or by a prefix of it, from the local replica, or
+  `{:error, :unavailable}` when the replica did not answer: a caller that shows the number must not show a 0 nobody
+  counted.
+  """
+  @spec count_covering(String.t()) :: {:ok, non_neg_integer()} | {:error, :unavailable}
+  def count_covering(topic) do
+    case AclServer.count_covering(server_id(), topic) do
+      {:ok, count} -> {:ok, count}
+      {:error, _reason} -> {:error, :unavailable}
     end
   end
 

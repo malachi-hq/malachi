@@ -22,18 +22,28 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :storage, :flush],
     [:malachi, :storage, :integrity],
     [:malachi, :storage, :failure],
+    [:malachi, :storage, :sealed_with_loss],
     [:malachi, :storage, :scrub],
     [:malachi, :cluster, :orphaned_fence],
     [:malachi, :cluster, :fence_reconciled],
     [:malachi, :cluster, :sealed_copies_settled],
     [:malachi, :cluster, :reconcile_degraded],
+    [:malachi, :cluster, :dist_busy],
     [:malachi, :retention, :skip],
+    [:malachi, :ttl, :filtered],
     [:malachi, :purge, :done],
     [:malachi, :retention, :expire],
     [:malachi, :retention, :orphan_left],
     [:malachi, :retention, :orphan_removed],
     [:malachi, :retention, :unresolved_policy],
     [:malachi, :retention, :held],
+    [:malachi, :retention, :group_lag],
+    [:malachi, :retention, :pinned],
+    [:malachi, :retention, :pin_override],
+    [:malachi, :consumer, :group_lag],
+    [:malachi, :heal, :blocked_ranges],
+    [:malachi, :backlog, :measured],
+    [:malachi, :backlog, :refused],
     [:malachi, :retention, :sweep],
     [:malachi, :process, :unexpected_message]
   ]
@@ -97,6 +107,10 @@ defmodule Malachi.Telemetry.MetricsReporter do
     Metrics.record_storage_failure(reason)
   end
 
+  def handle_event([:malachi, :storage, :sealed_with_loss], measurements, _metadata, _config) do
+    Metrics.record_sealed_with_loss(measurements.exact, measurements.ceiling)
+  end
+
   def handle_event([:malachi, :storage, :scrub], measurements, _metadata, _config) do
     Metrics.record_scrub_pass(measurements.verified, measurements.repaired, measurements.unrepairable)
   end
@@ -120,6 +134,10 @@ defmodule Malachi.Telemetry.MetricsReporter do
     Metrics.record_reconcile_degraded(reason, count)
   end
 
+  def handle_event([:malachi, :cluster, :dist_busy], _measurements, %{peer: peer, sender: sender}, _config) do
+    Metrics.record_dist_busy(peer, sender)
+  end
+
   def handle_event([:malachi, :retention, :skip], %{offsets: offsets}, metadata, _config) do
     Metrics.record_retention_skip(
       metadata.topic,
@@ -131,8 +149,12 @@ defmodule Malachi.Telemetry.MetricsReporter do
     )
   end
 
-  def handle_event([:malachi, :retention, :expire], %{bytes: bytes}, %{topic: topic, result: result}, _config) do
-    Metrics.record_retention_expire(topic, bytes, result)
+  def handle_event([:malachi, :retention, :expire], %{bytes: bytes}, metadata, _config) do
+    Metrics.record_retention_expire(metadata.topic, bytes, metadata.result, metadata.cause)
+  end
+
+  def handle_event([:malachi, :ttl, :filtered], %{offsets: offsets}, %{topic: topic}, _config) do
+    Metrics.record_ttl_filtered(topic, offsets)
   end
 
   def handle_event([:malachi, :retention, :orphan_left], %{count: count}, %{topic: topic}, _config) do
@@ -149,7 +171,35 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :retention, :held], _measurements, %{held: held}, _config) do
     # The handler runs in the process that emitted the event, the coordinator that swept: its own rows.
-    Metrics.record_retention_held(self(), held)
+    Metrics.record_retention_report(:held, self(), held)
+  end
+
+  def handle_event([:malachi, :retention, :group_lag], _measurements, %{lags: lags}, _config) do
+    Metrics.record_retention_report(:group_lag, self(), lags)
+  end
+
+  def handle_event([:malachi, :retention, :pinned], _measurements, %{pinned: pinned}, _config) do
+    Metrics.record_retention_report(:pinned, self(), pinned)
+  end
+
+  def handle_event([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap}, _config) do
+    Metrics.record_retention_pin_override(topic, cap, segments)
+  end
+
+  def handle_event([:malachi, :consumer, :group_lag], _measurements, %{lags: lags, unmeasured: unmeasured}, _config) do
+    Metrics.record_group_lag(self(), lags, unmeasured)
+  end
+
+  def handle_event([:malachi, :heal, :blocked_ranges], %{ranges: ranges}, %{segments: segments}, _config) do
+    Metrics.record_blocked_ranges(self(), if(ranges, do: segments))
+  end
+
+  def handle_event([:malachi, :backlog, :measured], _measurements, %{backlogs: backlogs}, _config) do
+    Metrics.record_retention_report(:backlog, self(), backlogs)
+  end
+
+  def handle_event([:malachi, :backlog, :refused], %{count: count}, %{topic: topic}, _config) do
+    Metrics.record_backlog_refused(topic, count)
   end
 
   def handle_event([:malachi, :retention, :sweep], %{duration_us: duration_us}, _metadata, _config) do

@@ -35,6 +35,13 @@ defmodule Malachi.Cluster.LeaseReconciler do
   @spec reconcile_now(GenServer.server()) :: :ok
   def reconcile_now(server), do: GenServer.call(server, :reconcile_now)
 
+  @doc """
+  Runs `fun` in the reconciler's process, between two passes, for a caller whose work must not interleave with one.
+  Exits when it does not finish within `timeout` ms.
+  """
+  @spec run(GenServer.server(), (-> any()), timeout()) :: :ok
+  def run(server, fun, timeout \\ 5_000), do: GenServer.call(server, {:run, fun}, timeout)
+
   @doc "The last machine version status seen for the watched member (`:ok` when nothing is watched)."
   @spec version_status(GenServer.server()) :: MachineVersion.status()
   def version_status(server), do: GenServer.call(server, :version_status)
@@ -59,6 +66,11 @@ defmodule Malachi.Cluster.LeaseReconciler do
 
   @impl true
   def handle_call(:reconcile_now, _from, state), do: {:reply, :ok, reconcile(state)}
+
+  def handle_call({:run, fun}, _from, state) do
+    _ = fun.()
+    {:reply, :ok, state}
+  end
 
   def handle_call(:version_status, _from, state), do: {:reply, state.version_status, state}
 

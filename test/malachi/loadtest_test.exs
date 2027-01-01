@@ -293,7 +293,7 @@ defmodule Malachi.LoadtestTest do
     test "pages pushed while a stream worker's streams are opening are counted" do
       # two ranges, each open followed at once by a page of three: the first range's page comes while the
       # second is still opening, inside the measured run, and counts as the second's does
-      stub = StreamStub.start(%{29 => {:push_on_open, ["a", "b", "c"]}})
+      stub = StreamStub.start(%{39 => {:push_on_open, ["a", "b", "c"]}})
       StreamStub.set_routes(stub, 1, [{0, 0, 128}, {1, 128, 256}])
 
       try do
@@ -317,18 +317,18 @@ defmodule Malachi.LoadtestTest do
     end
 
     test "a fetch the broker sheds is counted as shed, and one redirected or dropped is no op and no error" do
-      with_stub(%{31 => {:error, "overloaded"}}, fn stub ->
+      with_stub(%{40 => {:error, "overloaded"}}, fn stub ->
         r = run(scenario: :fetch, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
         assert r.overloaded > 0 and r.errors == 0 and r.ops == 0
       end)
 
-      with_stub(%{31 => {:error, "moved"}}, fn stub ->
+      with_stub(%{40 => {:error, "moved"}}, fn stub ->
         r = run(scenario: :fetch, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
         assert r.redirects > 0 and r.route_refreshes > 0
         assert r.errors == 0 and r.ops == 0
       end)
 
-      with_stub(%{31 => :close}, fn stub ->
+      with_stub(%{40 => :close}, fn stub ->
         r = run(scenario: :fetch, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
         assert r.dropped > 0
         assert r.errors == 0 and r.ops == 0
@@ -356,7 +356,7 @@ defmodule Malachi.LoadtestTest do
             {:ok, closed} = :inet.port(listen)
             :gen_tcp.close(listen)
             StreamStub.set_advertised_port(stub, closed)
-            StreamStub.set_override(stub, 31, :close)
+            StreamStub.set_override(stub, 40, :close)
           end)
 
         r = run(scenario: :fetch, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
@@ -378,7 +378,7 @@ defmodule Malachi.LoadtestTest do
           spawn(fn ->
             PollingHelper.wait_until!(fn -> StreamStub.fetched(stub) > 0 end)
             StreamStub.set_override(stub, 25, {:error, "no_such_topic"})
-            StreamStub.set_override(stub, 31, :close)
+            StreamStub.set_override(stub, 40, :close)
           end)
 
         r = run(scenario: :fetch, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
@@ -391,7 +391,7 @@ defmodule Malachi.LoadtestTest do
     end
 
     test "a consume stream the broker closes with a refusal mid-run is an error under it, once, and is not read again" do
-      with_stub(%{29 => {:push_on_open, ["a"]}}, fn stub ->
+      with_stub(%{39 => {:push_on_open, ["a"]}}, fn stub ->
         refuse = refuse_first_consume(stub)
         r = run(scenario: :stream, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
         Process.exit(refuse, :kill)
@@ -405,7 +405,7 @@ defmodule Malachi.LoadtestTest do
 
     test "a range refused at its open is an error, once, while the other ranges are read throughout" do
       # two ranges: the first open is answered with a page, the second refused
-      with_stub(%{29 => {:after, 1, {:push_on_open, ["a", "b"]}, {:error, "permission_denied"}}}, fn stub ->
+      with_stub(%{39 => {:after, 1, {:push_on_open, ["a", "b"]}, {:error, "permission_denied"}}}, fn stub ->
         StreamStub.set_routes(stub, 1, [{0, 0, 128}, {1, 128, 256}])
 
         # once both opens came, one more page on the stream that opened: the last stream the stub opened
@@ -424,7 +424,9 @@ defmodule Malachi.LoadtestTest do
               backlog: 0,
               expired: 0,
               expired_exact: true,
-              batch: batch
+              source: 0,
+              layout: :positioned,
+              batches: [{nil, batch}]
             }
 
             StreamStub.push(stub, Wire.encode_ok(corr, IO.iodata_to_binary(Wire.encode_push(:records, page))))
@@ -440,12 +442,12 @@ defmodule Malachi.LoadtestTest do
     end
 
     test "a consume stream refused by the subscribe quota, or overloaded, is counted as shed, not as an error" do
-      with_stub(%{29 => {:error, "rate_limited"}}, fn stub ->
+      with_stub(%{39 => {:error, "rate_limited"}}, fn stub ->
         r = run(scenario: :stream, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
         assert r.rate_limited == 1 and r.errors == 0
       end)
 
-      with_stub(%{29 => {:error, "overloaded"}}, fn stub ->
+      with_stub(%{39 => {:error, "overloaded"}}, fn stub ->
         r = run(scenario: :stream, connections: 1, prepopulate: 0, port: stub.port, topic: "t")
         assert r.overloaded == 1 and r.errors == 0
       end)
@@ -453,18 +455,18 @@ defmodule Malachi.LoadtestTest do
 
     test "pages and fetches inside the warmup are not counted; a refusal inside it is" do
       # the page comes as the stream opens, at the barrier: inside the warmup
-      with_stub(%{29 => {:push_on_open, ["a", "b"]}}, fn stub ->
+      with_stub(%{39 => {:push_on_open, ["a", "b"]}}, fn stub ->
         r = run(scenario: :stream, connections: 1, prepopulate: 0, warmup: 1, port: stub.port, topic: "t")
         assert r.records == 0 and r.ops == 0
       end)
 
-      with_stub(%{29 => {:error, "permission_denied"}}, fn stub ->
+      with_stub(%{39 => {:error, "permission_denied"}}, fn stub ->
         r = run(scenario: :stream, connections: 1, prepopulate: 0, warmup: 1, port: stub.port, topic: "t")
         assert r.error_reasons == %{"permission_denied" => 1}
       end)
 
       # three fetches answered at once, inside the warmup; every later one finds its connection closed
-      with_stub(%{31 => {:after, 3, :close}}, fn stub ->
+      with_stub(%{40 => {:after, 3, :close}}, fn stub ->
         r = run(scenario: :fetch, connections: 1, prepopulate: 0, warmup: 1, port: stub.port, topic: "t")
         assert r.ops == 0 and r.errors == 0
       end)
@@ -719,6 +721,15 @@ defmodule Malachi.LoadtestTest do
       end)
     end
 
+    test "an append refused over the topic's backlog quota is counted apart, and not sent again" do
+      with_stream_server(%{27 => {:after, 1, {:refuse_append, "backlog_full"}, :default}}, fn port, stub ->
+        r = run(scenario: :produce, connections: 1, batch: 2, port: port, topic: "t")
+        assert r.backlog_full == StreamStub.refused(stub) and r.backlog_full == 1
+        assert r.errors == 0 and r.error_reasons == %{}
+        assert r.overloaded == 0 and r.rate_limited == 0
+      end)
+    end
+
     # `not_primary` and `sealed` refuse an append the broker stored nothing of because a roll placed its
     # range's next segment on another node: the producer sends it again as routing, so a run over a normal
     # roll records no error, and a prepopulate over one does not fail its setup.
@@ -936,6 +947,130 @@ defmodule Malachi.LoadtestTest do
       if is_function(fun, 2), do: fun.(stub.port, stub), else: fun.(stub.port)
     after
       StreamStub.stop(stub)
+    end
+  end
+
+  describe "a fixed record count" do
+    test "ends the window on the count, over every connection, without waiting for the duration" do
+      t = topic("records")
+      started = System.monotonic_time(:millisecond)
+      r = run(scenario: :produce, connections: 3, batch: 5, records: 60, duration: 30, topic: t)
+
+      assert r.target_reached == true
+      assert r.target_records == 60
+      # every append acknowledged counts, the ones under way when the count was met included: at most two a
+      # connection, one in flight and the batch its client held to send after it
+      assert r.records in 60..(60 + 3 * 2 * 5)
+      assert r.errors == 0
+      assert length(ReadBack.values(Malachi.LogBroker, t)) == r.records
+
+      # the duration is a ceiling the run did not wait for, and the rate divides by the time it really took
+      assert System.monotonic_time(:millisecond) - started < 25_000
+      assert r.duration_s < 25
+      assert r.records_per_s == round(r.records / r.duration_s)
+    end
+
+    test "is timed to its last acknowledgement, the appends in flight when the count was met included" do
+      # The first 20 appends are acknowledged at once and the rest a second late: the count is met at once, and
+      # whatever was in flight by then is acknowledged, and counted, a second later.
+      with_stream_server(%{}, fn port, stub ->
+        StreamStub.set_appends(stub, {:late_after, 20, 1_000})
+
+        r =
+          run(
+            scenario: :produce,
+            connections: 1,
+            batch: 1,
+            records: 20,
+            warmup: 0,
+            duration: 30,
+            port: port,
+            topic: "t"
+          )
+
+        assert r.target_reached == true
+        assert r.records > 20
+        assert r.duration_s >= 1.0 and r.duration_s < 5
+      end)
+    end
+
+    test "is not timed to the end of the run, which waits out the appends never acknowledged" do
+      # the first 20 appends acknowledged at once and none after them within the run: it lasts its whole
+      # 3-second duration waiting, and the count is still timed to its 20th acknowledgement
+      with_stream_server(%{}, fn port, stub ->
+        StreamStub.set_appends(stub, {:late_after, 20, 60_000})
+        started = System.monotonic_time(:millisecond)
+
+        r =
+          run(scenario: :produce, connections: 1, batch: 1, records: 20, warmup: 0, duration: 3, port: port, topic: "t")
+
+        assert System.monotonic_time(:millisecond) - started >= 3_000
+        assert {r.target_reached, r.records} == {true, 20}
+        assert r.duration_s < 1
+      end)
+    end
+
+    test "leaves the warmup out of the count" do
+      t = topic("records_warmup")
+      r = run(scenario: :produce, connections: 1, batch: 1, records: 20, warmup: 1, duration: 30, topic: t)
+
+      assert r.target_reached == true
+      assert r.records in 20..22
+      assert length(ReadBack.values(Malachi.LogBroker, t)) > r.records
+    end
+
+    test "not met before the duration ends is said in the report and on stderr" do
+      warning =
+        capture_io(:stderr, fn ->
+          r = run(scenario: :produce, connections: 1, batch: 1, records: 1_000_000_000, topic: topic("records_short"))
+          assert r.target_reached == false
+          assert r.records > 0
+          assert r.duration_s > 0 and r.duration_s < 20
+          send(self(), {:records, r.records})
+        end)
+
+      assert_received {:records, records}
+      assert warning =~ "#{records} of the 1000000000 records asked for were acknowledged before --duration ended"
+    end
+
+    test "with nothing acknowledged reports its duration and a count not met" do
+      for key <- [:publish_rate_limit, :publish_rate_window_ms] do
+        prior = Application.get_env(:malachi, key)
+        on_exit(fn -> Application.put_env(:malachi, key, prior) end)
+      end
+
+      # a batch over the whole quota is refused every time
+      Application.put_env(:malachi, :publish_rate_limit, 1)
+      Application.put_env(:malachi, :publish_rate_window_ms, 60_000)
+      RateLimiter.reset_bucket("admin", :publish)
+
+      capture_io(:stderr, fn ->
+        r = run(scenario: :produce, connections: 1, batch: 10, records: 5, topic: topic("records_none"))
+        send(self(), {:report, r})
+      end)
+
+      assert_received {:report, r}
+      assert {r.records, r.target_reached, r.duration_s, r.records_per_s} == {0, false, 1, 0}
+    end
+
+    test "a run measured by time reports no count" do
+      r = run(scenario: :produce, connections: 1, topic: topic("records_unset"))
+      assert {r.target_records, r.target_reached, r.duration_s} == {nil, nil, 1}
+    end
+
+    test "is in the reproduce command only when it was asked for" do
+      assert Loadtest.reproduce_command(records: 1000) =~ " --records=1000 "
+      refute Loadtest.reproduce_command([]) =~ "--records"
+    end
+
+    test "that is not a positive integer, or is asked of another scenario, is refused up front" do
+      for bad <- [0, -5, 1.5] do
+        assert_raise ArgumentError, ~r/records must be a positive integer/, fn -> Loadtest.run(records: bad) end
+      end
+
+      assert_raise ArgumentError, "records only applies to the :produce scenario", fn ->
+        Loadtest.run(records: 10, scenario: :fetch)
+      end
     end
   end
 
@@ -1581,7 +1716,7 @@ defmodule Malachi.LoadtestTest do
     end
 
     test "fetch, user and acl errors keep their reason too" do
-      for {scenario, key} <- [{:fetch, 31}, {:user, Wire.create_user_key()}, {:acl, Wire.grant_acl_key()}] do
+      for {scenario, key} <- [{:fetch, 40}, {:user, Wire.create_user_key()}, {:acl, Wire.grant_acl_key()}] do
         r =
           with_stream_server(%{key => {:error, "no_such_range"}}, fn port ->
             run(port: port, scenario: scenario, connections: 1, prepopulate: 0, topic: "why_#{scenario}")
@@ -1596,7 +1731,7 @@ defmodule Malachi.LoadtestTest do
       # `overloaded` and `rate_limited` keep their own counters instead of entering the reason breakdown,
       # and a refusal at the open, which comes at the barrier, is counted inside the warmup too.
       r =
-        with_stream_server(%{29 => {:error, "rate_limited"}}, fn port ->
+        with_stream_server(%{39 => {:error, "rate_limited"}}, fn port ->
           run(port: port, scenario: :stream, connections: 1, prepopulate: 0, warmup: 1, topic: "shed_stream")
         end)
 

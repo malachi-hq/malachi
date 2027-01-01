@@ -26,7 +26,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
     defaults = [
       metadata_source: fn -> with_sealed([{"old", 0, 100, 1_000}, {"new", 1, 100, 9_500}]) end,
-      expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end,
+      expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end,
       policy: %{max_age_ms: 5_000},
       policies: fn -> {:ok, %{}} end,
       clock: fn -> 10_000 end,
@@ -47,15 +47,77 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
   test "expire_segment receives the segment's full metadata (for its replica set)" do
     test_pid = self()
-    server = start(expire_segment: fn segment -> send(test_pid, {:expired, segment}) end)
+    server = start(expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment}) end)
 
     RetentionCoordinator.run_now(server)
     assert_receive {:expired, %{id: "old", replica_set: [:b1], state: :sealed}}
   end
 
+  describe "a removal for the TTL that failed" do
+    # Two topics alike: a segment gone by its messages' TTL, one gone by its age, and the active one.
+    defp by_ttl_and_age do
+      for topic <- ["t", "u"], reduce: Metadata.new() do
+        metadata ->
+          range = {topic, 0}
+
+          for command <- [
+                {:create_topic, topic, 4},
+                {:register_segment, range, {range, 0}, [:b1], 0},
+                {:seal_segment, {range, 0}, 1, 100, 100, 1_000, [], {:all, 10}},
+                {:register_segment, range, {range, 1}, [:b1], 1},
+                {:seal_segment, {range, 1}, 1, 100, 100, 1_000, [], :some},
+                {:register_segment, range, {range, 2}, [:b1], 2}
+              ],
+              reduce: metadata do
+            metadata ->
+              {metadata, reply} = Metadata.apply(metadata, command)
+              refute match?({:error, _}, reply)
+              metadata
+          end
+      end
+    end
+
+    defp sweep_answering(reply, now_ms \\ 100_000) do
+      test_pid = self()
+
+      expire = fn segment, cause ->
+        send(test_pid, {:tried, segment.id, cause})
+        if segment.id == {{"t", 0}, 0}, do: reply, else: :ok
+      end
+
+      [metadata_source: &by_ttl_and_age/0, expire_segment: expire, clock: fn -> now_ms end]
+      |> start()
+      |> RetentionCoordinator.run_now()
+      |> Enum.sort()
+    end
+
+    test "leaves the rest of its range to the next sweep, and no other range" do
+      for reply <- [{:error, :call_failed}, {:error, :migrating}] do
+        assert sweep_answering(reply) == [{{"t", 0}, 0}, {{"u", 0}, 0}, {{"u", 0}, 1}]
+        assert_received {:tried, {{"t", 0}, 0}, :ttl}
+        refute_received {:tried, {{"t", 0}, 1}, _cause}
+        assert_received {:tried, {{"u", 0}, 1}, :retention}
+      end
+    end
+
+    # The next sweep would remove it for the TTL, past a neighbour already gone for its age.
+    test "is any that failed on a segment the TTL can remove later, though it went for its age this time" do
+      assert sweep_answering({:error, :call_failed}, 10_000) == [{{"t", 0}, 0}, {{"u", 0}, 0}, {{"u", 0}, 1}]
+      assert_received {:tried, {{"t", 0}, 0}, :retention}
+      refute_received {:tried, {{"t", 0}, 1}, _cause}
+    end
+
+    test "holds nothing back when the segment was gone already, or is the last its range sealed" do
+      for reply <- [:ok, {:error, :no_such_segment}, {:error, :last_segment}] do
+        assert length(sweep_answering(reply)) == 4
+        assert_received {:tried, {{"t", 0}, 1}, :retention}
+      end
+    end
+  end
+
   test "a sweep runs on the tick" do
     test_pid = self()
-    _server = start(expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end, interval: 20)
+    _server = start(expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end, interval: 20)
 
     # no synchronous run_now: the scheduled tick drives it
     assert_receive {:expired, "old"}, 1_000
@@ -66,7 +128,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
     _server =
       start(
-        expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end,
+        expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end,
         interval: 20,
         leader?: fn -> false end
       )
@@ -177,7 +239,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       RetentionCoordinator.start_link(
         metadata_source: fn -> BrokerServer.metadata(broker) end,
         # the real expire function, pointed at this test's broker
-        expire_segment: &Malachi.Application.expire_segment(&1, broker),
+        expire_segment: &Malachi.Application.expire_segment(&1, broker, &2),
         policy: %{max_age_ms: 5_000},
         clock: fn -> System.system_time(:millisecond) + 60_000 end,
         interval: 60_000
@@ -214,7 +276,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       {:ok, coordinator} =
         RetentionCoordinator.start_link(
           metadata_source: metadata_source,
-          expire_segment: &Malachi.Application.expire_segment(&1, broker),
+          expire_segment: &Malachi.Application.expire_segment(&1, broker, &2),
           policy: %{max_age_ms: 0},
           clock: fn -> System.system_time(:millisecond) + 60_000 end,
           interval: 60_000
@@ -324,6 +386,183 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
     end
   end
 
+  describe "listed consumer groups" do
+    setup do
+      parent = self()
+      handler = "group-lag-#{System.unique_integer([:positive])}"
+      marker = make_ref()
+
+      :telemetry.attach(
+        handler,
+        [:malachi, :retention, :group_lag],
+        fn _event, measurements, metadata, _config ->
+          if Process.get(:lag_marker) == marker, do: send(parent, {:lag, measurements, metadata.lags})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      {metadata, :ok} =
+        Metadata.apply(with_sealed([{"s0", 0, 100, 1_000}]), {:bind_topic_policy, "t", "p"})
+
+      # A name of this test's own: the log captured below holds the lines of other async modules too.
+      group = "slow_#{System.unique_integer([:positive])}"
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, group, "t"}, 1_000)
+      policies = fn -> {:ok, %{"p" => %{consumer_groups: [group], retention: %{max_age_ms: 10_000}}}} end
+
+      # What the coordinator reads, changed by the test between sweeps.
+      {:ok, world} = Agent.start_link(fn -> %{metadata: metadata, now: 5_000, leader?: true} end)
+
+      opts = [
+        policies: policies,
+        metadata_source: fn ->
+          Process.put(:lag_marker, marker)
+          Agent.get(world, & &1.metadata) || exit(:unreadable)
+        end,
+        clock: fn -> Agent.get(world, & &1.now) end,
+        leader?: fn -> Agent.get(world, & &1.leader?) end
+      ]
+
+      %{opts: opts, world: world, metadata: metadata, group: group}
+    end
+
+    defp put(world, key, value), do: Agent.update(world, &Map.put(&1, key, value))
+
+    defp lines_naming(name, fun), do: length(String.split(capture_log(fun), name)) - 1
+
+    test "a group is reported every sweep and logged once per crossing",
+         %{opts: opts, world: world, group: group} = ctx do
+      server = start(opts)
+      warnings = fn -> lines_naming(group, fn -> RetentionCoordinator.run_now(server) end) end
+      assert warnings.() == 0
+      assert_receive {:lag, %{groups: 1}, %{{^group, "t"} => %{unread_bytes: 100, headroom_ms: 6_000}}}
+
+      put(world, :now, 10_000)
+      assert warnings.() == 1
+      assert warnings.() == 0
+      assert_receive {:lag, _measurements, %{{^group, "t"} => %{headroom_ms: 1_000, near_expiry: true}}}
+
+      # a sweep that cannot read the metadata neither reports nor forgets what it warned about
+      flush()
+      put(world, :metadata, nil)
+      assert capture_log(fn -> assert RetentionCoordinator.run_now(server) == [] end) =~ "unreadable"
+      refute_received {:lag, _measurements, _lags}
+      put(world, :metadata, ctx.metadata)
+      assert warnings.() == 0
+
+      # it read on, then fell behind again
+      {caught_up, :ok} =
+        Metadata.apply(ctx.metadata, {:commit_offset, group, "t", %{{"t", 0} => {0, 1}}, Bitwise.bsl(1, 32)}, 9_000)
+
+      put(world, :metadata, caught_up)
+      assert warnings.() == 0
+      put(world, :metadata, ctx.metadata)
+      assert warnings.() == 1
+    end
+
+    test "a node that stops leading clears its report", %{opts: opts, world: world} do
+      _server = start(Keyword.put(opts, :interval, 20))
+      assert_receive {:lag, %{groups: 1}, _lags}, 1_000
+      put(world, :leader?, false)
+      assert_receive {:lag, %{groups: 0}, lags}, 1_000
+      assert lags == %{}
+    end
+
+    test "a node that leads again warns again, and one that stopped reports nothing pinned", ctx do
+      topic = "lead_#{System.unique_integer([:positive])}"
+      {metadata, :ok} = Metadata.apply(with_sealed([{topic, 0, 100, 1_000}], topic), {:bind_topic_policy, topic, "p"})
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, ctx.group, topic}, 1_000)
+      put(ctx.world, :metadata, metadata)
+      retention = %{max_age_ms: 0, max_pin_age_ms: 60_000, max_pin_bytes: 100}
+      policies = fn -> {:ok, %{"p" => %{consumer_groups: [ctx.group], retention: retention}}} end
+      server = start(Keyword.merge(ctx.opts, policies: policies, interval: 3_600_000))
+      # a tick, which is what the leader gate belongs to, answered for by the call after it
+      tick = fn -> lines_naming(topic, fn -> {send(server, :tick), :sys.get_state(server)} end) end
+      pinned? = fn -> Enum.any?(Malachi.Metrics.retention_snapshot().pinned, &(&1.topic == topic)) end
+
+      # near the byte cap: one line when it starts, and none while it lasts
+      assert {tick.(), tick.(), pinned?.()} == {1, 0, true}
+      put(ctx.world, :leader?, false)
+      assert {tick.(), pinned?.()} == {0, false}
+      put(ctx.world, :leader?, true)
+      assert {tick.(), pinned?.()} == {1, true}
+    end
+
+    test "what a cap releases counts once it is deleted, not while the delete is refused", ctx do
+      topic = "refused_#{System.unique_integer([:positive])}"
+      segments = for i <- 0..1, do: {"#{topic}-#{i}", i, 100, 1_000}
+      {metadata, :ok} = Metadata.apply(with_sealed(segments, topic), {:bind_topic_policy, topic, "p"})
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, ctx.group, topic}, 1_000)
+      put(ctx.world, :metadata, metadata)
+      put(ctx.world, :refused, ["#{topic}-0", "#{topic}-1"])
+      retention = %{max_age_ms: 0, max_pin_age_ms: 1_000, max_pin_bytes: 1_000}
+      policies = fn -> {:ok, %{"p" => %{consumer_groups: [ctx.group], retention: retention}}} end
+
+      expire = fn segment, _cause ->
+        if segment.id in Agent.get(ctx.world, & &1.refused), do: {:error, :migrating}, else: :ok
+      end
+
+      server = start(Keyword.merge(ctx.opts, policies: policies, expire_segment: expire))
+      overrides = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pin_overrides, &(&1.topic == topic)) end
+      sweep = fn -> capture_log(fn -> assert length(RetentionCoordinator.run_now(server)) == 2 end) end
+
+      refute sweep.() =~ "retention.max_pin_age_ms"
+      refute sweep.() =~ topic
+      assert overrides.() == []
+
+      put(ctx.world, :refused, ["#{topic}-1"])
+      assert sweep.() =~ topic
+      assert overrides.() == [%{topic: topic, cap: :age, segments: 1}]
+    end
+
+    test "what the pin keeps and what its caps release are reported, each logged once per crossing", ctx do
+      topic = "pin_#{System.unique_integer([:positive])}"
+      segments = for i <- 0..2, do: {"#{topic}-#{i}", i, 100, 1_000}
+      {metadata, :ok} = Metadata.apply(with_sealed(segments, topic), {:bind_topic_policy, topic, "p"})
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, ctx.group, topic}, 1_000)
+      put(ctx.world, :metadata, metadata)
+
+      policies = fn ->
+        retention = %{max_age_ms: 0, max_pin_age_ms: 60_000, max_pin_bytes: Agent.get(ctx.world, & &1.cap)}
+        {:ok, %{"p" => %{consumer_groups: [ctx.group], retention: retention}}}
+      end
+
+      group = ctx.group
+      server = start(Keyword.merge(ctx.opts, policies: policies, expire_segment: fn _segment, _cause -> :ok end))
+      pinned = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pinned, &(&1.topic == topic)) end
+      overrides = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pin_overrides, &(&1.topic == topic)) end
+
+      put(ctx.world, :cap, 1_000)
+      refute capture_log(fn -> assert RetentionCoordinator.run_now(server) == [] end) =~ topic
+      assert [%{group: ^group, reader: :group, segments: 3, bytes: 300}] = pinned.()
+
+      put(ctx.world, :cap, 300)
+      log = capture_log(fn -> assert RetentionCoordinator.run_now(server) == [] end)
+      assert log =~ "300" and log =~ topic
+      refute capture_log(fn -> RetentionCoordinator.run_now(server) end) =~ topic
+
+      put(ctx.world, :cap, 200)
+      log = capture_log(fn -> assert RetentionCoordinator.run_now(server) == ["#{topic}-0"] end)
+      assert log =~ "retention.max_pin_bytes"
+      assert overrides.() == [%{topic: topic, cap: :bytes, segments: 1}]
+
+      put(ctx.world, :now, 70_000)
+      log = capture_log(fn -> assert length(RetentionCoordinator.run_now(server)) == 3 end)
+      assert log =~ "retention.max_pin_age_ms"
+      assert %{topic: topic, cap: :age, segments: 3} in overrides.()
+      assert pinned.() == []
+    end
+
+    defp flush do
+      receive do
+        {:lag, _measurements, _lags} -> flush()
+      after
+        0 -> :ok
+      end
+    end
+  end
+
   describe "sweep telemetry" do
     # Each test sweeps its own topic, so events from the other tests of this async module are ignored.
     setup do
@@ -358,7 +597,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
       start(
         metadata_source: fn -> metadata end,
-        expire_segment: fn segment ->
+        expire_segment: fn segment, _cause ->
           Process.put(:retention_test_topic, topic)
           expire_segment.(segment)
         end

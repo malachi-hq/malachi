@@ -102,7 +102,8 @@ Enforcement happens at the boundary through `Authorization.allow?`: admin, then 
 the default non-strict mode), then the ACL, which is consulted through a lazy thunk so the hot path only
 pays for the read when it needs it. The non-strict default keeps the global permission as a wildcard, so
 enabling ACLs breaks nothing; `MALACHI_ACL_STRICT=true` denies by default, requiring admin or an explicit
-grant. Reads fail closed: an unavailable store denies. Deleting a user revokes their grants.
+grant. Reads fail closed: an unavailable store denies. Deleting a user revokes their grants, and
+ends their sessions and wire connections on every node (`Malachi.Auth.RemovedUsers`).
 
 Multi-tenancy (a tenant/namespace hierarchy for real isolation) is a deliberate future addition.
 
@@ -114,6 +115,36 @@ connection drops on restart anyway, making re-login cheap; and the only cross-no
 low-traffic dashboard. Sessions are otherwise hardened: 32 random bytes per token, IP binding on by
 default, expiry, and hijack detection (`Malachi.Auth.SessionManager`).
 
+The price is paid when an operator revokes one: every node is asked for it, by its digest, and the node that holds
+it does the revoking (`Malachi.Sessions`). A node that does not answer is named, since it may hold the session. A
+wire connection is only authenticated once, when it logs in, so revoking a session also closes the connection
+it opened, which `Malachi.ConnectionRegistry` keeps track of.
+
+### API tokens are replicated, hashed, and read-only
+
+A machine that reads over HTTP had only sessions, so the Prometheus stacks kept the admin password in a sidecar
+that logged in to every node again every half hour. An API token is a separate credential
+(`Malachi.Auth.ApiToken`): replicated, because it must work on every node and survive a restart; written only
+when created or revoked, so it has none of the churn that keeps sessions out of `ra`.
+
+- **At rest** it is the SHA-256 of 256 random bits. A slow password hash defends a guessable secret, and this
+  one is not; it would only make each scrape cost what a login costs.
+- **Its ceiling is `viewer`**, never above its owner's current role, and it carries no wire permission. There
+  is no scope per route: one route table decides, as for everyone else. Mutations need
+  more than `viewer`, so the table refuses them; `Malachi.Console.Access.read_only?/1` tells a handler the same
+  thing whatever its route requires.
+- **Each request reads the local replica**, as the role already did, so admitting a token needs no leader and no
+  quorum. The price is that a node cut off from the leader admits a revoked token until it rejoins,
+  unless `MALACHI_ISOLATED_NODE_CUTOFF_MS` is set (off by default; see the
+  [authentication guide](guides/authentication.md#a-node-cut-off-from-the-cluster)).
+- **Expiry is optional and fixed at creation**, from the leader's clock; there is no renewal. Rotation is a
+  second token and a revocation. An expired token is refused, not removed: its record stays until it is revoked or
+  its owner is deleted, and nothing limits how many a user holds.
+
+Tokens join the user registry, a Raft group with a member on every node. That is already broader global
+state than NorthGuard keeps, the divergence the console roles below accepted; tokens add to it and touch no
+vnode, and nothing on the produce, consume or replication paths reads them.
+
 ### Runtime management on four surfaces
 
 User and ACL lifecycle is manageable at runtime, not only at boot, through four surfaces that share the
@@ -122,6 +153,10 @@ api_keys), a **REST API** on the dashboard, a **Node CLI** (`scripts/user.js`, `
 **mix tasks** (`mix malachi.user`, `mix malachi.acl`) that reach a named running node over Erlang
 distribution. The RPC boilerplate is shared through `Malachi.CLI.Rpc`. Passwords cross the wire in the
 clear as the handshake does, so run these over TLS in production.
+
+Sessions and lockouts have two surfaces, the console's mutations under `/api/v1` and the mix tasks
+(`mix malachi.session`, `mix malachi.lockout`). Clearing a lockout goes through `ra`. Revoking a session does not:
+it runs on the node that holds the session.
 
 ### Console roles are not wire permissions (#228)
 
@@ -136,7 +171,7 @@ Both HTTP endpoints decide through `Malachi.Console.Access`, whose single route 
 requires. The session proves identity only: the role is read from the local replica on every request, so a
 change made on any node reaches every node's sessions on their next request once that node's replica has
 applied it, which revoking sessions could not do, since sessions are node-local. The read is eventually
-consistent (a partitioned node keeps the old role until it rejoins), the price of not sending every HTTP
+consistent (a partitioned node keeps the old role until it rejoins, or until its cutoff when one is set), the price of not sending every HTTP
 request to the leader.
 
 This widens what the cluster-wide user registry is used for: before, it was read at login only; now every
@@ -159,6 +194,8 @@ dashboard's `PUT /users/:u/role`, wire keys 22 (`set_role`) and 23 (`list_users_
   would remain in source. Requiring explicit provisioning for every user was rejected as too much
   onboarding friction; a generated admin is the middle path.
 - **For sessions:** replicating them was rejected for the churn and low-benefit reasons above.
+- **For machines reading over HTTP:** a longer session would still live on one node and die with it, and OIDC on
+  the HTTP side needs an identity provider a single node does not have. It remains possible beside API tokens.
 
 ## How others solve it
 

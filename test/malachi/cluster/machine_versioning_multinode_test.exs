@@ -74,11 +74,20 @@ defmodule Malachi.Cluster.MachineVersioningMultinodeTest do
            end)
   end
 
-  # A policy that sets `field` to a value its type accepts.
-  defp setting(%{path: path, type: :bound} = field),
-    do: put_in(%{}, Enum.map(path, &Access.key(&1, %{})), Map.get(field, :min, 1))
+  # A policy that sets `field` to a value its type accepts, and nothing else.
+  defp setting(field), do: set(%{}, field)
 
-  defp setting(%{path: path, type: :attribute}), do: put_in(%{}, Enum.map(path, &Access.key(&1, %{})), "rack")
+  # The same with the fields it requires, which a group new enough to know the field insists on.
+  defp complete(field) do
+    required = for %{name: name} = other <- Policy.fields(), name in Map.get(field, :requires, []), do: other
+    Enum.reduce([field | required], %{}, &set(&2, &1))
+  end
+
+  defp set(policy, %{path: path} = field), do: put_in(policy, Enum.map(path, &Access.key(&1, %{})), accepted(field))
+
+  defp accepted(%{type: :bound} = field), do: Map.get(field, :min, 1)
+  defp accepted(%{type: :attribute}), do: "rack"
+  defp accepted(%{type: :names}), do: ["billing"]
 
   # The newest policy fields, against a group caught mid rolling upgrade to the version that introduced them:
   # one member pinned just below it plays the member still on older code. A pinned member runs this
@@ -123,7 +132,7 @@ defmodule Malachi.Cluster.MachineVersioningMultinodeTest do
     await_converged([cluster], nodes, current)
 
     for field <- fields do
-      assert accepted?(command(cluster, nodes, {:define_policy, "after-#{field.name}", setting(field)}))
+      assert accepted?(command(cluster, nodes, {:define_policy, "after-#{field.name}", complete(field)}))
     end
 
     await_converged([cluster], nodes, current)

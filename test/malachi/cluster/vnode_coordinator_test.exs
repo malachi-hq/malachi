@@ -43,6 +43,12 @@ defmodule Malachi.Cluster.VnodeCoordinatorTest do
 
       metadata = App.vnode_metadata_source(name).()
       assert Metadata.get_segment(metadata, "old").state == :sealed
+      assert App.vnode_metadata_source!(name).() == metadata
+    end
+
+    test "the retention sweep's source exits instead, so the sweep is skipped and its last report stands" do
+      source = App.vnode_metadata_source!(:"no_such_vnode_#{System.unique_integer([:positive])}")
+      assert {:vnode_metadata_unavailable, _vnode, _reason} = catch_exit(source.())
     end
   end
 
@@ -54,7 +60,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorTest do
     {:ok, coordinator} =
       RetentionCoordinator.start_link(
         metadata_source: App.vnode_metadata_source(name),
-        expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end,
+        expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end,
         policy: %{max_age_ms: 5_000},
         clock: fn -> 10_000 end,
         interval: 60_000
@@ -85,7 +91,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorTest do
       spec =
         {RetentionCoordinator,
          metadata_source: App.vnode_metadata_source(vnode_id),
-         expire_segment: fn segment -> send(test_pid, {:expired, vnode_id, segment.id}) end,
+         expire_segment: fn segment, _cause -> send(test_pid, {:expired, vnode_id, segment.id}) end,
          policy: %{max_age_ms: 5_000},
          clock: fn -> 10_000 end,
          interval: 20}
@@ -129,6 +135,8 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
   """
   use ExUnit.Case, async: false
 
+  import Malachi.Test.TeardownHelper
+
   alias Malachi.Application, as: App
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.MetadataMachine
@@ -163,7 +171,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
     {:ok, pid} =
       MembershipServer.start_link(name: @membership, self_ref: {@membership, node()}, topology: topology)
 
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> stop_quietly(pid) end)
     pid
   end
 
@@ -187,7 +195,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
       )
 
     {:ok, manager} = Manager.start_link(opts)
-    on_exit(fn -> if Process.alive?(manager), do: GenServer.stop(manager) end)
+    on_exit(fn -> stop_quietly(manager) end)
     manager
   end
 

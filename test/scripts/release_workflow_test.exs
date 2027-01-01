@@ -1,10 +1,10 @@
 defmodule ReleaseWorkflowTest do
-  # main only takes reviewed pull requests, and the daily OCI run executes whatever main holds. The release
-  # workflow is the one writer to main outside a pull request, through the malachi-release App, and these are the
-  # properties that keep that exception narrow: the App's key is reachable only from main (environment plus push
-  # trigger), only the release job mints a token, the token holds contents alone, and the bump cannot release
-  # itself in a loop. A later edit that loses one of them fails here. Text checks, as workflow_hardening_test
-  # does, because the repository has no YAML parser among its test dependencies.
+  # main only takes reviewed pull requests. The release workflow is the one writer to main outside a pull
+  # request, through the malachi-release App, and these are the properties that keep that exception narrow: the
+  # App's key is reachable only from main (environment plus push trigger), only the release job mints a token, the
+  # token holds contents alone, and the bump cannot release itself in a loop. A later edit that loses one of them
+  # fails here. Text checks, as workflow_hardening_test does, because the repository has no YAML parser among its
+  # test dependencies.
   use ExUnit.Case, async: true
 
   alias Malachi.Test.WorkflowText
@@ -31,8 +31,8 @@ defmodule ReleaseWorkflowTest do
     refute jobs["release"] =~ "github-actions[bot]"
   end
 
-  test "the four jobs are the ones the checks below read, and no other job dispatches Pages", %{jobs: jobs} do
-    assert jobs |> Map.keys() |> Enum.sort() == ["announce", "docker", "release", "verify-ci"]
+  test "the six jobs are the ones the checks below read, and no other job dispatches Pages", %{jobs: jobs} do
+    assert jobs |> Map.keys() |> Enum.sort() == ["announce", "docker", "release", "tui", "tui-assets", "verify-ci"]
 
     dispatching =
       for {name, job} <- jobs, s <- steps(job), s =~ "gh workflow run pages.yml", do: {name, s}
@@ -292,6 +292,49 @@ defmodule ReleaseWorkflowTest do
     end
   end
 
+  describe "the terminal interface's archives" do
+    test "are built from the tag of a release that published a version, by a job that can only read", %{jobs: jobs} do
+      job = jobs["tui"]
+      assert job =~ ~r/^    needs: release$/m
+      assert job =~ "if: needs.release.outputs.new_version != ''"
+      assert job =~ ~r/^    permissions:\n      contents: read\n    strategy:\n/m
+      assert job =~ "ref: v${{ needs.release.outputs.new_version }}\n          persist-credentials: false\n"
+      refute job =~ "secrets."
+      refute job =~ "actions/cache"
+    end
+
+    test "each architecture is built, run where nothing else is installed, and packed", %{jobs: jobs} do
+      for {arch, platform} <- [{"x86_64", "linux/amd64"}, {"aarch64", "linux/arm64"}] do
+        assert jobs["tui"] =~ "- arch: #{arch}\n            platform: #{platform}\n"
+      end
+
+      [script] = run_scripts(jobs["tui"])
+      assert script =~ ~s(scripts/tui.sh build "$ARCH-unknown-linux-musl")
+      assert script =~ ~s(scripts/tui-static-check.sh "$PLATFORM" "tui/dist/$ARCH-unknown-linux-musl/malachi-tui")
+      assert script =~ ~s(scripts/tui-package.sh "$MALACHI_TUI_VERSION" "$ARCH" tui/dist/release)
+    end
+
+    test "the job that writes to the release holds contents write alone, and runs nothing of the repository's",
+         %{jobs: jobs} do
+      job = jobs["tui-assets"]
+      assert job =~ ~r/^    needs: \[release, tui\]$/m
+      assert job =~ ~r/^    permissions:\n      contents: write\n\n/m
+      refute job =~ "actions/checkout"
+      refute job =~ "scripts/"
+      assert length(Regex.scan(~r/secrets\.GITHUB_TOKEN/, job)) == 1
+    end
+
+    test "both archives are named in the digests, so a missing one fails the job", %{jobs: jobs} do
+      [script] = run_scripts(jobs["tui-assets"])
+
+      for arch <- ~w(x86_64 aarch64),
+          do: assert(script =~ ~s("malachi-tui-$VERSION-#{arch}-linux-musl.tar.gz"))
+
+      assert script =~ "> SHA256SUMS\n"
+      assert script =~ ~s(gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS ./*.tar.gz)
+    end
+  end
+
   describe "the communication checklist issue (#373)" do
     test "comes from its own job, after a release that published a version", %{jobs: jobs} do
       job = jobs["announce"]
@@ -351,13 +394,6 @@ defmodule ReleaseWorkflowTest do
       [mix, _] = String.split(text, ~s(package-ecosystem: "github-actions"), parts: 2)
       assert mix =~ ~S|prefix: "chore(deps):"|
       assert mix =~ ~S|prefix-development: "chore(dev-deps):"|
-    end
-
-    test "Terraform updates do not take the deps scope, which publishes a release" do
-      text = File.read!(Path.expand("../../.github/dependabot.yml", __DIR__))
-      [_, terraform] = String.split(text, ~s(package-ecosystem: "terraform"), parts: 2)
-      assert terraform =~ ~S|prefix: "chore(terraform):"|
-      refute terraform =~ "chore(deps)"
     end
 
     test "docker-build publishes main's image as main and sha tags, never a version nor latest" do

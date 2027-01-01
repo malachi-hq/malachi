@@ -14,7 +14,7 @@ defmodule Malachi.Test.DockerHarnessStubs do
   container is running.
 
   The curl stub answers like the dashboard: `/token` gives `{"token":"stub-token"}`, `/` a page, `/metrics`
-  the JSON metrics, `/stream` a 200. STUB_CURL changes that: `login403`, `badtoken` (a token with a quote),
+  the JSON metrics, `/api/v1/stream` a 200. STUB_CURL changes that: `login403`, `badtoken` (a token with a quote),
   or `stream401`.
   """
 
@@ -140,7 +140,7 @@ defmodule Malachi.Test.DockerHarnessStubs do
       "login403 /token") status=403 body='{"error":"invalid"}' ;;
       "badtoken /token") body='{"token":"stub\"token"}' ;;
       *" /token") body='{"token":"stub-token"}' ;;
-      "stream401 /stream") status=401 ;;
+      "stream401 /api/v1/stream") status=401 ;;
       *" /metrics") body='{"topics":[]}' ;;
       *" /") body='<html>dashboard</html>' ;;
     esac

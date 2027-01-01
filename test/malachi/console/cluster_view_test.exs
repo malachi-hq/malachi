@@ -202,12 +202,10 @@ defmodule Malachi.Console.ClusterViewTest do
     marked = %{base | topology: RingTopology.mark_formed(topology, [:vnode_2])}
     assert [%{formed: false}, %{formed: true}] = ClusterView.vnodes(marked)
 
-    # `nodes` repeats the seed for the clients that read it, deprecated in favour of `seed_nodes`
     assert ClusterView.render_vnode(%{token: 1, vnode: "v", seed_nodes: ["a@h"], formed: true}) == %{
              "token" => 1,
              "vnode" => "v",
              "seed_nodes" => ["a@h"],
-             "nodes" => ["a@h"],
              "formed" => true
            }
   end

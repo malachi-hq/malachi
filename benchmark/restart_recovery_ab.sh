@@ -28,12 +28,15 @@ for file in paired_stats.exs ab_run.exs; do
 done
 
 # One sample of the current cell for `arm`. A fresh BEAM per sample, so no arm inherits another's page cache
-# state through the VM, and a fresh data directory (the .exs removes it).
+# state through the VM, and a fresh data directory (the .exs removes it). The application the sample boots beside it
+# gets empty directories too: over the last sample's it had to recover them first, and a boot timed out on that in CI.
 run_one() {
   cell=$1 rep=$2 arm=$3
+  app="$CELL_DIR-app"
+  rm -rf "$app"
   (cd "$(tree_of "$arm")" &&
     AB_MODE=sample AB_CASE="$CELL_CASE" AB_RANGES="$CELL_RANGES" AB_PREALLOC="$CELL_PREALLOC" AB_DIR="$CELL_DIR" \
-      MALACHI_AUDIT_LOG_PATH="$CELL_DIR.audit.log" \
+      MALACHI_AUDIT_LOG_PATH="$CELL_DIR.audit.log" MALACHI_RA_DATA_DIR="$app/ra" MALACHI_LOG_DATA_DIR="$app/log" \
       elixir --name "ab_$$@127.0.0.1" -S mix run benchmark/restart_recovery_ab.exs) >"$OUT/$cell/$rep-$arm.out" 2>&1
   # The writeback of what a sample wrote (64MB of zeros per range on the baseline) must not land inside the
   # next one. The first smoke run, before this line, reported a 40% SIGNAL between two identical trees on

@@ -6,8 +6,8 @@ defmodule Malachi.Test.StreamStub do
   Authentication and topic creation succeed. `cluster_state` says the stream keys are served by the stub
   itself, `topic_routes` gives the routes set with `set_routes/3` (one range, 0, until then), an
   `open_stream` opens the next stream id, and every `append` is acknowledged unless `set_appends/2`
-  says otherwise. `overrides`, given at start and changed with `set_override/3`, replace the answer to a
-  key: `:close` (the connection), `:silent` (no answer), `{:error, reason}`, or for `cluster_state`
+  says otherwise (left unanswered, or acknowledged late after the first few). `overrides`, given at start and changed with `set_override/3`, replace the answer to a
+  key: `:close` (the connection), `:silent` (no answer), `{:error, reason}`, `{:payload, binary}` (a success with that payload), or for `cluster_state`
   `:streams_off` (the answer of a node of a release that served the stream keys only behind the
   `producer_streams` flag, with it off), or for an append
   `{:refuse_append, reason}` (an acknowledgement naming it as failed, counted by `refused/1`), or for an
@@ -49,6 +49,7 @@ defmodule Malachi.Test.StreamStub do
           served: 1,
           refused: 0,
           appends: :ack,
+          delayer: nil,
           next_stream: 1,
           consumes: [],
           fetched: 0,
@@ -69,6 +70,7 @@ defmodule Malachi.Test.StreamStub do
   @spec stop(t()) :: :ok
   def stop(%__MODULE__{} = stub) do
     :gen_tcp.close(stub.listen)
+    if delayer = Agent.get(stub.state, & &1.delayer), do: Process.exit(delayer, :kill)
     Agent.stop(stub.state)
   end
 
@@ -91,10 +93,28 @@ defmodule Malachi.Test.StreamStub do
   def set_override(%__MODULE__{state: state}, api_key, reply),
     do: Agent.update(state, &%{&1 | overrides: Map.put(&1.overrides, api_key, reply)})
 
-  @doc "Whether appends are acknowledged (`:ack`) or left unanswered (`:silent`) from now on."
-  @spec set_appends(t(), :ack | :silent) :: :ok
+  @doc """
+  Whether appends are acknowledged (`:ack`), left unanswered (`:silent`), or, with `{:late_after, n, ms}`,
+  acknowledged at once up to the `n`th the stub took and `ms` milliseconds late from there on, in the order taken.
+  """
+  @spec set_appends(t(), :ack | :silent | {:late_after, non_neg_integer(), pos_integer()}) :: :ok
   def set_appends(%__MODULE__{state: state}, mode) when mode in [:ack, :silent],
     do: Agent.update(state, &%{&1 | appends: mode})
+
+  def set_appends(%__MODULE__{state: state}, {:late_after, n, ms} = mode)
+      when is_integer(n) and n >= 0 and is_integer(ms) and ms > 0 do
+    Agent.update(state, fn s -> %{s | appends: mode, delayer: s.delayer || spawn(&delay_loop/0)} end)
+  end
+
+  # One process sends every late acknowledgement, so they leave in the order the appends came.
+  defp delay_loop do
+    receive do
+      {:send, sock, frame, due} ->
+        Process.sleep(max(0, due - System.monotonic_time(:millisecond)))
+        :gen_tcp.send(sock, frame)
+        delay_loop()
+    end
+  end
 
   @doc "How many appends were answered as refused (`{:refuse_append, reason}`)."
   @spec refused(t()) :: non_neg_integer()
@@ -161,7 +181,7 @@ defmodule Malachi.Test.StreamStub do
   defp serve(stub, sock) do
     case :gen_tcp.recv(sock, 0) do
       {:ok, <<api_key::16, corr::32, payload::binary>>} ->
-        if api_key == 29, do: took_consume(stub, corr, payload)
+        if api_key == Wire.open_consume_key(), do: took_consume(stub, corr, payload)
 
         case override(stub, api_key) do
           :close ->
@@ -172,6 +192,10 @@ defmodule Malachi.Test.StreamStub do
 
           {:error, reason} ->
             :gen_tcp.send(sock, error_body(corr, reason))
+            serve(stub, sock)
+
+          {:payload, payload} ->
+            :gen_tcp.send(sock, ok_body(corr, payload))
             serve(stub, sock)
 
           {:delay, ms, reply} ->
@@ -266,9 +290,9 @@ defmodule Malachi.Test.StreamStub do
   end
 
   # An open_consume: the next stream id, read from where it asks; with `{:push_on_open, values}` given for
-  # key 29 (`values` at offsets 0, 1, ... of source 0), a page of those at or past that position follows the
+  # key 39 (`values` at offsets 0, 1, ... of source 0), a page of those at or past that position follows the
   # answer at once, as a broker with records to read pushes it, and none when it asks past them all.
-  defp answer(stub, sock, 29, corr, payload, reply) do
+  defp answer(stub, sock, 39, corr, payload, reply) do
     %{start: start, topic: topic, range: range} = Wire.decode_open_consume_req(payload)
 
     id =
@@ -289,16 +313,16 @@ defmodule Malachi.Test.StreamStub do
           :positioned
         )
 
-      page = page({topic, range}, length(values), batch)
+      page = page({topic, range}, length(values), [{nil, batch}])
       :gen_tcp.send(sock, ok_body(corr, IO.iodata_to_binary(Wire.encode_push(:records, Map.put(page, :stream_id, id)))))
     end
   end
 
   # A fetch_range: an empty page, ending where it asked from.
-  defp answer(stub, sock, 31, corr, payload, _reply) do
+  defp answer(stub, sock, 40, corr, payload, _reply) do
     %{start: start, topic: topic, range: range} = Wire.decode_fetch_range_req(payload)
     Agent.update(stub.state, &%{&1 | fetched: &1.fetched + 1})
-    page = page({topic, range}, from_offset(start), Batch.encode([], :none, :positioned))
+    page = page({topic, range}, from_offset(start), [])
     :gen_tcp.send(sock, ok_body(corr, IO.iodata_to_binary(Wire.encode_page(page))))
   end
 
@@ -309,7 +333,12 @@ defmodule Malachi.Test.StreamStub do
     {stream_id, seq, batch} = Wire.decode_append_req(payload)
     {:ok, entries} = Batch.decode(batch, max_inflated_bytes: 16_777_216)
     values = Enum.map(entries, fn {record, _tombstone} -> record.value end)
-    mode = Agent.get_and_update(stub.state, &{&1.appends, %{&1 | taken: [{stream_id, seq, values} | &1.taken]}})
+
+    {mode, taken, delayer} =
+      Agent.get_and_update(stub.state, fn s ->
+        taken = [{stream_id, seq, values} | s.taken]
+        {{s.appends, length(taken), s.delayer}, %{s | taken: taken}}
+      end)
 
     errors =
       case reply do
@@ -321,16 +350,21 @@ defmodule Malachi.Test.StreamStub do
           []
       end
 
-    if mode == :ack do
-      ack = %{
-        stream_id: stream_id,
-        acked_sequence: seq + 1,
-        window_appends: 64,
-        window_bytes: 16_777_216,
-        errors: errors
-      }
+    ack = %{
+      stream_id: stream_id,
+      acked_sequence: seq + 1,
+      window_appends: 64,
+      window_bytes: 16_777_216,
+      errors: errors
+    }
 
-      :gen_tcp.send(sock, ok_body(corr, IO.iodata_to_binary(Wire.encode_push(:append_ack, ack))))
+    frame = ok_body(corr, IO.iodata_to_binary(Wire.encode_push(:append_ack, ack)))
+
+    case mode do
+      :ack -> :gen_tcp.send(sock, frame)
+      :silent -> :ok
+      {:late_after, n, _ms} when taken <= n -> :gen_tcp.send(sock, frame)
+      {:late_after, _n, ms} -> send(delayer, {:send, sock, frame, System.monotonic_time(:millisecond) + ms})
     end
   end
 
@@ -353,7 +387,7 @@ defmodule Malachi.Test.StreamStub do
   defp from_offset(_earliest_or_latest), do: 0
 
   # A page ending at `offset` of source 0 of `range_id`.
-  defp page(range_id, offset, batch) do
+  defp page(range_id, offset, batches) do
     %{
       next: Position.encode(range_id, {0, offset}),
       ack: {0, offset},
@@ -361,7 +395,9 @@ defmodule Malachi.Test.StreamStub do
       backlog: 0,
       expired: 0,
       expired_exact: true,
-      batch: batch
+      source: 0,
+      layout: :positioned,
+      batches: batches
     }
   end
 

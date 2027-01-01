@@ -48,9 +48,9 @@ make docker-regression-test
 
 | # | Test | Checks |
 |---|------|--------|
-| 1 | Dashboard HTTP endpoint | `GET /` returns 200 |
+| 1 | Dashboard HTTP endpoint | `GET /` answers 200 with the console's page |
 | 2 | Metrics endpoint returns JSON | `GET /metrics` contains `topics` |
-| 3 | SSE stream endpoint | `GET /stream` streams |
+| 3 | SSE stream endpoint | `GET /api/v1/stream` streams |
 | 3.5 | Static assets shipped in the image | `scripts/docker-static-assets-check.sh` (see below) |
 | 4 | TCP server listening | port 4040 open |
 | 5 | Container process health | `bin/malachi pid` |
@@ -87,7 +87,7 @@ Run against a started container, it asserts that the image ships `priv/static` a
 `priv`:
 
 - `GET /logo.svg` answers 200 with `Content-Type: image/svg+xml`, and its body is byte for byte the
-  repository's `priv/static/logo.svg`. An image built without `priv/static` answers 404 here.
+  repository's `priv/static/logo.svg`. An image built without the console answers 503 here.
 - The release's `priv` directory (`/app/lib/malachi-*/priv`) holds only `static`. A copy of `priv` as a
   whole would carry whatever the build context holds under `priv` into the image, which on a developer's
   checkout means gitignored development keys (`priv/dist_cert`, `priv/cert`) and dialyzer PLTs, and fails
@@ -117,9 +117,9 @@ scripts/docker-image-health-check.sh <container>
 ```
 
 Run against a started container, it asserts that the image's own `HEALTHCHECK` turns the container
-healthy. The image probes `http://127.0.0.1:4041/health`; it used to probe `localhost`, which resolves
-to `::1` first inside the container while the dashboard listens on IPv4 only, so a node that served
-fine reported itself unhealthy (#282). Compose files that override the probe hid that, so the check
+healthy. The image probes `/health` on `127.0.0.1:4041`, over HTTP and then HTTPS, so one probe serves a node with
+TLS and one without. It used to probe `localhost`, which resolves to `::1` first inside the container while the
+dashboard listens on IPv4 only, so a node that served fine reported itself unhealthy. Compose files that override the probe hid that, so the check
 first refuses a container whose probe is not the image's (an override, or `--no-healthcheck`), and an
 image with no `HEALTHCHECK` at all.
 
@@ -168,6 +168,7 @@ docker run --rm hectorcardoso/malachi:latest bin/malachi eval ':erlang.system_in
 
 ```bash
 docker run -d --name test-malachi \
+  --cap-drop ALL \
   -p 4040:4040 -p 4041:4041 \
   -e MALACHI_ADMIN_PASS="your_admin_password" \
   -e MALACHI_PRODUCER_PASS="your_producer_password" \
@@ -183,7 +184,7 @@ Expected startup logs (locale `en_US`):
 ```
 🚀 Malachi TCP Server on port 4040 with 8 acceptors
 ✅ Metrics system started
-🌐 Malachi Dashboard running at http://localhost:4041
+Malachi console serving at http://localhost:4041
 ```
 
 ### Exercise the log broker
@@ -217,7 +218,7 @@ docker rmi hectorcardoso/malachi:latest
 make docker-build
 ```
 
-### Dashboard not responding
+### The console does not respond
 
 ```bash
 docker logs <container_name>

@@ -8,6 +8,8 @@
  * is bound to a policy by name. A field left out of `define` inherits the cluster's global value, `--off`
  * turns that rule off, and 0 is a real budget (`--set retention.max_bytes=0` expires every sealed
  * segment). `retention.max_records` has no global value: a policy that leaves it out keeps every record.
+ * `consumer_groups` takes one group per `--set`, repeated for each (a comma is part of the name).
+ * `define` replaces the whole definition: a field the new one leaves out is gone.
  *
  * Usage:
  *   node policy.js list
@@ -58,7 +60,7 @@ function parse(argv) {
       const at = assignment.indexOf('=');
       if (at <= 0) throw new Error(`--set takes <field>=<value>, got: ${assignment}`);
       const name = assignment.slice(0, at);
-      fields.push([name, parseValue(name, assignment.slice(at + 1))]);
+      addField(fields, name, parseValue(name, assignment.slice(at + 1)));
     } else if (a.startsWith('--')) {
       throw new Error(`unknown option: ${a}`);
     } else {
@@ -66,6 +68,14 @@ function parse(argv) {
     }
   }
   return { positional, fields, force };
+}
+
+// A list of names takes one per `--set`, so a repeated one adds to it. Any other field set twice is sent
+// twice, and the server refuses it by name.
+function addField(fields, name, value) {
+  const earlier = Array.isArray(value) && fields.find(([field, set]) => field === name && Array.isArray(set));
+  if (earlier) earlier[1].push(...value);
+  else fields.push([name, value]);
 }
 
 // The token after an option that takes one. Missing, or another option in its place (`--off --force`
@@ -79,12 +89,13 @@ function operand(argv, i, option) {
 function parseValue(name, raw) {
   const type = POLICY_FIELDS[name] || (/^\d+$/.test(raw) ? 'bound' : 'attribute');
   if (type === 'attribute') return raw;
+  if (type === 'names') return [raw];
   if (!/^\d+$/.test(raw)) throw new Error(`invalid value in --set ${name}=${raw}`);
   const n = BigInt(raw);
   return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
 }
 
-const show = (value) => (value === null ? 'off' : String(value));
+const show = (value) => (value === null ? 'off' : Array.isArray(value) ? value.join(', ') : String(value));
 
 async function run(cmd, rest, fields, force) {
   const client = new MalachiClient({ host: cfg.host, port: cfg.port, tls: cfg.tls });

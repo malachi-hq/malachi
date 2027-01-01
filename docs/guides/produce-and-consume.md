@@ -80,6 +80,40 @@ lands in the same range. To spread records across ranges, which maximises parall
 ordering between them, give them many distinct keys: `producer.js` names a record without `--key`
 `key-<n>` for exactly that reason.
 
+### Messages that expire
+
+A message can say how long it is worth delivering, in milliseconds, in the `malachi-ttl-ms` header:
+
+```elixir
+Client.produce(client, "orders", [Record.new("quote", key: "user-42", headers: [{"malachi-ttl-ms", "30000"}])], 5_000)
+```
+
+```bash
+node producer.js orders 100 --ttl 30000
+```
+
+Past that time no consumer is given it. The value is text, decimal digits, from 1 to 3153600000000 (100 years).
+The topic's policy can set a default, which is also a ceiling: the lower of the two applies
+([Message TTL](per-topic-retention.md#message-ttl)).
+
+The broker turns the request into `malachi-expires-at-ms`, the epoch millisecond at which the message expires
+by the broker's clock, and stores both headers with the message. So a consumer can read the lifetime a message
+really got. Both names are reserved:
+
+- **A `malachi-expires-at-ms` that a client sends is dropped** and the broker writes its own. A consumed message
+  can therefore be published again as it is: it asks for the same `malachi-ttl-ms` and gets that lifetime
+  afresh. One whose expiry came from the topic's default gets the default of the topic it is published to.
+- **A `malachi-ttl-ms` that is not a lifetime** (zero, not a number, over the limit, or there twice) refuses the
+  whole append with `invalid_ttl`, and nothing of it is stored.
+- **Messages stored before this release under those names** are read the same way: one that already carried a
+  readable `malachi-expires-at-ms` in the past is not delivered.
+
+The timestamp a producer sets is never part of this, so a producer whose clock is wrong changes nothing. The
+brokers' clocks do matter, since one stamps a message and another may serve it: keep them synchronized. A reader
+served by a broker whose clock is behind can be given a message just past its time, including one that
+another broker had already hidden, and one whose clock is ahead hides it early. In a rolling upgrade, a node still
+on the older release delivers expired messages until it is upgraded.
+
 ## Consuming
 
 Three ways to track position, in increasing order of what the server does for you.
@@ -184,6 +218,17 @@ expires. `consumer.js --follow` reads that way, so it avoids a busy loop:
 node consumer.js orders --follow
 ```
 
+**A page can hold more records than `max`.** On a topic stored in the
+[batch format](operations.md#the-batch-storage-format), a page is made of whole stored batches where it can be, and its
+first one comes whole however many records it holds. `max` is where the page stops taking further batches.
+
+**An empty page is not always the end.** A page can come back with no records and a `next` past the position you
+asked from: the broker passed over messages whose [TTL](#messages-that-expire) is over, and looks at a bounded
+number of them per request. Continue from `next`, and commit it, as with any other page. Compare it with
+`Client.compare_positions/2`: only an empty page whose `next` has not moved says there is nothing new. A consume
+stream does the same by itself, and pushes an empty page for a stretch it passed over so the consumer can
+commit past it.
+
 > **Analogy.** Long polling is waiting at a door that opens the moment a package arrives, instead of
 > knocking every second to ask. You spend one held-open request rather than a busy loop of empty checks.
 
@@ -216,6 +261,10 @@ All of these are transient and mean retry, not fail:
 | `:migrating` | a metadata write hit a topic being moved by a vnode split, or one that moved, through a node that does not have the new ring yet | back off and retry; it ends when that node has the new ring, or when the split is undone |
 | `:not_owner` | the read reached a node that no longer owns that range, after a failover or rebalance | re-resolve the owner and retry |
 | `:metadata_unavailable` | the node has not yet heard from the topic's metadata vnode, or does not yet know where the range's records end (after a restart or a join, before a recovery reached the range's primary) | back off and retry |
+| `policy_unavailable` | an append to a topic whose storage policy this node has not been able to read yet; nothing of it was stored | back off and send it again |
+
+`invalid_ttl` is not one of them: the append carries a `malachi-ttl-ms` that is not a lifetime, and sending it
+again gets the same answer.
 
 > **Analogy.** They mean "the shop is briefly rearranging, come back in a moment", not "gone for good".
 > Treating them as fatal is like seeing a "back in 5 minutes" sign and concluding the store closed forever.

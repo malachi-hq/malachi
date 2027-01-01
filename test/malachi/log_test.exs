@@ -189,6 +189,38 @@ defmodule Malachi.LogTest do
     end
   end
 
+  describe "damaged?/1" do
+    test "a clean log and a torn tail recovery discarded are not damaged" do
+      refute Log.damaged?(%Log{integrity: :ok})
+      refute Log.damaged?(%Log{integrity: %{reason: :incomplete, sealed?: false}})
+    end
+
+    test "a kept tail is damaged: rot, a newer format, or a torn write in a sealed file" do
+      assert Log.damaged?(%Log{integrity: %{reason: :bad_crc, sealed?: false}})
+      assert Log.damaged?(%Log{integrity: %{reason: :unknown_version, sealed?: false}})
+      assert Log.damaged?(%Log{integrity: %{reason: :incomplete, sealed?: true}})
+    end
+
+    test "seal/1 refuses a sealed log that recovered with rot, instead of answering the readable prefix",
+         %{tmp_dir: directory} do
+      {:ok, log} = Log.open(directory)
+      {:ok, log, _first, _last} = Log.append(log, [rec("a"), rec("b"), rec("c")])
+      {:ok, log} = Log.seal(log)
+      :ok = Log.close(log)
+
+      [log_file] = SegmentFilesHelper.log_files(directory)
+      {frames, _valid_bytes} = Record.decode_all(File.read!(log_file))
+      {_record, second} = Enum.at(frames, 1)
+      <<head::binary-size(second + 12), byte, tail::binary>> = File.read!(log_file)
+      File.write!(log_file, <<head::binary, Bitwise.bxor(byte, 0xFF), tail::binary>>)
+
+      {:ok, recovered} = Log.recover(directory)
+      assert Log.damaged?(recovered)
+      assert Log.seal(recovered) == {:error, :damaged_tail}
+      :ok = Log.close(recovered)
+    end
+  end
+
   describe "read bounds" do
     test "eof past the end and out_of_range below the start", %{tmp_dir: directory} do
       {:ok, log} = Log.open(directory, base_offset: 50)

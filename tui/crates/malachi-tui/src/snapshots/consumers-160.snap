@@ -1,0 +1,51 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  5 Consumers                                                                                                               ● live  ana (admin)
+ 1 Overview    Consumers 2   With members 1   Without members 1
+ 2 Topics     ┌ Consumers ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 2 ┐
+ 3 Ranges     │   Consumer group  Topic   Members  Committed ranges    Generation  Behind                                                                      │
+ 4 Segments   │ ▸ billing         orders        2                 2             4  ▼ extended behind unknown                                                   │
+▸5 Consumers  │   search          orders        0                 1  not measured  ▼ extended behind unknown                                                   │
+ 6 Records    └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 7 Cluster
+ 8 Signals
+ 9 Access
+ 0 Settings
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  / filter  enter open  s sort  p pause  : command  ? help  q quit
+ read 2 s ago                                                                                                                                2/3 nodes answered

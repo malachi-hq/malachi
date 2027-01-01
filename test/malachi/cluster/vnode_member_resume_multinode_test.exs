@@ -78,6 +78,40 @@ defmodule Malachi.Cluster.VnodeMemberResumeMultinodeTest do
     assert RaPeers.eventually(fn -> :erpc.call(b.node, Process, :whereis, [ctx.vnode]) != nil end)
   end
 
+  # A full-cluster restart: no member is left to ask, so the first node resumes on silence alone, and the second
+  # finds a member that is up but has no leader, which must count as silence too.
+  test "a group whose every member went down comes back once each node resumes its own, and takes writes", ctx do
+    :ok = :ra.stop_server(:default, ctx.server_id)
+    for peer <- [ctx.a, ctx.b], do: :ok = RaPeers.stop(peer)
+
+    for peer <- [ctx.a, ctx.b] do
+      restarted = RaPeers.restart(peer, nil, [])
+      on_exit(fn -> RaPeers.stop(restarted) end)
+    end
+
+    for node <- ctx.nodes, do: assert(:erpc.call(node, Process, :whereis, [ctx.vnode]) == nil)
+
+    for node <- ctx.nodes do
+      assert :erpc.call(node, Malachi.Application, :resume_local_vnodes, [
+               [{ctx.vnode, 0, ctx.nodes}],
+               node,
+               [peers: ctx.nodes]
+             ]) == [{ctx.vnode, :ok}]
+    end
+
+    # Short bounds on purpose: `eventually/2` counts its pauses, not the time each call waits for a leader.
+    assert RaPeers.eventually(fn -> MetadataServer.ready?(ctx.server_id, 500) end, 2_000)
+    assert {:ok, {:ok, _root}} = MetadataServer.command(ctx.server_id, {:create_topic, "after", 2})
+
+    # A commit needs two of the three members, so the last one may apply it a moment later.
+    for node <- ctx.nodes do
+      assert RaPeers.eventually(fn ->
+               state = RaPeers.local_state(node, ctx.vnode)
+               Metadata.get_topic(state, "before") != nil and Metadata.get_topic(state, "after") != nil
+             end)
+    end
+  end
+
   test "a running member is left alone", ctx do
     assert :erpc.call(ctx.b.node, Malachi.Application, :resume_local_vnodes, [
              [{ctx.vnode, 0, ctx.nodes}],

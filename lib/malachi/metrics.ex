@@ -12,9 +12,12 @@ defmodule Malachi.Metrics do
   use GenServer
   require Logger
   alias Malachi.Auth.{LockoutManager, SessionManager}
+  alias Malachi.Cluster.{DistBuffer, StallMonitor}
   alias Malachi.Histogram
   alias Malachi.I18n
+  alias Malachi.Metrics.ConsumeCounters
   alias Malachi.Telemetry.MetricsReporter
+  alias Malachi.Text
   alias Malachi.UnexpectedMessage
 
   @metrics_table :malachi_metrics
@@ -37,9 +40,12 @@ defmodule Malachi.Metrics do
   # The {topic, group} pairs admitted as their own label, so the exported series stay bounded however many
   # groups clients invent (`:retention_metrics_max_groups`).
   @retention_groups_table :malachi_retention_groups
-  @default_retention_max_groups 1000
+  # The same for the consumer group lag (`:group_metrics_max_groups`), each pair with the reporter that named it.
+  # A table of its own: these groups come and go with every report, while one admitted above stays admitted.
+  @lag_groups_table :malachi_lag_groups
+  @default_max_groups 1000
   # Every refusal a delete can get, so each has a series at zero from boot (`Retention.reply_label/1`).
-  @retention_failure_replies [:migrating, :segment_active, :legal_hold, :other]
+  @retention_failure_replies [:migrating, :segment_active, :legal_hold, :last_segment, :other]
 
   @doc "Starts the metrics server (owns the ETS counter table)."
   def start_link(_) do
@@ -190,8 +196,8 @@ defmodule Malachi.Metrics do
   @doc """
   Records one skip (from the retention skip telemetry event): a reader of `group` on `topic` was moved
   past `offsets` offsets no longer served. Counted as one event and as the offsets, under the reader's
-  `origin`, the skip's `span` and its `cause` (`:expired` or `:purged`, see `Malachi.Broker.Skip`), so a
-  loss to retention is never counted together with an operator's purge.
+  `origin`, the skip's `span` and its `cause` (`:expired`, `:purged`, `:lost` or `:ttl`, see `Malachi.Broker.Skip`), so a
+  loss to retention is never counted together with an operator's purge or with damage.
 
   The series carry WHICH KIND of reader they count (`reader`) beside the name (`group`): `:group` with
   the name as it is, `:none` with an empty name for a fetch outside a group (`group` is `nil`), and
@@ -210,6 +216,11 @@ defmodule Malachi.Metrics do
     {reader, label} = retention_reader(topic, group)
     key = {:retention_skip, topic, reader, label, origin, span, cause}
     :ets.update_counter(@metrics_table, key, [{2, 1}, {3, offsets}], {key, 0, 0})
+    # What a consumer's own committed position lost, in one counter the history keeps.
+    if origin == :cursor and cause == :expired do
+      :ets.update_counter(@metrics_table, :consumer_records_expired, {2, offsets}, {:consumer_records_expired, 0})
+    end
+
     :ok
   end
 
@@ -220,16 +231,20 @@ defmodule Malachi.Metrics do
   # A fetch outside a group has no name to fold and takes no room in the cap.
   defp retention_reader(_topic, nil), do: {:none, ""}
 
-  defp retention_reader(topic, group) do
-    max = Application.get_env(:malachi, :retention_metrics_max_groups, @default_retention_max_groups)
+  defp retention_reader(topic, group),
+    do: group_label(@retention_groups_table, :retention_metrics_max_groups, {{topic, group}})
+
+  # The label of the pair that keys `row`, admitted into `table` as that row while there is room.
+  defp group_label(table, setting, row) do
+    {_topic, group} = key = elem(row, 0)
 
     cond do
-      :ets.member(@retention_groups_table, {topic, group}) ->
+      :ets.member(table, key) ->
         {:group, group}
 
-      retention_group_count() < max ->
+      :ets.info(table, :size) < Application.get_env(:malachi, setting, @default_max_groups) ->
         # `insert_new` losing a race only means another reporter admitted the same pair first.
-        _ = :ets.insert_new(@retention_groups_table, {{topic, group}})
+        _ = :ets.insert_new(table, row)
         {:group, group}
 
       # The name is dropped rather than exported: keeping it is what the cap exists to prevent.
@@ -240,21 +255,30 @@ defmodule Malachi.Metrics do
 
   @doc """
   Records what one expire answered (from the retention expire telemetry event): an expired segment
-  (`:ok`) counts itself and its `bytes` under `topic`; a segment already gone (`:no_such_segment`)
+  (`:ok`) counts itself and its `bytes` under `topic`, apart from the others when its `cause` is `:ttl`, since
+  nothing a reader could still have been given went with it; a segment already gone (`:no_such_segment`)
   counts nowhere, since an earlier sweep expired it; anything else is a refusal counted under its reply.
   """
-  @spec record_retention_expire(String.t(), non_neg_integer(), atom()) :: :ok
-  def record_retention_expire(topic, bytes, :ok) do
-    key = {:retention_expired, topic}
+  @spec record_retention_expire(String.t(), non_neg_integer(), atom(), atom()) :: :ok
+  def record_retention_expire(topic, bytes, :ok, cause) do
+    key = {if(cause == :ttl, do: :ttl_reclaimed, else: :retention_expired), topic}
     :ets.update_counter(@metrics_table, key, [{2, 1}, {3, bytes}], {key, 0, 0})
     :ok
   end
 
-  def record_retention_expire(_topic, _bytes, :no_such_segment), do: :ok
+  def record_retention_expire(_topic, _bytes, :no_such_segment, _cause), do: :ok
 
-  def record_retention_expire(_topic, _bytes, reply) do
+  def record_retention_expire(_topic, _bytes, reply, _cause) do
     key = {:retention_expire_failure, if(reply in @retention_failure_replies, do: reply, else: :other)}
     :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
+  @doc "Records `offsets` offsets of `topic` a page left out because their messages are past their TTL."
+  @spec record_ttl_filtered(String.t(), non_neg_integer()) :: :ok
+  def record_ttl_filtered(topic, offsets) do
+    key = {:ttl_filtered, topic}
+    :ets.update_counter(@metrics_table, key, {2, offsets}, {key, 0})
     :ok
   end
 
@@ -290,29 +314,179 @@ defmodule Malachi.Metrics do
   def retention_failure_replies, do: @retention_failure_replies
 
   @doc """
-  Replaces what legal holds kept from `reporter`'s latest retention sweep with `held` (topic to `segments`
-  and `bytes`). A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it
-  leads (or one for the node when the control plane is not sharded), each sweeping only its own topics, so
-  each replaces only the rows it reported. A topic missing from `held` (released, or a coordinator that no
-  longer leads its vnode) is dropped from that reporter's rows; the new values are written before the stale
-  ones are dropped, so a scrape in between sees no held topic vanish and return.
+  Replaces `reporter`'s latest report of one `kind` with `report`:
+
+    * `:held` - what legal holds kept from its sweep, topic to `segments` and `bytes`;
+    * `:group_lag` - how far behind each listed consumer group is, `{group, topic}` to `unread_bytes` and
+      `headroom_ms`. A pair past the group label cap is folded as `record_retention_skip/6` folds it, the
+      bytes added and the least headroom kept;
+    * `:pinned` - what each of those groups keeps past the other rules, `{group, topic}` to `segments` and
+      `bytes`, folded the same way;
+    * `:backlog` - the backlog of each topic under a quota, topic to `bytes` and `limit`, reported by this
+      node's `Malachi.Retention.BacklogQuota`.
+
+  A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it leads (or one
+  for the node when the control plane is not sharded), each sweeping only its own topics, so each replaces
+  only the rows it reported. A label missing from `report` (a released hold, a group no longer listed, or a
+  coordinator that no longer leads its vnode) is dropped from that reporter's rows; the new values are
+  written before the stale ones are dropped, so a scrape in between sees no topic vanish and return.
 
   A reporter that stops (its vnode moved to another node) never reports again, so the first report of a
   reporter has this server monitor it, and its rows go when it does.
   """
-  @spec record_retention_held(pid(), %{String.t() => %{segments: non_neg_integer(), bytes: non_neg_integer()}}) ::
-          :ok
-  def record_retention_held(reporter, held) when is_pid(reporter) and is_map(held) do
-    rows = for {topic, %{segments: n, bytes: b}} <- held, do: {{:retention_held, reporter, topic}, n, b}
-    :ets.insert(@metrics_table, rows)
+  @spec record_retention_report(:held | :group_lag | :pinned | :backlog, pid(), map()) :: :ok
+  def record_retention_report(kind, reporter, report) when is_pid(reporter) and is_map(report) do
+    put_report(kind, reporter, report_rows(kind, report))
+  end
 
-    for [topic] <- :ets.match(@metrics_table, {{:retention_held, reporter, :"$1"}, :_, :_}),
-        not Map.has_key?(held, topic),
-        do: :ets.delete(@metrics_table, {:retention_held, reporter, topic})
+  defp put_report(kind, reporter, rows) do
+    :ets.insert(@metrics_table, for({label, row} <- rows, do: {{:report, kind, reporter, label}, row}))
 
-    if :ets.insert_new(@metrics_table, {{:retention_held_reporter, reporter}}),
-      do: GenServer.cast(__MODULE__, {:watch_held_reporter, reporter})
+    for [label] <- :ets.match(@metrics_table, {{:report, kind, reporter, :"$1"}, :_}),
+        not Map.has_key?(rows, label),
+        do: :ets.delete(@metrics_table, {:report, kind, reporter, label})
 
+    if :ets.insert_new(@metrics_table, {{:reporter, reporter}}),
+      do: GenServer.cast(__MODULE__, {:watch_reporter, reporter})
+
+    :ok
+  end
+
+  defp report_rows(:held, held),
+    do: Map.new(held, fn {topic, %{segments: n, bytes: b}} -> {topic, %{segments: n, bytes: b}} end)
+
+  defp report_rows(:backlog, backlogs),
+    do: Map.new(backlogs, fn {topic, backlog} -> {topic, Map.take(backlog, [:bytes, :limit])} end)
+
+  defp report_rows(:group_lag, lags), do: by_group_label(lags, [:unread_bytes, :headroom_ms])
+  defp report_rows(:pinned, pinned), do: by_group_label(pinned, [:segments, :bytes])
+
+  # Sorted, so which pairs the cap admits does not depend on the order of a map.
+  defp by_group_label(report, fields) do
+    for {{group, topic}, values} <- Enum.sort(report), reduce: %{} do
+      rows ->
+        {reader, name} = retention_reader(topic, group)
+        row = Map.take(values, fields)
+        Map.update(rows, {topic, reader, name}, row, &Map.merge(&1, row, fn field, a, b -> fold(field, a, b) end))
+    end
+  end
+
+  # `nil` sorts after every number, so it stands only when no group of the fold has a headroom.
+  defp fold(:headroom_ms, a, b), do: min(a, b)
+  defp fold(_amount, a, b), do: a + b
+
+  @doc """
+  Replaces `reporter`'s latest report of how far behind the consumer groups it measures are
+  (`Malachi.Consumer.LagReporter`): the records each has left, by `{group, topic}`, and the pairs it could not
+  measure, which are counted and have no series.
+
+  Labels are bounded as `record_retention_skip/6` bounds them, under `:group_metrics_max_groups` (default 1000)
+  and with room of their own, which a pair gives back once its reporter no longer names it. One that is only
+  unmeasured keeps its place, so a node that does not answer does not move a group in and out of `:other`.
+
+  A name that is not valid text is exported with the bad bytes replaced, since a scraper would refuse the whole
+  page for it; names that come out the same are added up.
+  """
+  @spec record_group_lag(
+          pid(),
+          %{Malachi.Metadata.group_topic() => non_neg_integer()},
+          [Malachi.Metadata.group_topic()]
+        ) :: :ok
+  def record_group_lag(reporter, lags, unmeasured) when is_pid(reporter) and is_map(lags) and is_list(unmeasured) do
+    named = MapSet.new(Map.keys(lags) ++ unmeasured, fn {group, topic} -> {topic, group} end)
+
+    for [pair] <- :ets.match(@lag_groups_table, {:"$1", reporter}),
+        pair not in named,
+        do: :ets.delete(@lag_groups_table, pair)
+
+    # A pair another reporter admitted is this one's from now on (its vnode changed hands on this node).
+    for pair <- named, do: :ets.update_element(@lag_groups_table, pair, {2, reporter})
+
+    # Sorted, so which pairs the cap admits does not depend on the order of a map.
+    rows =
+      for {{group, topic}, records} <- Enum.sort(lags), reduce: %{} do
+        rows ->
+          {reader, name} = group_label(@lag_groups_table, :group_metrics_max_groups, {{topic, group}, reporter})
+          label = {Text.printable(topic), reader, Text.printable(name)}
+          Map.update(rows, label, %{records: records}, &%{records: &1.records + records})
+      end
+
+    put_report(:group_records, reporter, rows)
+    put_report(:group_unmeasured, reporter, %{all: %{groups: length(unmeasured)}})
+  end
+
+  @doc """
+  The consumer group lag as the Prometheus exporter needs it: the `records` each group is behind on a topic
+  (`topic`, `reader`, `group`), and how many groups could not be measured in the latest pass.
+  """
+  @spec group_lag_snapshot() :: %{records: [map()], unmeasured: non_neg_integer()}
+  def group_lag_snapshot do
+    records =
+      for {{topic, reader, group}, row} <- report_snapshot(:group_records, :records),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
+
+    unmeasured = :ets.match(@metrics_table, {{:report, :group_unmeasured, :_, :all}, %{groups: :"$1"}})
+    %{records: Enum.sort(records), unmeasured: unmeasured |> List.flatten() |> Enum.sum()}
+  end
+
+  @doc """
+  Replaces `reporter`'s list of the `segments` whose range is blocked for lack of replicas (one healer per vnode this node
+  leads, or one for the node), or drops it when it is `nil`: a healer that no longer leads, skipped its pass, or read no
+  segment, knows nothing, and a zero would say that nothing is blocked.
+  """
+  @spec record_blocked_ranges(pid(), [Malachi.Metadata.segment_id()] | nil) :: :ok
+  def record_blocked_ranges(reporter, nil) when is_pid(reporter), do: put_report(:blocked_ranges, reporter, %{})
+
+  def record_blocked_ranges(reporter, segments) when is_pid(reporter) and is_list(segments),
+    do: put_report(:blocked_ranges, reporter, %{all: %{segments: segments}})
+
+  @doc "The blocked ranges of the vnodes this node heals, added up, or `nil` when no healer here has reported."
+  @spec blocked_ranges() :: non_neg_integer() | nil
+  def blocked_ranges do
+    case blocked_reports() do
+      [] -> nil
+      reports -> reports |> Enum.map(&length/1) |> Enum.sum()
+    end
+  end
+
+  @doc "The segments behind `blocked_ranges/0`: the ones the last pass of each healer here could not seal."
+  @spec blocked_segments() :: [Malachi.Metadata.segment_id()]
+  def blocked_segments, do: Enum.concat(blocked_reports())
+
+  # A node whose metrics are not up (they restart on their own) has no report, and still answers for its copies.
+  defp blocked_reports do
+    for [segments] <- :ets.match(@metrics_table, {{:report, :blocked_ranges, :_, :all}, %{segments: :"$1"}}),
+        do: segments
+  rescue
+    ArgumentError -> []
+  end
+
+  # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
+  # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
+  # rather than a sum that would count the same disk twice.
+  defp report_snapshot(kind, weight) do
+    @metrics_table
+    |> :ets.match({{:report, kind, :_, :"$1"}, :"$2"})
+    |> Enum.group_by(&hd/1, &List.last/1)
+    |> Enum.map(fn {label, rows} -> {label, Enum.max_by(rows, &Map.fetch!(&1, weight))} end)
+  end
+
+  @doc """
+  Records that a sweep deleted `segments` of `topic` that a consumer group its policy lists has not read,
+  because the pin reached its `cap` (from the retention pin override telemetry event).
+  """
+  @spec record_retention_pin_override(String.t(), :age | :bytes, pos_integer()) :: :ok
+  def record_retention_pin_override(topic, cap, segments) do
+    key = {:retention_pin_override, topic, cap}
+    :ets.update_counter(@metrics_table, key, {2, segments}, {key, 0})
+    :ok
+  end
+
+  @doc "Records `count` appends to `topic` refused because it is over its backlog quota."
+  @spec record_backlog_refused(String.t(), pos_integer()) :: :ok
+  def record_backlog_refused(topic, count) do
+    key = {:backlog_refused, topic}
+    :ets.update_counter(@metrics_table, key, {2, count}, {key, 0})
     :ok
   end
 
@@ -334,12 +508,14 @@ defmodule Malachi.Metrics do
   @spec record_retention_sweep(non_neg_integer()) :: :ok
   def record_retention_sweep(duration_us) do
     %{histogram: histogram} = :persistent_term.get(@retention_sweep_key)
+    :ets.update_counter(@metrics_table, :retention_sweeps, {2, 1}, {:retention_sweeps, 0})
     Histogram.record(histogram, duration_us)
   end
 
   @doc """
   The retention counters as the Prometheus exporter needs them: every skip series (`topic`, `reader`,
-  `group`, `origin`, `span`, `cause`, with its `events` and `offsets`), the expired `segments` and `bytes` per topic, the
+  `group`, `origin`, `span`, `cause`, with its `events` and `offsets`), the expired `segments` and `bytes` per topic, those
+  that went for their messages' TTL (`ttl_reclaimed`) and the `offsets` pages left out for it (`ttl_filtered`), the
   refusals per reply (every known reply, zero included), the replica directories expiries left behind per
   topic, the ones the sweeper reclaimed, and the sweep duration histogram in the shape
   of `storage_flush_histogram/0` (its `count` is the number of sweeps). Read only at scrape time.
@@ -347,10 +523,17 @@ defmodule Malachi.Metrics do
   @spec retention_snapshot() :: %{
           skips: [map()],
           expired: [map()],
+          ttl_reclaimed: [map()],
+          ttl_filtered: [map()],
           orphans_left: [map()],
           orphans_removed: non_neg_integer(),
           unresolved_policies: [map()],
           held: [map()],
+          group_lags: [map()],
+          pinned: [map()],
+          pin_overrides: [map()],
+          backlogs: [map()],
+          backlog_refused: [map()],
           failures: %{atom() => non_neg_integer()},
           sweeps: map()
         }
@@ -373,10 +556,14 @@ defmodule Malachi.Metrics do
         }
       end
 
-    expired =
-      for [topic, segments, bytes] <- :ets.match(@metrics_table, {{:retention_expired, :"$1"}, :"$2", :"$3"}) do
-        %{topic: topic, segments: segments, bytes: bytes}
-      end
+    removed = fn kind ->
+      for [topic, segments, bytes] <- :ets.match(@metrics_table, {{kind, :"$1"}, :"$2", :"$3"}),
+          do: %{topic: topic, segments: segments, bytes: bytes}
+    end
+
+    ttl_filtered =
+      for [topic, offsets] <- :ets.match(@metrics_table, {{:ttl_filtered, :"$1"}, :"$2"}),
+          do: %{topic: topic, offsets: offsets}
 
     orphans_left =
       for [topic, directories] <- :ets.match(@metrics_table, {{:retention_orphan_left, :"$1"}, :"$2"}) do
@@ -388,25 +575,40 @@ defmodule Malachi.Metrics do
         %{topic: topic, sweeps: sweeps}
       end
 
-    # One row per topic. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
-    # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
-    # rather than a sum that would count the same disk twice.
-    held =
-      @metrics_table
-      |> :ets.match({{:retention_held, :_, :"$1"}, :"$2", :"$3"})
-      |> Enum.group_by(&hd/1)
-      |> Enum.map(fn {topic, rows} ->
-        [_topic, segments, bytes] = Enum.max_by(rows, &List.last/1)
-        %{topic: topic, segments: segments, bytes: bytes}
-      end)
+    held = for {topic, row} <- report_snapshot(:held, :bytes), do: Map.put(row, :topic, topic)
+
+    group_lags =
+      for {{topic, reader, group}, row} <- report_snapshot(:group_lag, :unread_bytes),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
+
+    pinned =
+      for {{topic, reader, group}, row} <- report_snapshot(:pinned, :bytes),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
+
+    backlogs = for {topic, row} <- report_snapshot(:backlog, :bytes), do: Map.put(row, :topic, topic)
+
+    backlog_refused =
+      for [topic, appends] <- :ets.match(@metrics_table, {{:backlog_refused, :"$1"}, :"$2"}),
+          do: %{topic: topic, appends: appends}
+
+    pin_overrides =
+      for [topic, cap, segments] <- :ets.match(@metrics_table, {{:retention_pin_override, :"$1", :"$2"}, :"$3"}),
+          do: %{topic: topic, cap: cap, segments: segments}
 
     %{
       skips: Enum.sort(skips),
-      expired: Enum.sort(expired),
+      expired: Enum.sort(removed.(:retention_expired)),
+      ttl_reclaimed: Enum.sort(removed.(:ttl_reclaimed)),
+      ttl_filtered: Enum.sort(ttl_filtered),
       orphans_left: Enum.sort(orphans_left),
       orphans_removed: get_counter(:retention_orphan_removed),
       unresolved_policies: Enum.sort(unresolved_policies),
       held: Enum.sort(held),
+      group_lags: Enum.sort(group_lags),
+      pinned: Enum.sort(pinned),
+      pin_overrides: Enum.sort(pin_overrides),
+      backlogs: Enum.sort(backlogs),
+      backlog_refused: Enum.sort(backlog_refused),
       failures: Map.new(@retention_failure_replies, &{&1, get_counter({:retention_expire_failure, &1})}),
       sweeps: histogram_snapshot(:persistent_term.get(@retention_sweep_key, nil))
     }
@@ -454,6 +656,17 @@ defmodule Malachi.Metrics do
   def record_storage_failure(reason) do
     key = {:storage_failure, storage_failure_bucket(reason)}
     :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
+  @doc """
+  Records a single-copy segment sealed with lost offsets (`[:malachi, :storage, :sealed_with_loss]`): one more
+  segment, `exact` offsets lost counted exactly and `ceiling` as an upper bound.
+  """
+  def record_sealed_with_loss(exact, ceiling) do
+    :ets.update_counter(@metrics_table, :sealed_with_loss, {2, 1}, {:sealed_with_loss, 0})
+    :ets.update_counter(@metrics_table, {:offsets_lost, :exact}, {2, exact}, {{:offsets_lost, :exact}, 0})
+    :ets.update_counter(@metrics_table, {:offsets_lost, :upper}, {2, ceiling}, {{:offsets_lost, :upper}, 0})
     :ok
   end
 
@@ -605,6 +818,26 @@ defmodule Malachi.Metrics do
   end
 
   @doc """
+  Records one process suspended because the distribution buffer of `peer` was full, by the sender's label. A peer
+  outside `Malachi.Cluster.DistBuffer.peers/1`, or a sender outside `Malachi.Cluster.StallMonitor.sender_labels/0`,
+  is counted as `:other`, so the exported label set stays closed whatever connects to this node.
+  """
+  def record_dist_busy(peer, sender) do
+    key = {:dist_busy, known(peer, DistBuffer.peers()), known(sender, StallMonitor.sender_labels())}
+    :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
+  defp known(label, labels), do: if(label in labels, do: label, else: :other)
+
+  # Every peer and sender, zero included, for the reason the unexpected message counts are.
+  defp dist_busy_counts do
+    for peer <- DistBuffer.peers() ++ [:other], sender <- StallMonitor.sender_labels() ++ [:other] do
+      %{peer: peer, sender: sender, count: get_counter({:dist_busy, peer, sender})}
+    end
+  end
+
+  @doc """
   Increment failed authentication attempt counter.
   """
   def increment_failed_auth_attempt do
@@ -728,6 +961,7 @@ defmodule Malachi.Metrics do
         publish_bytes_blocked: get_counter({:rate_limit_blocked, :publish_bytes}),
         subscribe_blocked: get_counter({:rate_limit_blocked, :subscribe}),
         dashboard_api_blocked: get_counter({:rate_limit_blocked, :dashboard_api}),
+        api_token_blocked: get_counter({:rate_limit_blocked, :api_token}),
         connection_blocks: get_counter(:connection_limit_blocked)
       },
       connections: %{
@@ -793,6 +1027,9 @@ defmodule Malachi.Metrics do
         storage_failure_eio: get_counter({:storage_failure, :eio}),
         storage_failure_eacces: get_counter({:storage_failure, :eacces}),
         storage_failure_other: get_counter({:storage_failure, :other}),
+        segments_sealed_with_loss: get_counter(:sealed_with_loss),
+        offsets_lost_exact: get_counter({:offsets_lost, :exact}),
+        offsets_lost_upper: get_counter({:offsets_lost, :upper}),
         purges: purge_counts(),
         purged_offsets: get_counter(:purged_offsets),
         scrub_segments_verified: get_counter(:scrub_segments_verified),
@@ -806,7 +1043,13 @@ defmodule Malachi.Metrics do
         sealed_copies_unsettled: get_counter({:sealed_copies_settled, :failed}),
         sealed_records_dropped: get_counter(:sealed_records_dropped),
         reconcile_degraded: reconcile_degraded_counts(),
+        retention_sweeps: get_counter(:retention_sweeps),
+        consumer_records_expired: get_counter(:consumer_records_expired),
         unexpected_messages: unexpected_message_counts()
+      },
+      distribution: %{
+        busy: dist_busy_counts(),
+        buffer_busy_limit_bytes: DistBuffer.effective_bytes()
       },
       storage_flush: storage_flush_summary(),
       atom_table: get_atom_monitor_stats(),
@@ -856,12 +1099,14 @@ defmodule Malachi.Metrics do
     ])
 
     :ets.new(@retention_groups_table, [:set, :public, :named_table, read_concurrency: true])
+    :ets.new(@lag_groups_table, [:set, :public, :named_table])
 
     # Before the reporter is attached, so no flush event can arrive to a missing histogram. Reused across
     # restarts: the samples are the node's history, and dropping them on a Metrics crash would silently
     # reset a percentile an operator is watching.
     put_new_histogram(@storage_flush_key, %{totals: :atomics.new(2, signed: false)})
     put_new_histogram(@retention_sweep_key, %{})
+    :ok = ConsumeCounters.create()
 
     # Fold the telemetry hot-path events into these counters. Attached here so the ETS table exists
     # first; idempotent, so a Metrics restart re-attaches cleanly.
@@ -875,15 +1120,16 @@ defmodule Malachi.Metrics do
   end
 
   @impl true
-  def handle_cast({:watch_held_reporter, reporter}, state) do
+  def handle_cast({:watch_reporter, reporter}, state) do
     _ref = Process.monitor(reporter)
     {:noreply, state}
   end
 
   @impl true
   def handle_info({:DOWN, _ref, :process, reporter, _reason}, state) do
-    :ets.match_delete(@metrics_table, {{:retention_held, reporter, :_}, :_, :_})
-    :ets.delete(@metrics_table, {:retention_held_reporter, reporter})
+    :ets.match_delete(@metrics_table, {{:report, :_, reporter, :_}, :_})
+    :ets.delete(@metrics_table, {:reporter, reporter})
+    :ets.match_delete(@lag_groups_table, {:_, reporter})
     {:noreply, state}
   end
 
@@ -933,7 +1179,7 @@ defmodule Malachi.Metrics do
   defp get_active_session_count do
     if Code.ensure_loaded?(SessionManager) do
       try do
-        SessionManager.list_sessions() |> length()
+        SessionManager.count_active()
       rescue
         ArgumentError -> 0
       end
@@ -979,5 +1225,27 @@ defmodule Malachi.Metrics do
     :ets.select(:malachi_metrics_history, [
       {{:"$1", :"$2"}, [{:>=, :"$1", cutoff}], [:"$2"]}
     ])
+  end
+
+  @doc """
+  The oldest and the newest sample of the last `seconds`, for what changed between them without copying the
+  ones in the middle, or `nil` with fewer than two.
+  """
+  @spec history_edges(pos_integer()) :: {map(), map()} | nil
+  def history_edges(seconds) do
+    cutoff = System.system_time(:second) - seconds
+    oldest = :ets.next(:malachi_metrics_history, cutoff - 1)
+    newest = :ets.last(:malachi_metrics_history)
+
+    with true <- is_integer(oldest) and is_integer(newest) and oldest < newest,
+         [{_from, first}] <- :ets.lookup(:malachi_metrics_history, oldest),
+         [{_to, last}] <- :ets.lookup(:malachi_metrics_history, newest) do
+      {first, last}
+    else
+      _too_few -> nil
+    end
+  rescue
+    # the table goes with the metrics server, and a read between a crash and the restart finds none
+    ArgumentError -> nil
   end
 end

@@ -223,6 +223,11 @@ defmodule Malachi.Cluster.DSRSM do
     query(dsrsm, topic_name, &Metadata.committed_offsets(&1, group, topic_name)) || %{}
   end
 
+  @doc "Whether a consumer group exists for `topic_name` (`Malachi.Metadata.group_known?/3`)."
+  @spec group_known?(t(), Metadata.group(), Metadata.topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = dsrsm, group, topic_name),
+    do: query(dsrsm, topic_name, &Metadata.group_known?(&1, group, topic_name)) == true
+
   @doc """
   The NAME of the storage policy `topic_name` points at, or `nil` if it points at none or the topic is
   unknown. The definition behind the name is a cluster object (`Malachi.Cluster.PolicyStore`).
@@ -243,17 +248,93 @@ defmodule Malachi.Cluster.DSRSM do
   end
 
   @doc """
+  What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`),
+  from every vnode, read where each is: building `merged_metadata/1` for a few topics would copy them all.
+  """
+  @spec backlog_views(t(), %{Metadata.policy_name() => [Metadata.group()]}) :: [Metadata.backlog_view()]
+  def backlog_views(%__MODULE__{vnodes: vnodes}, groups_by_policy),
+    do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.backlog_views(&1, groups_by_policy))
+
+  @doc "The topics some consumer group has committed on, across every vnode."
+  @spec committed_topics(t()) :: [Metadata.topic_name()]
+  def committed_topics(%__MODULE__{vnodes: vnodes}),
+    do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.committed_topics/1)
+
+  @doc """
   The union of every vnode's `Metadata`: a single flat view for whole-cluster consumers (retention,
   healing) that iterate all segments. Topics/ranges/segments/offsets are disjoint across vnodes (each
   topic lives on one vnode), so the union is unambiguous; with one vnode it is that vnode's metadata.
   """
   @spec merged_metadata(t()) :: Metadata.t()
-  def merged_metadata(%__MODULE__{vnodes: vnodes}) do
+  def merged_metadata(%__MODULE__{vnodes: vnodes}), do: merge_vnodes(vnodes)
+
+  @doc "`merged_metadata/1` of the vnodes alone, for a caller that holds a copy of them and no ring."
+  @spec merge_vnodes(%{vnode_id() => Metadata.t()}) :: Metadata.t()
+  def merge_vnodes(vnodes) do
     case Map.values(vnodes) do
       [single] -> single
       many -> Enum.reduce(many, Metadata.new(), &merge_metadata/2)
     end
   end
+
+  @typedoc """
+  What turns one set of vnodes into another: the vnodes that went away, and for each one that changed, the fields of its
+  metadata that did. A field that is a map in both carries only its entries that were put and the keys that were dropped.
+  """
+  @type changes :: %{
+          dropped: [vnode_id()],
+          changed: %{vnode_id() => %{atom() => {:set, term()} | {:entries, map(), [term()]}}}
+        }
+
+  @doc """
+  What changed from the vnodes `old` to `new`, `nil` when nothing did. For a process that hands its metadata to another
+  over and over: sending this copies what changed, where sending the metadata copies every segment. A field the two
+  share is recognized without being read. One that is another term is compared entry by entry, so a segment sealed costs
+  a pass over every segment of its vnode, and so does metadata read again from the control plane, which shares nothing
+  with the last one.
+  """
+  @spec changes(%{vnode_id() => Metadata.t()}, %{vnode_id() => Metadata.t()}) :: changes() | nil
+  def changes(old, new) do
+    changed =
+      for {id, metadata} <- new,
+          fields = changed_fields(Map.get(old, id, %Metadata{}), metadata),
+          fields != %{} or not is_map_key(old, id),
+          into: %{},
+          do: {id, fields}
+
+    dropped = Map.keys(old) -- Map.keys(new)
+    if changed == %{} and dropped == [], do: nil, else: %{dropped: dropped, changed: changed}
+  end
+
+  @doc "`changes/2` the other way: `vnodes` with `changes` applied. `nil` changes nothing."
+  @spec apply_changes(%{vnode_id() => Metadata.t()}, changes() | nil) :: %{vnode_id() => Metadata.t()}
+  def apply_changes(vnodes, nil), do: vnodes
+
+  def apply_changes(vnodes, %{dropped: dropped, changed: changed}) do
+    Enum.reduce(changed, Map.drop(vnodes, dropped), fn {id, fields}, vnodes ->
+      Map.put(vnodes, id, Enum.reduce(fields, Map.get(vnodes, id, %Metadata{}), &apply_field/2))
+    end)
+  end
+
+  defp changed_fields(old, new) do
+    for {field, value} <- Map.from_struct(new),
+        before = Map.fetch!(old, field),
+        value !== before,
+        into: %{},
+        do: {field, field_change(before, value)}
+  end
+
+  defp field_change(before, value) when is_map(before) and is_map(value) and not is_struct(value) do
+    put = Map.filter(value, fn {key, entry} -> not match?(%{^key => ^entry}, before) end)
+    {:entries, put, for({key, _entry} <- before, not is_map_key(value, key), do: key)}
+  end
+
+  defp field_change(_before, value), do: {:set, value}
+
+  defp apply_field({field, {:set, value}}, metadata), do: Map.put(metadata, field, value)
+
+  defp apply_field({field, {:entries, put, dropped}}, metadata),
+    do: Map.update!(metadata, field, &(&1 |> Map.drop(dropped) |> Map.merge(put)))
 
   # --- internals ---
 
@@ -269,7 +350,9 @@ defmodule Malachi.Cluster.DSRSM do
       # Shards are disjoint by topic (and range), so the index keys never collide: a plain merge keeps
       # the reverse indexes exact on the merged view too.
       topic_ranges: Map.merge(acc.topic_ranges, from.topic_ranges),
-      range_segments: Map.merge(acc.range_segments, from.range_segments)
+      range_segments: Map.merge(acc.range_segments, from.range_segments),
+      range_seq_floor: max(acc.range_seq_floor, from.range_seq_floor),
+      group_epoch_floor: max(acc.group_epoch_floor, from.group_epoch_floor)
     }
   end
 
@@ -291,9 +374,17 @@ defmodule Malachi.Cluster.DSRSM do
       else
         acc
         |> displaced_topics(source_id, new_vnode_id)
-        |> Enum.reduce(acc, &migrate_topic(&2, &1, source_id, new_vnode_id))
+        |> Enum.reduce(carry_floors(acc, source_id, new_vnode_id), &migrate_topic(&2, &1, source_id, new_vnode_id))
       end
     end)
+  end
+
+  # A topic deleted on the source may be created again on the new vnode, which has to number it above the
+  # deleted one as the source would have.
+  defp carry_floors(dsrsm, source_id, new_vnode_id) do
+    command = dsrsm.vnodes |> Map.fetch!(source_id) |> Metadata.floors_command()
+    vnodes = Map.update!(dsrsm.vnodes, new_vnode_id, &elem(Metadata.apply(&1, command), 0))
+    %{dsrsm | vnodes: vnodes}
   end
 
   defp displaced_topics(dsrsm, source_id, new_vnode_id) do

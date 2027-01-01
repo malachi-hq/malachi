@@ -13,7 +13,9 @@ defmodule Malachi.BrokerServerRaTest do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.ReplicatedMetadata
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.Retention
   alias Malachi.Cluster.RingTopology
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.ConsumeStreams
@@ -37,6 +39,134 @@ defmodule Malachi.BrokerServerRaTest do
     directory = TmpDir.path("malachi_ra_bs_repl")
     on_exit(fn -> File.rm_rf!(directory) end)
     start_supervised!({ReplicationServer, directory: directory}, id: {:repl, System.unique_integer([:positive])})
+  end
+
+  describe "a metadata group without a leader at boot" do
+    # A member that never called an election, as a formation interrupted before it leaves one.
+    setup do
+      cluster = :"bs_leaderless_#{System.unique_integer([:positive])}"
+      server_id = {cluster, node()}
+      machine = {:module, Malachi.Cluster.MetadataMachine, %{}}
+      :ok = :ra.start_server(:default, cluster, server_id, machine, [server_id])
+      previous = Application.fetch_env(:malachi, :log_ring_boot_timeout_ms)
+
+      on_exit(fn ->
+        MetadataServer.delete(server_id)
+
+        case previous do
+          {:ok, value} -> Application.put_env(:malachi, :log_ring_boot_timeout_ms, value)
+          :error -> Application.delete_env(:malachi, :log_ring_boot_timeout_ms)
+        end
+      end)
+
+      %{cluster: cluster, server_id: server_id, opts: [brokers: [start_replication()], metadata_cluster: cluster]}
+    end
+
+    test "is waited for: the broker starts once the leader is elected, past the timeout of one read", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 60_000)
+      test_pid = self()
+
+      starter =
+        Task.async(fn ->
+          send(test_pid, {:started, BrokerServer.start_link("unused", ctx.opts)})
+          receive do: (:stop -> :ok)
+        end)
+
+      refute_receive {:started, _answer}, 6_000
+      :ok = :ra.trigger_election(ctx.server_id)
+      assert_receive {:started, {:ok, broker}}, 15_000
+      assert {:ok, _root} = BrokerServer.create_topic(broker, "waited", 1)
+
+      GenServer.stop(broker)
+      send(starter.pid, :stop)
+      Task.await(starter)
+    end
+
+    test "stops the broker after the ring's boot timeout, saying which store it waited for and why", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 100)
+      Process.flag(:trap_exit, true)
+
+      log =
+        capture_log(fn ->
+          assert {:error, {:metadata_unavailable, reason}} = BrokerServer.start_link("unused", ctx.opts)
+          send(self(), {:reason, reason})
+        end)
+
+      assert_received {:reason, reason}
+      assert reason != nil
+      assert log =~ "the metadata store #{inspect(ctx.cluster)} did not answer within 100ms (#{inspect(reason)})"
+    end
+
+    # The member goes away halfway through, so the wait for a member starts late: it gets what is left, no more.
+    test "one deadline covers the wait for a leader and the wait for a member", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 4_000)
+      Process.flag(:trap_exit, true)
+      opts = Keyword.put(ctx.opts, :metadata_nodes, [node(), :zz@nowhere])
+      started = System.monotonic_time(:millisecond)
+
+      capture_log(fn ->
+        broker =
+          Task.async(fn ->
+            Process.flag(:trap_exit, true)
+            BrokerServer.start_link("unused", opts)
+          end)
+
+        Process.sleep(2_000)
+        :ok = :ra.force_delete_server(:default, ctx.server_id)
+        assert {:error, {:metadata_unavailable, {:awaiting, _member}}} = Task.await(broker, 20_000)
+      end)
+
+      assert System.monotonic_time(:millisecond) - started < 5_500
+    end
+
+    test "says that it awaited a member, when none could be started here", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 100)
+      Process.flag(:trap_exit, true)
+      opts = [brokers: ctx.opts[:brokers], metadata_cluster: :bs_never_formed, metadata_nodes: [node(), :zz@nowhere]]
+
+      capture_log(fn ->
+        assert BrokerServer.start_link("unused", opts) == {:error, {:metadata_unavailable, {:awaiting, :silent}}}
+      end)
+    end
+  end
+
+  test "a commit the log took is not lost to a read from before the group's opening and another topic's delete" do
+    {:ok, server} = MetadataServer.start(:"bs_epoch_#{System.unique_integer([:positive])}")
+    on_exit(fn -> MetadataServer.delete(server) end)
+
+    read = fn ->
+      {:ok, metadata} = MetadataServer.query(server, & &1)
+      DSRSM.single(metadata)
+    end
+
+    # a node's broker: commands go to the log, and its own cache follows the answers
+    command = fn dsrsm, topic, command ->
+      DSRSM.update_vnode(dsrsm, topic, &ReplicatedMetadata.apply_command(server, &1, command))
+    end
+
+    node_broker = fn -> elem(Broker.open(dsrsm: read.(), command_fun: command, brokers: [:primary]), 1) end
+
+    {broker, {:ok, root}} = Broker.create_topic(node_broker.(), "events", 4)
+    {_broker, {:ok, {_name, scratch_seq}}} = Broker.create_topic(broker, "scratch", 4)
+    {here, other} = {Broker.journal(node_broker.()), node_broker.()}
+
+    {other, {:ok, 1}} = Broker.open_group(other, "any", "scratch")
+    in_flight = read.()
+    {_other, {:ok, 1}} = Broker.open_group(other, "billing", "events")
+
+    {here, :ok} = Broker.delete_topic(here, "scratch", scratch_seq)
+    {here, {:ok, 2}} = Broker.open_group(here, "billing", "events")
+    generation = Bitwise.bsl(2, 32) + 1
+    {here, :ok} = Broker.commit_offset(here, "billing", "events", %{root => {0, 10}}, generation)
+
+    # what `BrokerServer` does with a read that lands
+    {journaled, here} = Broker.take_journal(here)
+    here = here |> Broker.put_cache(in_flight, []) |> Broker.replay_journal(journaled)
+    assert Broker.committed_offsets(here, "billing", "events") == %{root => {0, 10}}
+
+    {here, :ok} = Broker.commit_offset(here, "billing", "events", %{root => {0, 20}}, generation)
+    assert Broker.committed_offsets(here, "billing", "events") == %{root => {0, 20}}
+    assert DSRSM.committed_offsets(read.(), "billing", "events") == %{root => {0, 20}}
   end
 
   test "metadata mutations are committed to the Raft cluster, and the cache matches it" do
@@ -110,6 +240,49 @@ defmodule Malachi.BrokerServerRaTest do
     :ok = BrokerServer.stop(second)
   end
 
+  test "a range whose messages all expired goes on from its own offset after two sweeps and a restart" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    later = System.system_time(:millisecond) + 3_600_000
+
+    opts = [
+      brokers: [start_replication()],
+      metadata_cluster: cluster,
+      segment_max_bytes: 1
+    ]
+
+    {:ok, first} = BrokerServer.start_link("unused", opts)
+    {:ok, root} = BrokerServer.create_topic(first, "events", 4)
+    expiring = &Record.new(&1, key: "k", headers: [{"malachi-ttl-ms", "1"}])
+    for value <- ["a", "b", "c"], do: {:ok, _} = BrokerServer.produce(first, "events", [expiring.(value)])
+
+    segments = fn server -> server |> BrokerServer.metadata() |> Metadata.segments_of_range(root) end
+    BrokerServer.request_rolls(first, Enum.filter(segments.(first), &(&1.state == :active)))
+    wait_until!(fn -> Enum.all?(segments.(first), &(&1.state == :sealed)) end)
+
+    for _ <- 1..2 do
+      %{ttl: ttl} = Retention.plan(BrokerServer.metadata(first), later, %{})
+      for id <- ttl, do: assert(BrokerServer.delete_segment(first, id, :ttl) == :ok)
+    end
+
+    # the last one stays, and a sweep that is sure of itself is refused by the replicated state
+    assert [%{id: last, start_offset: 2}] = segments.(first)
+    assert BrokerServer.delete_segment(first, last, :ttl) == {:error, :last_segment}
+    :ok = BrokerServer.stop(first)
+
+    {:ok, second} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(second) end)
+    assert {:ok, %{^root => {3, 3}}} = BrokerServer.produce(second, "events", [Record.new("d", key: "k")])
+
+    # a consumer that had read all three gets the new one, and one that had read none is told of no loss
+    assert {:ok, [%{value: "d"}], {0, 4}, []} = BrokerServer.read_consume(second, root, {0, 3}, 10)
+
+    assert {:ok, [%{value: "d"}], {0, 4}, [%{cause: :ttl, offsets: 2}]} =
+             BrokerServer.read_consume(second, root, :start, 10)
+
+    assert {:ok, %{ranges: %{^root => %{ttl_span: {0, 2}}}}} = MetadataServer.query({cluster, node()}, & &1)
+  end
+
   test "creating a topic under a long name is answered by the Raft log, whatever this node's cache holds" do
     cluster = :"bs_meta_#{System.unique_integer([:positive])}"
     on_exit(fn -> MetadataServer.delete(cluster) end)
@@ -137,6 +310,80 @@ defmodule Malachi.BrokerServerRaTest do
 
     {:ok, replicated} = MetadataServer.query(vnode, & &1)
     assert replicated.topics == %{}
+  end
+
+  test "a topic created under the name of a deleted one is another topic, on every broker and on disk" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, one} = BrokerServer.start_link("unused", opts)
+    {:ok, two} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> Enum.each([one, two], &stop_quietly/1) end)
+
+    {:ok, old_root} = BrokerServer.create_topic(one, "orders", 4)
+    {:ok, _} = BrokerServer.produce(one, "orders", for(i <- 1..5, do: Record.new("old#{i}", key: "k#{i}")))
+    {:ok, 1} = BrokerServer.open_group(one, "billing", "orders")
+    :ok = BrokerServer.delete_topic(one, "orders", elem(old_root, 1))
+
+    # `two` heard of neither the first topic nor its delete, and its own counters start from nothing: under
+    # the old ids its first segment would be the deleted topic's, whose directory is still on disk
+    {:ok, new_root} = BrokerServer.create_topic(two, "orders", 4)
+    assert new_root != old_root
+
+    {:ok, _} = BrokerServer.produce(two, "orders", [Record.new("new1", key: "k1"), Record.new("new2", key: "k2")])
+    assert ReadBack.values(two, "orders") == ["new1", "new2"]
+
+    # what the old topic handed out names nothing here
+    assert BrokerServer.read_consume(two, old_root, :start, 10) == {:error, :no_such_range}
+
+    assert {:ok, 3} = BrokerServer.open_group(two, "billing", "orders")
+  end
+
+  test "a delete of another topic of the name is refused, and one still queued when its caller gave up never happens" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, broker} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(broker) end)
+    {:ok, {"orders", seq} = root} = BrokerServer.create_topic(broker, "orders", 4)
+
+    assert BrokerServer.delete_topic(broker, "orders", seq + 1) == {:error, :topic_changed}
+    assert BrokerServer.delete_topic(broker, "nope", 0) == {:error, :no_such_topic}
+
+    :ok = :sys.suspend(broker)
+
+    try do
+      # the broker cannot take the request within the caller's 4 s
+      assert {:timeout, _call} = catch_exit(BrokerServer.delete_topic(broker, "orders", seq))
+    after
+      :ok = :sys.resume(broker)
+    end
+
+    # the broker now reaches the stale request and drops it
+    _ = :sys.get_state(broker)
+    assert BrokerServer.active_range_ids(broker, "orders") == [root]
+    assert {:ok, metadata} = MetadataServer.query({cluster, node()}, & &1)
+    assert Map.keys(metadata.topics) == ["orders"]
+  end
+
+  test "a refresh after a topic was deleted and created again keeps the new one, and what was written to it" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, broker} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(broker) end)
+    {:ok, old_root} = BrokerServer.create_topic(broker, "orders", 4)
+    :ok = BrokerServer.reconcile_now(broker)
+
+    :ok = BrokerServer.delete_topic(broker, "orders", elem(old_root, 1))
+    {:ok, new_root} = BrokerServer.create_topic(broker, "orders", 4)
+    {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new1", key: "k1")])
+
+    # the read already holds all three, and they are replayed over it
+    :ok = BrokerServer.reconcile_now(broker)
+    assert BrokerServer.active_range_ids(broker, "orders") == [new_root]
+    assert ReadBack.values(broker, "orders") == ["new1"]
+    assert {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new2", key: "k1")])
   end
 
   describe "a range whose end the recovery could not learn (#273)" do
@@ -1076,10 +1323,18 @@ defmodule Malachi.BrokerServerRaTest do
     {:ok, root} = BrokerServer.create_topic(server, "events", 4)
     {:ok, _} = BrokerServer.produce(server, "events", [Record.new("v1", key: "k1")])
     assert BrokerServer.metadata_ready?(server)
+    assert %{metadata: {:read, age}, below_replica_floor: false} = BrokerServer.standing(server)
+    assert age < 5_000
 
     # The control plane goes away. Several refreshes fail before the assertions below.
     MetadataServer.delete(cluster)
     Process.sleep(300)
+
+    # its view stays, and says how old it is
+    %{metadata: {:read, older}} = BrokerServer.standing(server)
+    Process.sleep(50)
+    assert %{metadata: {:read, oldest}} = BrokerServer.standing(server)
+    assert oldest >= older + 50
 
     assert BrokerServer.metadata_ready?(server), "a node serving from its retained view is ready"
     assert {:ok, [record]} = BrokerServer.read(server, root, 0, 100)
@@ -1176,9 +1431,13 @@ defmodule Malachi.BrokerServerRaTest do
     [ghost_topic | _] = for {name, {:error, :metadata_unavailable}} <- Enum.zip(names, results), do: name
     assert BrokerServer.purge(control, ghost_topic, {:before, 0}) == {:error, :metadata_unavailable}
 
+    # A record search's view is refused the same way, rather than showing a topic it cannot see as empty.
+    assert BrokerServer.scan_view(control, ghost_topic) == {:error, :metadata_unavailable}
+
     # And the node says it is not ready, so an orchestrator stops routing to it rather than letting it
     # answer half its keyspace with a successful lie.
     refute BrokerServer.metadata_ready?(control)
+    assert %{metadata: :unread} = BrokerServer.standing(control)
 
     :ok = BrokerServer.stop(control)
   end
@@ -1224,7 +1483,7 @@ defmodule Malachi.BrokerServerRaTest do
       assert {:ok, 1, _bytes} = ReplicationServer.seal(replica, segment.id, segment.start_offset)
     end
 
-    assert :ok = BrokerServer.apply_heal(broker, [{:seal_segment, segment.id, 1, bytes, 0}])
+    assert :ok = BrokerServer.apply_heal(broker, [Metadata.seal_command(segment, 1, bytes, 0)])
 
     # The head is alive in the metadata but answers no read: only the one-second bound can end its call.
     :ok = :sys.suspend(head_name)
@@ -1381,6 +1640,73 @@ defmodule Malachi.BrokerServerRaTest do
 
     assert Enum.any?(results, &(&1 == {:error, :metadata_unavailable})), "topics on the silent vnode are refused"
     assert Enum.any?(results, &(&1 == {:error, :no_such_topic})), "topics on the live vnode are answered"
+
+    # nor are the groups a policy lists: every one would look like a typo
+    unknown = for i <- 0..19, do: BrokerServer.unknown_groups(control, "bind_t#{i}", ["g"])
+
+    assert Enum.zip_with(results, unknown, &{&1, &2}) |> Enum.uniq() |> Enum.sort() ==
+             [
+               {{:error, :metadata_unavailable}, {:error, :metadata_unavailable}},
+               {{:error, :no_such_topic}, {:ok, ["g"]}}
+             ]
+  end
+
+  defp slowed(read, delay_ms) do
+    fn ->
+      result = read.()
+      Process.sleep(delay_ms)
+      result
+    end
+  end
+
+  test "a backlog view is as old as the last read of its vnode that answered" do
+    vnode = :"bs_view_age_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(vnode) end)
+
+    {:ok, broker} =
+      BrokerServer.start_link("unused",
+        brokers: [start_replication()],
+        metadata_vnodes: [{vnode, 0, [node()]}],
+        bootstrap_orchestrator: fn -> false end,
+        brokers_refresh_interval: 3_600_000,
+        reconcile_read_timeout: 5_000
+      )
+
+    on_exit(fn -> stop_quietly(broker) end)
+
+    age = fn ->
+      [%{topic: "events", age_ms: age}] = BrokerServer.backlog_views(broker, %{"p" => ["g"]})
+      age
+    end
+
+    # the boot could not read the vnode, so nobody knows how old what this broker holds is
+    assert BrokerServer.backlog_views(broker, %{"p" => ["g"]}) == []
+
+    {:ok, _server_id} = MetadataServer.start(vnode, [node()])
+    {:ok, _root} = BrokerServer.create_topic(broker, "events", 4)
+    :ok = BrokerServer.bind_topic_policy(broker, "events", "p")
+    assert BrokerServer.backlog_views(broker, %{"p" => ["g"]}) == []
+
+    :ok = BrokerServer.reconcile_now(broker)
+    Process.sleep(300)
+    assert age.() >= 300
+    started = System.monotonic_time(:millisecond)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() <= System.monotonic_time(:millisecond) - started
+
+    # a read that takes long leaves a view as old as its start, not as its answer
+    slow_refresh = fn state -> update_in(state.metadata_refresh, &slowed(&1, 300)) end
+    quick = :sys.get_state(broker).metadata_refresh
+    :sys.replace_state(broker, slow_refresh)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() >= 300
+    :sys.replace_state(broker, &%{&1 | metadata_refresh: quick})
+
+    # the view stays after the vnode goes silent, and a refresh that cannot read it does not make it young
+    MetadataServer.delete(vnode)
+    Process.sleep(300)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() >= 300
   end
 
   test "boot does not wait out the control plane either" do
@@ -2017,7 +2343,7 @@ defmodule Malachi.BrokerServerRaTest do
 
     # Put the data plane in exactly that state: fence the store, leave the metadata alone. Then drop
     # this frontend's cache, which is what a restart (or any other node) would face.
-    assert {:ok, 1, sealed_bytes} = ReplicationServer.seal(primary, segment.id, segment.start_offset)
+    assert {:ok, 1, %{logical: sealed_bytes}} = ReplicationServer.seal(primary, segment.id, segment.start_offset)
     reconcile!(broker)
     assert Metadata.get_segment(BrokerServer.metadata(broker), segment.id).state == :active
 
@@ -2044,7 +2370,9 @@ defmodule Malachi.BrokerServerRaTest do
         id: {:heal121, System.unique_integer([:positive])}
       )
 
-    assert [{:seal_segment, segment_id, 1, ^sealed_bytes, _at}] = HealCoordinator.heal_now(coordinator).applied
+    assert [{:seal_segment, segment_id, 1, ^sealed_bytes, _stored, _at, [], :none}] =
+             HealCoordinator.heal_now(coordinator).applied
+
     assert segment_id == segment.id
 
     # Convergence, which is what the issue asks for in place of the three refusals: the parent is
@@ -2078,10 +2406,11 @@ defmodule Malachi.BrokerServerRaTest do
   # call runs the same pass on the loop and answers when its result has been applied.
   defp reconcile!(server), do: BrokerServer.reconcile_now(server)
 
+  # Every record of the range's history, three at a time, until a page neither brings a record nor moves on.
   defp drain_history(server, range_id, cursor \\ :start, accumulated \\ []) do
-    case BrokerServer.stream_history(server, range_id, cursor, 3) do
-      {:ok, records, :done} -> [records | accumulated] |> Enum.reverse() |> List.flatten()
-      {:ok, records, next} -> drain_history(server, range_id, next, [records | accumulated])
+    case BrokerServer.read_consume(server, range_id, cursor, 3) do
+      {:ok, [], next, _skips} when next == cursor -> accumulated |> Enum.reverse() |> List.flatten()
+      {:ok, records, next, _skips} -> drain_history(server, range_id, next, [records | accumulated])
     end
   end
 

@@ -84,6 +84,32 @@ defmodule Malachi.BrokerServerTest do
       {:ok, _root} = BrokerServer.create_topic(broker, "still-serving", 4)
     end
 
+    # The first produce after a start must not place on the configured set the broker starts with: a node in it may
+    # be a joiner the membership already says takes no replica yet.
+    test "reads the set and the attributes as it starts, before the first produce" do
+      directory = TmpDir.path("bs_refresh_at_start")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      repls = for n <- 1..2, do: start_supervised!({ReplicationServer, directory: Path.join(directory, "r#{n}")}, id: n)
+      [live, waiting] = repls
+
+      {:ok, broker} =
+        BrokerServer.start_link(directory,
+          brokers: repls,
+          replication_factor: 2,
+          live_brokers: fn -> [live] end,
+          broker_attributes: fn -> %{live => %{"rack" => "r1"}} end,
+          brokers_refresh_interval: 3_600_000
+        )
+
+      on_exit(fn -> stop_quietly(broker) end)
+      assert :sys.get_state(broker).broker.brokers == [live]
+      assert :sys.get_state(broker).broker.broker_attributes == %{live => %{"rack" => "r1"}}
+      {:ok, root} = BrokerServer.create_topic(broker, "events", 4)
+      {:ok, _placements} = BrokerServer.produce(broker, "events", [record("a", "k")])
+      assert [%{replica_set: [^live]}] = Metadata.segments_of_range(BrokerServer.metadata(broker), root)
+      refute waiting in hd(Metadata.segments_of_range(BrokerServer.metadata(broker), root)).replica_set
+    end
+
     test "takes the attributes membership answers with" do
       directory = TmpDir.path("bs_refresh_attrs")
       on_exit(fn -> File.rm_rf!(directory) end)
@@ -138,13 +164,15 @@ defmodule Malachi.BrokerServerTest do
 
     test "refuses the range's first segment while the view holds one broker, and opens it once the view is back",
          %{tmp_dir: directory} do
-      %{repls: [one | _] = repls, live: live} = cluster = three_with_view(directory, &Enum.take(&1, 1))
+      # The view is read as the broker starts, so that is where the crossing is reported.
+      {%{repls: [one | _] = repls, live: live} = cluster, log} =
+        with_log(fn -> three_with_view(directory, &Enum.take(&1, 1)) end)
 
-      log = capture_log(fn -> refresh(cluster) end)
       assert log =~ "fewer brokers than a new segment's floor of 2 replica(s)"
       assert log =~ inspect([one])
 
       assert {:error, :insufficient_replicas} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+      assert BrokerServer.standing(cluster.server) == %{metadata: :local, below_replica_floor: true}
 
       # the same view again says nothing more: the crossing was already reported
       refute capture_log(fn -> refresh(cluster) end) =~ "floor"
@@ -152,6 +180,7 @@ defmodule Malachi.BrokerServerTest do
       Agent.update(live, fn _ -> repls end)
       log = capture_log(fn -> refresh(cluster) end)
       assert log =~ "is back at the floor of 2 replica(s)"
+      assert BrokerServer.standing(cluster.server) == %{metadata: :local, below_replica_floor: false}
 
       assert {:ok, _placements} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
       assert read_all(cluster.server, cluster.root) |> Enum.map(& &1.value) == ["a"]
@@ -315,6 +344,17 @@ defmodule Malachi.BrokerServerTest do
   end
 
   describe "operations" do
+    test "segments_named/2 answers the segments asked for that exist, and no other", %{tmp_dir: directory} do
+      {server, root_id} = with_topic(directory)
+      {:ok, _other} = BrokerServer.create_topic(server, "other", 4)
+      for topic <- ["events", "other"], do: {:ok, _} = BrokerServer.produce(server, topic, [record("v", "k")])
+
+      [segment] = server |> BrokerServer.metadata() |> Metadata.segments_of_range(root_id)
+      asked = [segment.id, {root_id, 99}, {{"no_such_topic", 0}, 0}]
+      assert BrokerServer.segments_named(server, asked) == [segment]
+      assert BrokerServer.segments_named(server, []) == []
+    end
+
     test "split, produce and read through the server", %{tmp_dir: directory} do
       {server, root_id} = with_topic(directory)
       {:ok, left_id, right_id} = BrokerServer.split_range(server, root_id)
@@ -570,7 +610,7 @@ defmodule Malachi.BrokerServerTest do
 
       failing = fn dsrsm, topic, command ->
         case command do
-          {:seal_segment, _id, _length, _bytes, _at} -> {dsrsm, {:error, :ra_timeout}}
+          command when elem(command, 0) == :seal_segment -> {dsrsm, {:error, :ra_timeout}}
           _other -> DSRSM.command(dsrsm, topic, command)
         end
       end
@@ -708,7 +748,7 @@ defmodule Malachi.BrokerServerTest do
       # The seal records, but the successor cannot be registered.
       failing = fn dsrsm, topic, command ->
         case command do
-          {:register_segment, _range, _id, _set, _offset} -> {dsrsm, {:error, :ra_timeout}}
+          _register when elem(command, 0) == :register_segment -> {dsrsm, {:error, :ra_timeout}}
           _other -> DSRSM.command(dsrsm, topic, command)
         end
       end
@@ -818,7 +858,7 @@ defmodule Malachi.BrokerServerTest do
       # code that only tests use.
       failing = fn dsrsm, topic, command ->
         case command do
-          {:seal_segment, _id, _length, _bytes, _at} -> {dsrsm, {:error, :ra_timeout}}
+          command when elem(command, 0) == :seal_segment -> {dsrsm, {:error, :ra_timeout}}
           _other -> DSRSM.command(dsrsm, topic, command)
         end
       end
@@ -897,10 +937,11 @@ defmodule Malachi.BrokerServerTest do
     end
   end
 
+  # Every record of the range's history, three at a time, until a page neither brings a record nor moves on.
   defp drain_history(server, range_id, cursor \\ :start, accumulated \\ []) do
-    case BrokerServer.stream_history(server, range_id, cursor, 3) do
-      {:ok, records, :done} -> [records | accumulated] |> Enum.reverse() |> List.flatten()
-      {:ok, records, next_cursor} -> drain_history(server, range_id, next_cursor, [records | accumulated])
+    case BrokerServer.read_consume(server, range_id, cursor, 3) do
+      {:ok, [], next, _skips} when next == cursor -> accumulated |> Enum.reverse() |> List.flatten()
+      {:ok, records, next, _skips} -> drain_history(server, range_id, next, [records | accumulated])
     end
   end
 

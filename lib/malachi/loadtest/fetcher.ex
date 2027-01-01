@@ -1,6 +1,6 @@
 defmodule Malachi.Loadtest.Fetcher do
   @moduledoc """
-  A fetching client: one `fetch_range` (`Malachi.Wire` key 31) at a time, a closed loop, over every active
+  A fetching client: one `fetch_range` (`Malachi.Wire` key 40) at a time, a closed loop, over every active
   range of a topic in turn, each request to the broker the routes say serves the range. Where a range's
   next fetch starts moves past each page it reads. What a page that brings nothing new does is the
   `:at_tail` option: `:restart` (the default, the load generator's) sends that range back to the start of
@@ -12,6 +12,11 @@ defmodule Malachi.Loadtest.Fetcher do
   `:start_from` option: `:earliest` (the default), or a group's checkpoint, `{:committed, group}`. Which
   ranges it reads is the `:ranges` option: every active one (`nil`, the default), or only those a group
   member was handed (their sequence numbers). As the Node fetcher (`scripts/lib/fetcher.js`) does all three.
+
+  `:older` is for the chaos checker, which reads a cluster while it is upgraded: `{key, decode}`, the `fetch_range` key
+  of an older release and what turns the payload of its page into the one of this release's. A request a node answers
+  `unknown_api_key` is then made again on that key, on the same connection. Any other client of a node of an older
+  release is refused.
 
   The connections are passive (a request, then its answer); connections, routes and their backoffs go
   through `Malachi.Loadtest.Links`, and lanes and what a split hands its children through
@@ -41,7 +46,6 @@ defmodule Malachi.Loadtest.Fetcher do
   alias Malachi.Loadtest.ReadLanes
   alias Malachi.Loadtest.Router
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @typedoc """
   A page as `fetch_page/3` gives it: the range it came from (`range`, its number, and `block`, its keyspace
@@ -72,8 +76,9 @@ defmodule Malachi.Loadtest.Fetcher do
 
   @max_bytes 1_048_576
   # What a page's batch may inflate to: the broker sends at least one whole batch per page, so a page can
-  # pass `@max_bytes`; the cap is the broker's own for a batch (`MALACHI_MAX_INFLATED_BATCH_BYTES`).
-  @max_inflated_bytes 16_777_216
+  # pass `@max_bytes`; the cap is the broker's own for an appended batch (`MALACHI_MAX_INFLATED_BATCH_BYTES`)
+  # and room for what it adds to a record since: the expiry it stamps and the position it is served with.
+  @max_inflated_bytes 16_777_216 + 1_024
 
   @enforce_keys [:router, :conn_opts]
   defstruct [
@@ -84,6 +89,7 @@ defmodule Malachi.Loadtest.Fetcher do
     at_tail: :restart,
     start_from: :earliest,
     ranges: nil,
+    older: nil,
     unroutable: %{},
     conns: %{},
     sockets: %{},
@@ -99,8 +105,8 @@ defmodule Malachi.Loadtest.Fetcher do
   @doc """
   A fetcher routing by `router` and connecting with `conn_opts`. Options: `:max`, records per page at most
   (100); `:at_tail`, `:restart` (the default) or `:wait`; `:start_from`, `:earliest` (the default) or
-  `{:committed, group}`; and `:ranges`, `nil` (the default) or the sequence numbers of the ranges to read
-  (see the moduledoc).
+  `{:committed, group}`; `:ranges`, `nil` (the default) or the sequence numbers of the ranges to read; and
+  `:older` (see the moduledoc).
   """
   @spec new(Router.t(), keyword(), keyword()) :: t()
   def new(%Router{} = router, conn_opts, opts \\ []) do
@@ -130,7 +136,8 @@ defmodule Malachi.Loadtest.Fetcher do
       max: Options.positive!(opts, :max, 100),
       at_tail: at_tail,
       start_from: start_from,
-      ranges: ranges
+      ranges: ranges,
+      older: Keyword.get(opts, :older)
     }
   end
 
@@ -149,8 +156,7 @@ defmodule Malachi.Loadtest.Fetcher do
     case next(f, topic, now) do
       # counted, not decoded: a load generator measures the broker, not its own parsing of what came back
       {f, {:fetched, key, lane, _shape, page, latency_us}} ->
-        {%{count: count}, _rest} = Batch.split(page.batch)
-        new = max(0, count - page.skip)
+        new = Wire.page_count(page)
         {advance(f, key, lane, page, new > 0), {:ok, new, latency_us}}
 
       answered ->
@@ -163,8 +169,8 @@ defmodule Malachi.Loadtest.Fetcher do
   def fetch_page(%__MODULE__{} = f, topic, now) do
     case next(f, topic, now) do
       {f, {:fetched, {_topic, range} = key, lane, shape, page, _latency_us}} ->
-        {:ok, entries} = Batch.decode(page.batch, max_inflated_bytes: @max_inflated_bytes, layout: :positioned)
-        values = entries |> Enum.drop(page.skip) |> Enum.map(fn {_position, record, _tombstone} -> record.value end)
+        {:ok, entries} = Wire.page_entries(page, @max_inflated_bytes)
+        values = Enum.map(entries, fn {_position, record, _tombstone} -> record.value end)
 
         fetched = %{
           range: range,
@@ -245,7 +251,7 @@ defmodule Malachi.Loadtest.Fetcher do
 
       t0 = System.monotonic_time(:microsecond)
 
-      case Conn.request(conn, Wire.fetch_range_key(), corr, Wire.encode_fetch_range_req(req)) do
+      case request_page(conn, corr, Wire.encode_fetch_range_req(req), f.older) do
         {:ok, 0, payload, conn} ->
           latency_us = System.monotonic_time(:microsecond) - t0
           %{size: size, ranges: ranges} = Router.routes(f.router, topic)
@@ -269,11 +275,28 @@ defmodule Malachi.Loadtest.Fetcher do
     end
   end
 
+  defp request_page(conn, corr, req, older) do
+    case Conn.request(conn, Wire.fetch_range_key(), corr, req) do
+      {:ok, code, refusal, conn} when code != 0 and older != nil ->
+        if Wire.decode_error_reason(refusal) == "unknown_api_key",
+          do: request_older(conn, corr, req, older),
+          else: {:ok, code, refusal, conn}
+
+      answer ->
+        answer
+    end
+  end
+
+  defp request_older(conn, corr, req, {key, decode}) do
+    with {:ok, 0, payload, conn} <- Conn.request(conn, key, corr, req), do: {:ok, 0, decode.(payload), conn}
+  end
+
   # Where a range's next fetch starts after a page: past it; or, when it brought nothing new, back at the
   # start of its history (`at_tail: :restart`) or where the page says the next one starts (`:wait`), which
-  # is past an ancestor's history the range's slice held nothing of.
+  # is past an ancestor's history the range's slice held nothing of. An empty page with a backlog is not the end:
+  # it passed messages whose TTL is over, and there is more to read past them.
   defp advance(f, key, lane, page, brought_any?) do
-    start = if brought_any? or f.at_tail == :wait, do: {:position, page.next}, else: :earliest
+    start = if brought_any? or f.at_tail == :wait or page.backlog > 0, do: {:position, page.next}, else: :earliest
 
     %{f | lanes: Map.put(f.lanes, key, %{lane | start: start})}
   end

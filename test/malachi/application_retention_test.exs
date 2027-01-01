@@ -56,6 +56,23 @@ defmodule Malachi.ApplicationRetentionTest do
     wait_until!(fn -> match?(%{state: :sealed, length: 1}, head.()) end)
   end
 
+  # Without the cause the control plane would delete it: only a removal for the TTL is refused for the last segment a
+  # range sealed.
+  test "the expire seam the coordinators are given passes on why a segment goes" do
+    topic = "app_expire_#{System.unique_integer([:positive])}"
+    broker = Malachi.LogBroker
+    :ok = LogApi.create_topic(broker, topic)
+    {:ok, _} = BrokerServer.produce(broker, topic, [Record.new("v", key: "k", headers: [{"malachi-ttl-ms", "1"}])])
+    head = fn -> broker |> BrokerServer.metadata() |> Metadata.segments_of_range({topic, 0}) |> List.first() end
+
+    opts = Malachi.Application.retention_opts(fn -> Metadata.new() end, fn -> true end)
+    opts[:roll_segments].([head.()])
+    wait_until!(fn -> match?(%{state: :sealed}, head.()) end)
+
+    assert opts[:expire_segment].(head.(), :ttl) == {:error, :last_segment}
+    assert %{state: :sealed} = head.()
+  end
+
   test "the orphan sweeper runs beside the data-plane broker, on every node" do
     sweeper = Process.whereis(Malachi.LogOrphanSweeper)
     assert is_pid(sweeper)

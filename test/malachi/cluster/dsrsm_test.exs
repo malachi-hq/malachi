@@ -1,7 +1,9 @@
 defmodule Malachi.Cluster.DSRSMTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Metadata
 
   defp with_vnodes(tokens, ring_bits \\ 4) do
     Enum.reduce(tokens, DSRSM.new(ring_bits: ring_bits), fn {vnode_id, token}, dsrsm ->
@@ -123,6 +125,23 @@ defmodule Malachi.Cluster.DSRSMTest do
       assert DSRSM.get_range(dsrsm, "orders", left_id).state == :active
       assert DSRSM.get_segment(dsrsm, "orders", "s1").state == :active
       assert DSRSM.segments_of_range(dsrsm, "orders", left_id) |> length() == 1
+    end
+
+    test "a topic deleted before the split is another one when created again on the new vnode" do
+      dsrsm = with_vnodes(a: 0)
+      {dsrsm, {:ok, root_id}} = DSRSM.command(dsrsm, "orders", {:create_topic, "orders", 4})
+      {dsrsm, {:ok, _left, _right}} = DSRSM.command(dsrsm, "orders", {:split_range, root_id})
+      {dsrsm, {:ok, 1}} = DSRSM.command(dsrsm, "orders", {:open_group, "workers", "orders"})
+      {dsrsm, :ok} = DSRSM.command(dsrsm, "orders", {:retire_topic, "orders"})
+
+      {:ok, dsrsm} = DSRSM.split_vnode(dsrsm, :b, :erlang.phash2("orders", 16))
+      assert DSRSM.vnode_for(dsrsm, "orders") == {:ok, :b}
+
+      assert {dsrsm, {:ok, {"orders", 3}}} = DSRSM.command(dsrsm, "orders", {:create_topic, "orders", 4})
+      assert {dsrsm, {:ok, 3}} = DSRSM.command(dsrsm, "orders", {:open_group, "workers", "orders"})
+
+      merged = DSRSM.merged_metadata(dsrsm)
+      assert {merged.range_seq_floor, merged.group_epoch_floor} == {3, 2}
     end
 
     test "a migrated topic carries its consumer groups' committed offsets" do
@@ -250,6 +269,19 @@ defmodule Malachi.Cluster.DSRSMTest do
       expected = for index <- 0..19, rem(index, 3) == 0, do: "topic-#{String.pad_leading(to_string(index), 2, "0")}"
       assert DSRSM.topics_bound_to(dsrsm, "p") == expected
       assert DSRSM.topics_bound_to(dsrsm, "ghost") == []
+
+      # so do the topics a group committed on
+      committed =
+        Enum.reduce(expected, dsrsm, fn topic, dsrsm ->
+          {dsrsm, :ok} = DSRSM.command(dsrsm, topic, {:commit_offset, "g", topic, %{{topic, 0} => {0, 1}}})
+          dsrsm
+        end)
+
+      assert DSRSM.committed_topics(dsrsm) == []
+      assert committed |> DSRSM.committed_topics() |> Enum.sort() == expected
+
+      # the backlog views come from every vnode too
+      assert dsrsm |> DSRSM.backlog_views(%{"p" => ["g"]}) |> Enum.map(& &1.topic) |> Enum.sort() == expected
     end
   end
 
@@ -379,6 +411,37 @@ defmodule Malachi.Cluster.DSRSMTest do
   end
 
   # Whether `topic` exists in the given vnode's metadata shard.
+  describe "changes/2" do
+    property "applied to the old vnodes gives the new ones, whatever happened in between" do
+      entries = StreamData.list_of({StreamData.integer(1..4), StreamData.integer(1..3)}, max_length: 6)
+      field = StreamData.map(entries, &Map.new/1)
+
+      metadata =
+        StreamData.map({field, field, StreamData.integer(0..2)}, fn {topics, segments, floor} ->
+          %Metadata{topics: topics, segments: segments, range_seq_floor: floor}
+        end)
+
+      vnodes =
+        {StreamData.member_of([:a, :b, :c]), metadata}
+        |> StreamData.list_of(max_length: 4)
+        |> StreamData.map(&Map.new/1)
+
+      check all(old <- vnodes, new <- vnodes) do
+        changes = DSRSM.changes(old, new)
+        assert DSRSM.apply_changes(old, changes) == new
+        assert is_nil(changes) == (old == new)
+      end
+    end
+
+    test "carries the entries that changed and not the ones that did not" do
+      old = %{a: %Metadata{segments: Map.new(1..100, &{&1, :sealed}), range_seq_floor: 1}, b: %Metadata{}}
+      new = %{a: %{old.a | segments: old.a.segments |> Map.delete(7) |> Map.merge(%{8 => :lost, 101 => :active})}}
+
+      assert DSRSM.changes(old, new) ==
+               %{dropped: [:b], changed: %{a: %{segments: {:entries, %{8 => :lost, 101 => :active}, [7]}}}}
+    end
+  end
+
   defp topic_in_vnode?(dsrsm, vnode_id, topic) do
     metadata = Map.fetch!(dsrsm.vnodes, vnode_id)
     Malachi.Metadata.get_topic(metadata, topic) != nil

@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  2 Topics › orders                         ● live  ana (admin)
+ [Overview]  Ranges   Segments   Consumers   Policy
+┌ orders ──────────────────────────────────────────────────────────────────────┐
+│ State               ● active                                                 │
+│ Policy              standard                                                 │
+│ Keyspace            4,294,967,296                                            │
+│ Ranges active       2/3                                                      │
+│ Segments sealed     25/27                                                    │
+│ Segment formats     batch 27, record 0                                       │
+│ Sealed bytes        9.66 GB                                                  │
+│ In too few domains  1                                                        │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+ [ ] view  n send  v records  b policy  d delete  esc back  ? help  q quit
+ read 0 s ago                                                2/3 nodes answered

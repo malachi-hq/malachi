@@ -10,13 +10,17 @@ defmodule Malachi.Console.HeaderDeadline do
     * It is the Thousand Island handler of the console endpoint, delegating every callback to
       Bandit's own delegating handler. When a connection starts, it spawns a watchdog process for it and
       registers the watchdog under the connection's pid in `registry/0`.
-    * The watchdog is armed from the start: if the deadline passes, it closes the socket. A
-      connection blocked reading headers sees its read fail and ends; one waiting between keep alive
-      requests receives the exit of its own socket and stops with `{:shutdown, :header_deadline}`.
+    * The watchdog is armed from the start: if the deadline passes, it tells the connection and closes the
+      socket. A connection blocked reading headers sees its read fail and ends; one waiting between keep alive
+      requests reads the message and stops with `{:shutdown, :header_deadline}`. The message is there because a TLS
+      socket closed from outside says nothing to the process that waits on it.
     * `Malachi.Console.Router` disarms it when a request reaches the plug, which is when every header
       has been read, and arms it again once the response has been sent, so the idle wait for the next
       request and that request's headers share one deadline, whether the next request arrives later
       or was already pipelined behind this one.
+
+  Before any of that, the connection is counted against its address
+  (`Malachi.Console.ConnectionCap`), and closed at once when that address holds its share already.
 
   The watchdog is registered in a `Registry` rather than the process dictionary because Bandit clears
   the dictionary between keep alive requests. It monitors its connection and exits with it.
@@ -28,7 +32,9 @@ defmodule Malachi.Console.HeaderDeadline do
   use ThousandIsland.Handler
 
   alias Bandit.DelegatingHandler
+  alias Malachi.Console.ConnectionCap
   alias Malachi.HTTP.Limits
+  alias ThousandIsland.Socket
 
   @registry Malachi.Console.HeaderDeadlines
 
@@ -44,9 +50,29 @@ defmodule Malachi.Console.HeaderDeadline do
   @spec arm() :: :ok
   def arm, do: notify(:arm)
 
+  @doc """
+  Asks for one message when the client of the calling connection goes away, for a response that may be quiet for
+  long: `{:tcp_closed, socket}` or `{:tcp_error, socket, reason}`, or the same with `:ssl_closed` and `:ssl_error`
+  over TLS, `socket` being what this returns. `nil` when the caller is not a connection. Only for a response the
+  connection closes behind, since anything the client sends from here on arrives as one `{:tcp, socket, data}` or
+  `{:ssl, socket, data}` message rather than as a request.
+  """
+  @spec watch_client() :: ThousandIsland.Transport.socket() | nil
+  def watch_client do
+    case Registry.lookup(@registry, self()) do
+      [{_connection, {_watchdog, socket}}] ->
+        # an error here is a client that left already, which the next write finds
+        _set = Socket.setopts(socket, active: :once)
+        socket.socket
+
+      [] ->
+        nil
+    end
+  end
+
   defp notify(message) do
     case Registry.lookup(@registry, self()) do
-      [{_connection, watchdog}] -> send(watchdog, message)
+      [{_connection, {watchdog, _socket}}] -> send(watchdog, message)
       [] -> :ok
     end
 
@@ -55,10 +81,17 @@ defmodule Malachi.Console.HeaderDeadline do
 
   @impl ThousandIsland.Handler
   def handle_connection(socket, state) do
+    case ConnectionCap.admit_peer(Socket.peername(socket)) do
+      :ok -> watched(socket, state)
+      :refused -> {:close, state}
+    end
+  end
+
+  defp watched(socket, state) do
     connection = self()
     deadline = Limits.recv_timeout_ms()
     watchdog = spawn(fn -> watch(connection, socket, deadline) end)
-    {:ok, _owner} = Registry.register(@registry, connection, watchdog)
+    {:ok, _owner} = Registry.register(@registry, connection, {watchdog, socket})
 
     DelegatingHandler.handle_connection(socket, state)
   end
@@ -86,12 +119,11 @@ defmodule Malachi.Console.HeaderDeadline do
   @impl GenServer
   def handle_cast(msg, state), do: DelegatingHandler.handle_cast(msg, state)
 
-  # The watchdog closing the socket while the connection waits for its next request (between keep
-  # alive requests, the socket is in active mode rather than a blocking read) reaches the connection,
-  # which traps exits, as an exit from its own port. Bandit ignores that message, so without this
-  # clause the connection would linger until its read timeout; it stops here instead.
+  # The deadline passed while the connection waits for its next request (between keep alive requests, the
+  # socket is in active mode rather than a blocking read). Without this clause the connection would linger until its
+  # read timeout.
   @impl GenServer
-  def handle_info({:EXIT, port, _reason}, {%ThousandIsland.Socket{socket: port} = socket, state}) do
+  def handle_info(:header_deadline, {%Socket{} = socket, state}) do
     {:stop, {:shutdown, :header_deadline}, {socket, state}}
   end
 
@@ -99,23 +131,25 @@ defmodule Malachi.Console.HeaderDeadline do
 
   defp watch(connection, socket, deadline) do
     monitor = Process.monitor(connection)
-    armed(monitor, socket, deadline)
+    armed(connection, monitor, socket, deadline)
   end
 
-  defp armed(monitor, socket, deadline) do
+  defp armed(connection, monitor, socket, deadline) do
     receive do
-      :disarm -> disarmed(monitor, socket, deadline)
-      :arm -> armed(monitor, socket, deadline)
+      :disarm -> disarmed(connection, monitor, socket, deadline)
+      :arm -> armed(connection, monitor, socket, deadline)
       {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
     after
-      deadline -> socket.transport_module.close(socket.socket)
+      deadline ->
+        send(connection, :header_deadline)
+        socket.transport_module.close(socket.socket)
     end
   end
 
-  defp disarmed(monitor, socket, deadline) do
+  defp disarmed(connection, monitor, socket, deadline) do
     receive do
-      :arm -> armed(monitor, socket, deadline)
-      :disarm -> disarmed(monitor, socket, deadline)
+      :arm -> armed(connection, monitor, socket, deadline)
+      :disarm -> disarmed(connection, monitor, socket, deadline)
       {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
     end
   end

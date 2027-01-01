@@ -5,6 +5,7 @@ defmodule Malachi.Console.ApiAccessTest do
   # async: false. Sessions, lockouts and the rate limiter are the node's.
   use ExUnit.Case, async: false
 
+  alias Malachi.Auth
   alias Malachi.Auth.LockoutManager
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
@@ -16,7 +17,7 @@ defmodule Malachi.Console.ApiAccessTest do
     %{token: AccessHelper.account!("sessions_admin", [], :admin)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   test "an admin sees each active session named by its digest, never by its token", %{token: token} do
     assert %{status: 200, json: body, body: raw} = get("/api/v1/sessions?page_size=1000", token)
@@ -82,7 +83,10 @@ defmodule Malachi.Console.ApiAccessTest do
     assert [lockout] = Enum.filter(body["lockouts"], &(&1["username"] == username))
     assert %{"ip" => "10.1.2.3", "attempts" => attempts, "remaining_ms" => remaining} = lockout
     assert attempts >= 1 and remaining > 0
-    assert {:ok, _until, 0} = DateTime.from_iso8601(lockout["locked_until"])
+    assert {:ok, until, 0} = DateTime.from_iso8601(lockout["locked_until"])
+    assert {:ok, since, 0} = DateTime.from_iso8601(lockout["locked_at"])
+    assert DateTime.compare(since, until) == :lt
+    assert_in_delta DateTime.to_unix(since), System.system_time(:second), 10
 
     # a second lockout pages after the first by token
     other = username <> "_b"
@@ -174,10 +178,69 @@ defmodule Malachi.Console.ApiAccessTest do
     end
   end
 
-  test "both take an admin" do
+  test "accounts are listed with their roles, grants and age, and never a hash", %{token: token} do
+    name = "listed_#{System.unique_integer([:positive])}"
+    AccessHelper.account!(name, [:produce], :viewer)
+    wire = AccessHelper.account!(name <> "_wire", [:admin], nil)
+    :ok = Auth.grant_acl(name, :produce, "orders.*")
+    :ok = Auth.grant_acl(name, :consume, "billing")
+    Sampler.clear()
+
+    assert %{status: 200, json: body, body: raw} = get("/api/v1/users?page_size=1000", token)
+    assert %{"stale" => false, "complete" => true, "sampled_at" => _at} = body
+    assert [user] = Enum.filter(body["users"], &(&1["username"] == name))
+
+    assert %{"permissions" => ["produce"], "role" => "viewer", "effective_role" => "viewer", "acls" => acls} = user
+
+    assert acls == [
+             %{"operation" => "consume", "resource" => "billing"},
+             %{"operation" => "produce", "resource" => "orders.*"}
+           ]
+
+    assert {:ok, created, 0} = DateTime.from_iso8601(user["created_at"])
+    assert_in_delta DateTime.to_unix(created), System.system_time(:second), 30
+    refute raw =~ "hash"
+    refute raw =~ wire
+
+    assert [%{"role" => nil, "effective_role" => "admin", "acls" => []}] =
+             Enum.filter(body["users"], &(&1["username"] == name <> "_wire"))
+
+    assert %{status: 200, json: %{"users" => [_one], "next_page_token" => next}} =
+             get("/api/v1/users?page_size=1", token)
+
+    assert %{status: 200, json: %{"users" => [_two]}} = get("/api/v1/users?page_size=1&page_token=" <> next, token)
+  end
+
+  test "accounts or grants that cannot be read are a 503, or the last sample marked stale", %{token: token} do
+    # The session itself is checked against the user store, so it is the grants that are taken away.
+    member = {Malachi.LogAcls, node()}
+    Sampler.clear()
+    :ok = :sys.suspend(member)
+
+    try do
+      assert %{status: 503, json: %{"type" => "errors.http.unavailable"}} = get("/api/v1/users", token)
+    after
+      :sys.resume(member)
+    end
+
+    Sampler.clear()
+    Application.put_env(:malachi, :console_sample_ms, 1)
+    on_exit(fn -> Application.delete_env(:malachi, :console_sample_ms) end)
+    assert %{status: 200, json: %{"stale" => false}} = get("/api/v1/users", token)
+    Process.sleep(5)
+    :ok = :sys.suspend(member)
+
+    try do
+      assert %{status: 200, json: %{"stale" => true, "users" => [_ | _]}} = get("/api/v1/users", token)
+    after
+      :sys.resume(member)
+    end
+  end
+
+  test "all three take an admin" do
     viewer = AccessHelper.account!("sessions_viewer", [], :viewer)
 
-    for path <- ["/api/v1/sessions", "/api/v1/lockouts"] do
+    for path <- ["/api/v1/sessions", "/api/v1/lockouts", "/api/v1/users"] do
       assert %{status: 401} = get(path, nil)
       assert %{status: 403, json: %{"required_role" => "admin", "role" => "viewer"}} = get(path, viewer)
     end
@@ -188,10 +251,24 @@ defmodule Malachi.Console.ApiAccessTest do
       username: "u",
       ip: {10, 0, 0, 1},
       attempt_count: 5,
+      locked_at: nil,
       locked_until: 1_791_720_000_000,
       time_remaining_ms: 10
     }
 
-    assert %{"ip" => "10.0.0.1", "locked_until" => "2026-10-11T12:00:00.000Z"} = AccessView.render_lockout(lockout)
+    assert %{"ip" => "10.0.0.1", "locked_at" => nil, "locked_until" => "2026-10-11T12:00:00.000Z"} =
+             AccessView.render_lockout(lockout)
+  end
+
+  test "an admin's API token is read-only, and neither listing is open to it", _ctx do
+    token = AccessHelper.api_token!("sessions_admin")
+
+    for path <- ["/api/v1/sessions", "/api/v1/lockouts", "/api/v1/users"] do
+      assert %{status: 403, json: %{"type" => "errors.auth.missing_role", "role" => "viewer"}} = get(path, token)
+    end
+
+    assert %{status: 200, json: me} = get("/api/v1/me", token)
+    assert %{"username" => "sessions_admin", "role" => "viewer", "permissions" => []} = me
+    assert me["capabilities"] == ["read_cluster"]
   end
 end

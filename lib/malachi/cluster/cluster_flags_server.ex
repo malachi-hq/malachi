@@ -27,9 +27,8 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   It reads the SWIM membership view, which is node-local and changes with time. Reading it inside the
   state machine would make `apply/3` non-deterministic and diverge the replicas, which is the whole
   failure this store exists to prevent. So the check is an admission check in the caller, and the
-  command itself is unconditional. That is safe because the flag is idempotent and one-way: two
-  operators racing converge, and a check that was passed a moment ago cannot become false, since a node
-  only ever gains capabilities by being upgraded.
+  command does not repeat it. That is safe because a flag never leaves the set: a check that was passed
+  a moment ago cannot become false, since a node only ever gains capabilities by being upgraded.
   """
 
   require Logger
@@ -49,15 +48,19 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   @doc """
   Starts the flag store's Raft cluster named `cluster_name` across `nodes` (default the local node) and
   returns a `server_id` addressing a real member (the local node when it is one, else the first).
+
+  `verdict` is what the boot's registration probe said of the store (`Malachi.Cluster.RaCluster.start/4`):
+  a node joining a running cluster waits to be added rather than forming it.
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(ClusterFlagsMachine, cluster_name, nodes)
+  @spec start(cluster_name(), [node()], RaCluster.verdict() | nil) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(cluster_name, nodes \\ [node()], verdict \\ nil) do
+    RaCluster.start(ClusterFlagsMachine, cluster_name, nodes, verdict)
   end
 
   @doc """
-  Keeps this node joined to the flag store, so a staggered boot converges to a fully-replicated store.
-  Idempotent and best-effort; meant to be called periodically until the node has joined.
+  Keeps this node in the flag store and the store at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`). Idempotent and best-effort; meant to be called periodically.
 
   During a rolling upgrade the nodes still on the old build have no machine module to start, so they
   simply are not members yet. That is why the capability check in `enable/5` counts the configured node
@@ -81,8 +84,37 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   def enable(server_id, name, nodes, reads, known \\ Capabilities.known()) do
     with {:ok, flag} <- Capabilities.resolve(name, known),
          :ok <- admit(flag, nodes, reads) do
-      submit(server_id, flag)
+      submit(server_id, {:enable_flag, flag}, :cluster_flag_enabled)
     end
+  end
+
+  @doc """
+  Switches the flag named `name` on, or resumes it, as `enable/5` does, but only from the state the caller saw:
+  `{:error, :flag_changed}` when it moved since. Needs the store at machine version 19.
+  """
+  @spec enable_from(
+          server_id(),
+          String.t(),
+          ClusterFlags.state(),
+          [node()],
+          Capabilities.reads(),
+          [Capabilities.capability()]
+        ) :: :ok | {:error, term()}
+  def enable_from(server_id, name, expected, nodes, reads, known \\ Capabilities.known()) do
+    with {:ok, flag} <- Capabilities.resolve(name, known),
+         :ok <- admit(flag, nodes, reads) do
+      submit(server_id, {:enable_flag, flag, expected}, :cluster_flag_enabled)
+    end
+  end
+
+  @doc """
+  Pauses the flag named `name`, only from the state the caller saw. It asks nothing of the nodes: a paused
+  feature is one every node already handles. Needs the store at machine version 19.
+  """
+  @spec pause(server_id(), String.t(), ClusterFlags.state(), [Capabilities.capability()]) :: :ok | {:error, term()}
+  def pause(server_id, name, expected, known \\ Capabilities.known()) do
+    with {:ok, flag} <- Capabilities.resolve(name, known),
+         do: submit(server_id, {:pause_flag, flag, expected}, :cluster_flag_paused)
   end
 
   @doc """
@@ -92,16 +124,21 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   replica that has not caught up would answer that no flag is on. Every read after that is local: the
   local cache is allowed to lag, since a flag only ever goes on and a node that has not noticed one yet
   simply keeps to the old behaviour, which every node still understands.
+
+  `timeout` bounds a consistent read, `ra`'s own five seconds by default. A caller on a server's loop passes a
+  shorter one.
   """
-  @spec read(server_id(), mode()) :: {:ok, ClusterFlags.t()} | {:error, term()}
-  def read(server_id, :consistent) do
-    case RaCluster.query(server_id) do
+  @spec read(server_id(), mode(), timeout()) :: {:ok, ClusterFlags.t()} | {:error, term()}
+  def read(server_id, mode, timeout \\ RaCluster.default_timeout())
+
+  def read(server_id, :consistent, timeout) do
+    case RaCluster.query(server_id, timeout) do
       {:ok, %ClusterFlags{} = flags} -> {:ok, flags}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  def read(server_id, :local), do: RaCluster.local_query(server_id, & &1)
+  def read(server_id, :local, _timeout), do: RaCluster.local_query(server_id, & &1)
 
   @doc "Stops and deletes the flag store's Raft cluster, removing its on-disk state."
   @spec delete(server_id() | cluster_name()) :: :ok | {:error, term()}
@@ -123,10 +160,10 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
     end
   end
 
-  defp submit(server_id, flag) do
-    case RaCluster.command(server_id, {:enable_flag, flag}) do
+  defp submit(server_id, command, done) do
+    case RaCluster.command(server_id, command) do
       {:ok, :ok} ->
-        Logger.info(I18n.t(:cluster_flag_enabled, flag: flag))
+        Logger.info(I18n.t(done, flag: elem(command, 1)))
         :ok
 
       {:ok, {:error, reason}} ->

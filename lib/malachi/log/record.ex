@@ -39,6 +39,8 @@ defmodule Malachi.Log.Record do
 
   import Bitwise
 
+  alias Malachi.Log.Expiry
+
   @magic 0x4D51
   @frame_header_size 10
   # Fixed payload fields: offset(8) + timestamp(8) + flags(1) + key_length(4) + value_length(4)
@@ -109,6 +111,10 @@ defmodule Malachi.Log.Record do
     @frame_header_size + @fixed_payload_size + key_size + byte_size(record.value) + headers_size
   end
 
+  @doc "What `records` occupy on disk together, in bytes (`encoded_size/1`)."
+  @spec encoded_size_all([t()]) :: non_neg_integer()
+  def encoded_size_all(records), do: Enum.reduce(records, 0, fn record, acc -> acc + encoded_size(record) end)
+
   @doc """
   Decodes a single frame from the front of `binary`.
 
@@ -152,23 +158,26 @@ defmodule Malachi.Log.Record do
   @doc """
   Checks the frame at the front of `binary` like `check_one/1` and answers what a scan needs to know about
   it without building the record: its offset, that it holds one record, what it weighs (the frame size,
-  which is the logical size of a record), and its CRC with the payload length it covers, which chain into a
-  segment's logical hash (`:erlang.crc32_combine/3`). The same shape `Malachi.Log.BatchFrame` frames are
-  summarized to, so a scan walks either format the same way.
+  which is the logical size of a record), its CRC with the payload length it covers, which chain into a
+  segment's logical hash (`:erlang.crc32_combine/3`), and what it says about expiry
+  (`t:Malachi.Log.Expiry.tally/0`). The same shape `Malachi.Log.BatchFrame` frames are
+  summarized to, so a scan walks either format the same way. `expiry` says whether to look at the headers, as
+  `t:Malachi.Log.Frames.expiry_scan/0` does.
   """
-  @spec summarize_one(binary()) ::
+  @spec summarize_one(binary(), Malachi.Log.Frames.expiry_scan()) ::
           {:ok,
            %{
              base_offset: non_neg_integer(),
              count: 1,
              logical_bytes: pos_integer(),
              crc: non_neg_integer(),
-             crc_size: non_neg_integer()
+             crc_size: non_neg_integer(),
+             expiry: Expiry.tally()
            }, pos_integer(), binary()}
           | :incomplete
           | :blank
           | {:error, atom()}
-  def summarize_one(binary) do
+  def summarize_one(binary, expiry \\ :read) do
     case split_frame(binary) do
       {:ok, <<offset::64, _rest::binary>> = payload, checksum, frame_size, rest} ->
         summary = %{
@@ -176,7 +185,8 @@ defmodule Malachi.Log.Record do
           count: 1,
           logical_bytes: frame_size,
           crc: checksum,
-          crc_size: byte_size(payload)
+          crc_size: byte_size(payload),
+          expiry: scan_expiry(expiry, payload)
         }
 
         {:ok, summary, frame_size, rest}
@@ -185,6 +195,43 @@ defmodule Malachi.Log.Record do
         incomplete_or_error
     end
   end
+
+  @doc "What `Malachi.Log.Frames.peek_one/2` answers of a record frame: read off its header, the CRC not checked."
+  @spec peek_one(binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: 1}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, atom()}
+  def peek_one(<<@magic::16, length::32, _crc::32, payload::binary-size(length), rest::binary>>)
+      when length >= @fixed_payload_size do
+    <<offset::64, _fields::binary>> = payload
+    {:ok, %{base_offset: offset, count: 1}, @frame_header_size + length, rest}
+  end
+
+  # Not a whole frame: what it is instead is told as for any other scan.
+  def peek_one(binary) do
+    with {:ok, summary, size, rest} <- summarize_one(binary, :skip),
+         do: {:ok, Map.take(summary, [:base_offset, :count]), size, rest}
+  end
+
+  defp scan_expiry(:read, payload), do: payload_expiry(payload)
+  defp scan_expiry(:unstamped, _payload), do: Expiry.empty()
+  defp scan_expiry(:skip, _payload), do: :unknown
+
+  # Read off the lengths, without building the record: most records have no header, and one that has is walked
+  # only when the stamp's name is in there. A payload that passed its CRC and does not read is not vouched for.
+  defp payload_expiry(
+         <<_offset::64, _timestamp::64, _flags::8, key_length::32, _key::binary-size(key_length), value_length::32,
+           _value::binary-size(value_length), count::32, headers::binary>>
+       ) do
+    if count > 0 and Expiry.maybe_stamped?(headers),
+      do: headers |> decode_headers(count, []) |> Expiry.expires_at() |> Expiry.tally(),
+      else: Expiry.empty()
+  rescue
+    _malformed in FunctionClauseError -> :unknown
+  end
+
+  defp payload_expiry(_malformed), do: :unknown
 
   @doc """
   How many bytes the frame starting at `bytes` claims, from its header alone, or `0` when `bytes` does not
@@ -195,6 +242,18 @@ defmodule Malachi.Log.Record do
     do: @frame_header_size + payload_length
 
   def claimed_size(_bytes), do: 0
+
+  @doc "The bytes before a record's payload: magic, payload length and CRC."
+  @spec frame_header_size() :: pos_integer()
+  def frame_header_size, do: @frame_header_size
+
+  @doc """
+  The smallest record frame: the header and the fixed payload fields, with an empty value and no key or
+  headers. Every record frame on disk takes at least this many bytes, which is what bounds how many offsets
+  a stretch of unreadable bytes can have held.
+  """
+  @spec min_frame_size() :: pos_integer()
+  def min_frame_size, do: @frame_header_size + @fixed_payload_size
 
   @doc "The magic number that opens every record frame."
   @spec magic() :: non_neg_integer()
@@ -273,6 +332,36 @@ defmodule Malachi.Log.Record do
         {Enum.reverse(decoded), position}
     end
   end
+
+  @doc """
+  The records of the valid frames at the front of `binary` from `offset` on, at most `max_records`. Stops where
+  `decode_all/1` does. For a consumer's connection, which decodes on a small heap: nothing but the records is built,
+  since what a decoder throws away there is collected several times a page.
+  """
+  @spec decode_from(binary(), non_neg_integer(), non_neg_integer()) :: [t()]
+  def decode_from(_binary, _offset, 0), do: []
+
+  def decode_from(
+        <<@magic::16, length::32, crc::32, payload::binary-size(length), rest::binary>>,
+        offset,
+        max_records
+      )
+      when length >= @fixed_payload_size do
+    <<record_offset::64, _fields::binary>> = payload
+
+    cond do
+      :erlang.crc32(payload) != crc -> []
+      record_offset < offset -> decode_from(rest, offset, max_records)
+      true -> decoded_from(decode_payload(payload), rest, offset, max_records)
+    end
+  end
+
+  def decode_from(_no_whole_frame, _offset, _max_records), do: []
+
+  defp decoded_from({:ok, record}, rest, offset, max_records),
+    do: [record | decode_from(rest, offset, max_records - 1)]
+
+  defp decoded_from(:error, _rest, _offset, _max_records), do: []
 
   # --- private encoding helpers ---
 

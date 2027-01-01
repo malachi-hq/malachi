@@ -7,6 +7,7 @@ defmodule Malachi.DataPlaneRouterTest do
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
+  alias Malachi.Retention.BacklogQuota
   alias Malachi.Test.ReadBack
   alias Malachi.Test.TmpDir
 
@@ -125,6 +126,35 @@ defmodule Malachi.DataPlaneRouterTest do
       assert Enum.all?(0..2, &(DataPlaneRouter.shard_name(&1) in ids))
       refute Enum.any?(children, fn %{start: {module, _fun, _args}} -> module == Malachi.Retention.OrphanSweeper end)
       assert log =~ "MALACHI_DATA_SHARDS=3"
+    end
+  end
+
+  describe "the backlog quota" do
+    test "measures the topics of every shard, in one table" do
+      set_shards(2)
+      directory = TmpDir.path("malachi_quota_shard")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      start = {BrokerServer, :start_link, [directory, [name: DataPlaneRouter.shard_name(1)]]}
+      start_supervised!(%{id: :second_shard, start: start})
+
+      policy = "quota_#{System.unique_integer([:positive])}"
+      topics = for index <- 0..1, do: {DataPlaneRouter.shard_name(index), "#{policy}_#{index}"}
+
+      for {shard, topic} <- topics do
+        {:ok, _root} = BrokerServer.create_topic(shard, topic, 4)
+        :ok = BrokerServer.bind_topic_policy(shard, topic, policy)
+      end
+
+      table = :"quota_shards_#{System.unique_integer([:positive])}"
+      caps = %{max_pin_age_ms: 60_000, max_pin_bytes: 1_000}
+      quota = %{consumer_groups: ["g"], backlog_max_bytes: 1, retention: caps}
+
+      start_supervised!(
+        {BacklogQuota, table: table, name: table, interval: 3_600_000, policies: fn -> {:ok, %{policy => quota}} end}
+      )
+
+      measured = table |> BacklogQuota.run_now() |> Map.keys() |> Enum.sort()
+      assert measured == Enum.map(topics, &elem(&1, 1))
     end
   end
 

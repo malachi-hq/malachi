@@ -50,9 +50,10 @@ defmodule Malachi.MixProject do
       # `test/support`, which are compiled in the test environment and analysed there, and `:earmark_parser`
       # (a dev and test dependency, `runtime: false`) by the blog's Malachi.Site.Markdown (#373), and `:yamerl`
       # (reached through mix_audit's yaml_elixir) by the workflow reader in test/support/workflow_text.ex (#390),
-      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex.
+      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex,
+      # and `:jsv` (`runtime: false`) by the check of the API contract in test/support/api_contract.ex.
       # Without them every such call is reported as an unknown function.
-      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data]]
+      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data, :jsv]]
     ]
   end
 
@@ -179,6 +180,8 @@ defmodule Malachi.MixProject do
       "docs/guides/legal-hold.md": [title: "Legal hold"],
       "docs/guides/clustering-and-resharding.md": [title: "Clustering and re-sharding"],
       "docs/guides/operations.md": [title: "Operations"],
+      "docs/guides/operating-topics.md": [title: "Operating topics"],
+      "docs/guides/terminal-ui.md": [title: "Terminal interface"],
       "README.md": [title: "Overview"],
       # Written by the release workflow in each version bump commit (scripts/changelog-prepend.sh, #373).
       "CHANGELOG.md": [title: "Changelog"],
@@ -188,6 +191,7 @@ defmodule Malachi.MixProject do
       # markdown, and that file is a build input for the web, terminal and Elixir token generators.
       # The specification links to it by path.
       "docs/design/operator-interfaces.md": [title: "Operator interfaces (spec)"],
+      "docs/design/terminal-ui.md": [title: "Terminal interface (screens)"],
       "SECURITY.md": [title: "Security policy"],
       "docs/SECURITY_DEVELOPMENT.md": [title: "Secure development"],
       "docs/RATE_LIMITING.md": [title: "Rate limiting"],
@@ -206,6 +210,7 @@ defmodule Malachi.MixProject do
       "docs/generated/loadtest-elixir-results.md": [title: "Elixir load test results"],
       "docs/generated/chaos-results.md": [title: "Chaos certification results"],
       "docs/generated/chaos-upgrade-results.md": [title: "Rolling upgrade certification results"],
+      "docs/generated/chaos-format-results.md": [title: "Batch format activation certification results"],
       # External link (ExDoc :url extra -> URLNode): the benchmark dashboard is a standalone static page
       # staged at /benchmarks/, not an ExDoc-generated page. The trailing slash and no `.html` matter: ExDoc
       # navigates with swup, which only intercepts relative links ending in `.html`, so `benchmarks/` is a
@@ -232,13 +237,16 @@ defmodule Malachi.MixProject do
         "docs/guides/legal-hold.md",
         "docs/guides/clustering-and-resharding.md",
         "docs/guides/operations.md",
+        "docs/guides/operating-topics.md",
+        "docs/guides/terminal-ui.md",
         "README.md",
         "CHANGELOG.md"
       ],
       Architecture: [
         "docs/ARCHITECTURE.md",
         "docs/AUTH_USER_MANAGEMENT.md",
-        "docs/design/operator-interfaces.md"
+        "docs/design/operator-interfaces.md",
+        "docs/design/terminal-ui.md"
       ],
       Security: ["SECURITY.md", "docs/SECURITY_DEVELOPMENT.md"],
       Operations: [
@@ -268,7 +276,8 @@ defmodule Malachi.MixProject do
       "Chaos Engineering": [
         "docs/guides/running-chaos-drills.md",
         "docs/generated/chaos-results.md",
-        "docs/generated/chaos-upgrade-results.md"
+        "docs/generated/chaos-upgrade-results.md",
+        "docs/generated/chaos-format-results.md"
       ],
       Development: ["docs/HOOKS.md", "docs/guides/release-communication.md"]
     ]
@@ -284,6 +293,7 @@ defmodule Malachi.MixProject do
         Malachi.BrokerServer,
         Malachi.Keyspace,
         Malachi.Metadata,
+        Malachi.RangeHistory,
         ~r/^Malachi\.Log\./,
         ~r/^Malachi\.Storage\./
       ],
@@ -304,7 +314,6 @@ defmodule Malachi.MixProject do
       Observability: [
         Malachi.Metrics,
         Malachi.Telemetry,
-        Malachi.Dashboard,
         ~r/^Malachi\.(Metrics|Telemetry|Dashboard)\./
       ],
       Operations: [
@@ -377,13 +386,12 @@ defmodule Malachi.MixProject do
       # Automatic node discovery + connection (Erlang distribution) for a multi-node deploy; opt-in via
       # MALACHI_CLUSTER_STRATEGY (gossip/kubernetes/epmd). Absent => single-node, no distribution.
       {:libcluster, "~> 3.6.1"},
-      # HTTP server for the operator console (Malachi.Console.Endpoint). The legacy dashboard parses
-      # HTTP by hand on :gen_tcp and closes the socket after every response; a bundled single page
+      # The node's one HTTP server (Malachi.Console.Endpoint). A bundled single page
       # application needs keep alive, conditional requests and content negotiation, which Bandit and
       # Plug provide with bounded, configurable parsing. Pinned to patch level because this is the
       # first dependency that parses bytes straight off an untrusted socket.
       {:bandit, "~> 1.15.0"},
-      {:plug, "~> 1.20.3"},
+      {:plug, "~> 1.21.0"},
 
       # Development and test dependencies - PINNED to patch-level
       # 1.7.19 fixes the Credo.Code.Token sigil-token crash under Elixir 1.20 (1.7.15 crashed on ~r//).
@@ -395,6 +403,8 @@ defmodule Malachi.MixProject do
       # there renders Markdown.
       {:earmark_parser, "~> 1.4.46", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.18.5", only: :test},
+      # Validates what the console API answers against docs/api/openapi.json (JSON Schema 2020-12).
+      {:jsv, "~> 0.28.3", only: :test, runtime: false},
       {:mix_audit, "~> 2.1.5", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.19.0", only: [:dev, :test], runtime: false},
       {:benchee, "~> 1.5.0", only: :dev, runtime: false},
@@ -415,7 +425,9 @@ defmodule Malachi.MixProject do
           opentelemetry: :permanent,
           runtime_tools: :permanent
         ],
-        steps: [:assemble, :tar]
+        # The launcher `mix release` writes passes the distribution cookie as an argument of the VM, readable by
+        # every account of the machine. This takes it out (rel/env.sh.eex hands it over in a file).
+        steps: [:assemble, &Malachi.Release.Launcher.without_cookie/1, :tar]
       ]
     ]
   end

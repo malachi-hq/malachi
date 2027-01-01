@@ -3,15 +3,25 @@ defmodule Malachi.Console.StreamHub do
   The one sampler behind every open `/api/v1/stream` on this node (section 10.5 of
   `docs/design/operator-interfaces.md`): it takes the overview once per interval, whatever the number of
   streams open, turns it into a delta against the previous one, numbers it, keeps the recent ones in a
-  bounded ring, and sends it to every subscriber. Today's dashboard stream calls into the broker once per
-  connection per second instead, which taxes the data plane hardest during an incident.
+  bounded ring, and sends it to every subscriber. A read per connection would tax the data plane hardest
+  during an incident, when everybody is looking.
 
   ## What the overview is
 
   The system series `Malachi.Console.Reads.history_series/0` serves, at their latest value, and every
-  topic's summary as `GET /api/v1/topics` renders it. A delta names the series whose value changed, the
+  topic's summary as `GET /api/v1/topics` renders it, without its count of `domain_violations`. A delta names the series whose value changed, the
   topics that changed or appeared (each in full) and the topics that went away. A tick that changed nothing
   sends nothing.
+
+  ## Whether the node serves
+
+  Beside the overview goes `serving` (`Malachi.Console.Serving`): whether this node takes reads and writes, and the
+  checks that fail. A snapshot carries it, and an `overview` or an `error` only when it is another than the one before.
+  It is `null` in a snapshot until the first answer, which a new hub has a moment later: some checks ask processes that
+  may take seconds, so they are made beside the hub, which never waits for them.
+
+  Whether the broker answers is judged here, by the reads of the overview: two in a row that it does not answer are a
+  failure, and one is a broker that was busy.
 
   ## Event ids and resuming
 
@@ -41,9 +51,20 @@ defmodule Malachi.Console.StreamHub do
   alias Malachi.Console.Reads
   alias Malachi.Console.Sampler
   alias Malachi.Console.Samples
+  alias Malachi.Console.Serving
   alias Malachi.Console.TopicsView
 
   @default_ring_size 300
+
+  # How many reads in a row the broker leaves unanswered before it counts as one that does not serve.
+  @misses 2
+
+  # What stands for the overview while no read of it has worked.
+  @unread %{"system" => %{}, "topics" => %{}}
+
+  # A delta that changes nothing, and what an `error` event says.
+  @nothing %{"system" => %{}, "topics" => %{"changed" => [], "removed" => []}}
+  @unavailable %{"type" => "errors.http.unavailable"}
 
   @typedoc "An event: its id, its kind (`snapshot`, `overview`, `gap` or `error`) and its JSON data."
   @type event :: %{id: String.t(), event: String.t(), data: map()}
@@ -61,6 +82,19 @@ defmodule Malachi.Console.StreamHub do
   @spec subscribe(String.t() | nil, GenServer.server()) :: [event()]
   def subscribe(last_event_id, hub \\ __MODULE__), do: GenServer.call(hub, {:subscribe, last_event_id})
 
+  @doc """
+  Stops sending events to the calling process. A stream whose client went away needs no such thing, since
+  its process ends; one the server ends does, because its connection lives on to serve other requests.
+  After it returns no further event is sent, though some may already be in the mailbox. A hub that is gone
+  has forgotten its subscribers.
+  """
+  @spec unsubscribe(GenServer.server()) :: :ok
+  def unsubscribe(hub \\ __MODULE__) do
+    GenServer.call(hub, :unsubscribe)
+  catch
+    :exit, _gone -> :ok
+  end
+
   @impl true
   def init(opts) do
     state = %{
@@ -70,8 +104,15 @@ defmodule Malachi.Console.StreamHub do
       ring_size: Keyword.get_lazy(opts, :ring_size, fn -> setting(:console_stream_ring_size, @default_ring_size) end),
       interval_ms: Keyword.get_lazy(opts, :interval_ms, &Sampler.interval_ms/0),
       read: Keyword.get(opts, :read, &read_overview/0),
+      read_serving: Keyword.get(opts, :read_serving, &read_serving/0),
       overview: nil,
       failing: false,
+      # the checks that failed when they were last made, nil until they are, and the task making them
+      checks: nil,
+      checking: nil,
+      misses: 0,
+      # what the subscribers were last told
+      serving: nil,
       subscribers: %{},
       timer: nil
     }
@@ -82,9 +123,15 @@ defmodule Malachi.Console.StreamHub do
   @impl true
   def handle_call({:subscribe, last_event_id}, {pid, _tag}, state) do
     # a hub that was idle samples before answering, so what changed while nobody looked is a delta
-    state = if state.subscribers == %{}, do: state |> sample() |> schedule(), else: state
+    state = if state.subscribers == %{}, do: state |> forget_serving() |> sample() |> schedule(), else: state
     state = watch(state, pid)
     {:reply, catch_up(state, last_event_id), state}
+  end
+
+  def handle_call(:unsubscribe, {pid, _tag}, state) do
+    {monitor, subscribers} = Map.pop(state.subscribers, pid)
+    if monitor, do: Process.demonitor(monitor, [:flush])
+    {:reply, :ok, %{state | subscribers: subscribers}}
   end
 
   @impl true
@@ -92,6 +139,21 @@ defmodule Malachi.Console.StreamHub do
     do: {:noreply, %{state | timer: nil}}
 
   def handle_info(:tick, state), do: {:noreply, state |> sample() |> schedule()}
+
+  def handle_info({ref, failing}, %{checking: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, tell_serving(%{state | checking: nil, checks: failing})}
+  end
+
+  # The checks could not even be made.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{checking: ref} = state),
+    do: {:noreply, tell_serving(%{state | checking: nil, checks: Serving.unread()})}
+
+  # Of checks begun before the hub was idle, which are of no use any more.
+  def handle_info({ref, _failing}, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, state}
+  end
 
   def handle_info({:DOWN, _monitor, :process, pid, _reason}, state),
     do: {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
@@ -113,17 +175,96 @@ defmodule Malachi.Console.StreamHub do
   defp sample(state) do
     :telemetry.execute([:malachi, :console, :stream, :sample], %{subscribers: map_size(state.subscribers)}, %{})
 
+    state = check(state)
+
     case state.read.() do
-      {:ok, overview} ->
-        delta = if state.overview, do: delta(state.overview, overview), else: :unchanged
-        state = %{state | overview: overview, failing: false}
-        if delta == :unchanged, do: state, else: publish(state, "overview", delta)
+      {:ok, overview} -> found(%{state | misses: 0}, overview)
+      {:stale, overview} -> found(%{state | misses: state.misses + 1}, overview)
+      {:error, _reason} -> not_found(%{state | misses: state.misses + 1})
+    end
+  end
 
-      {:error, _reason} when state.failing ->
-        state
+  defp found(state, overview) do
+    delta = changed_since(state, overview)
+    state = %{state | overview: overview, failing: false}
 
-      {:error, _reason} ->
-        publish(%{state | failing: true}, "error", %{"type" => "errors.http.unavailable"})
+    case {delta, serving_change(state)} do
+      {:unchanged, nil} -> state
+      {:unchanged, serving} -> publish_serving(state, serving)
+      {delta, nil} -> publish(state, "overview", delta)
+      {delta, serving} -> publish(%{state | serving: serving}, "overview", Map.put(delta, "serving", serving))
+    end
+  end
+
+  defp not_found(%{failing: true} = state), do: tell_serving(state)
+
+  defp not_found(state) do
+    state = %{state | failing: true}
+
+    case serving_change(state) do
+      nil -> publish(state, "error", @unavailable)
+      serving -> publish_serving(state, serving)
+    end
+  end
+
+  # --- whether the node serves ---
+
+  # The hub was idle: what it knew is of another time, and is not to be told as if it were of now.
+  defp forget_serving(state), do: %{state | checks: nil, checking: nil, misses: 0, serving: nil}
+
+  # The checks are made in a task, one at a time. How often they are really taken is up to the sampler.
+  defp check(%{checking: nil} = state) do
+    task = Task.Supervisor.async_nolink(Malachi.Console.SamplerTasks, state.read_serving)
+    %{state | checking: task.ref}
+  end
+
+  defp check(state), do: state
+
+  defp tell_serving(state) do
+    case serving_change(state) do
+      nil -> state
+      serving -> publish_serving(state, serving)
+    end
+  end
+
+  # Said as what the overview is: an `overview` would tell a client that what it could not read it now can.
+  defp publish_serving(%{failing: true} = state, serving),
+    do: publish(%{state | serving: serving}, "error", Map.put(@unavailable, "serving", serving))
+
+  defp publish_serving(state, serving),
+    do: publish(%{state | serving: serving}, "overview", Map.put(@nothing, "serving", serving))
+
+  # What the subscribers are to be told, or nil when it is what they were told, or when nothing is known.
+  defp serving_change(state) do
+    broker = if state.misses >= @misses, do: ["broker"], else: []
+
+    serving =
+      if state.checks == nil and broker == [],
+        do: nil,
+        else: Serving.judge(broker ++ (state.checks || []))
+
+    if serving == state.serving, do: nil, else: serving
+  end
+
+  @doc false
+  # The checks that fail, from this node's samples, for the task that asks for them.
+  @spec read_serving() :: [Serving.check()]
+  def read_serving do
+    case Samples.serving() do
+      {:ok, %{value: failing, stale: false}} -> failing
+      _stale_or_unavailable -> Serving.unread()
+    end
+  end
+
+  # What the subscribers were not told of `overview`. The first sample is what a snapshot starts from, unless reads
+  # failed before it: whoever subscribed meanwhile was told of nothing at all. And a read that works after one that
+  # failed is always said, since the last thing they heard is that there was none.
+  defp changed_since(%{overview: nil, failing: false}, _overview), do: :unchanged
+
+  defp changed_since(state, overview) do
+    case delta(state.overview || @unread, overview) do
+      :unchanged when state.failing -> @nothing
+      delta -> delta
     end
   end
 
@@ -138,27 +279,22 @@ defmodule Malachi.Console.StreamHub do
 
   @doc false
   # The overview the stream carries: the latest system series and every topic's summary, from this node's
-  # samples. Public so a test can build one the same way.
-  @spec read_overview() :: {:ok, map()} | {:error, term()}
+  # samples: `:stale` when the topics are the last the broker told, because it did not answer now. A broker that is not
+  # there at all is an error too, and not a node without topics. Public so a test can build one the same way.
+  @spec read_overview() :: {:ok | :stale, map()} | {:error, term()}
   def read_overview do
-    case Samples.metadata() do
-      {:error, :unavailable} ->
-        {:error, :metadata_unavailable}
-
-      sampled ->
-        topics =
-          case sampled do
-            {:ok, %{value: metadata}} -> TopicsView.topics(metadata)
-            :none -> []
-          end
-
+    case Samples.topics() do
+      {:ok, %{value: topics, stale: stale}} ->
         %{series: series} = Reads.metrics_history(5, Reads.history_series())
 
-        {:ok,
+        {if(stale, do: :stale, else: :ok),
          %{
            "system" => Map.new(series, fn {name, values} -> {name, List.last(values)} end),
            "topics" => Map.new(topics, &{&1.name, TopicsView.render_topic(&1)})
          }}
+
+      _unavailable ->
+        {:error, :metadata_unavailable}
     end
   end
 
@@ -225,12 +361,13 @@ defmodule Malachi.Console.StreamHub do
   end
 
   defp snapshot(state) do
-    overview = state.overview || %{"system" => %{}, "topics" => %{}}
+    overview = state.overview || @unread
 
     data = %{
       "system" => overview["system"],
       "topics" => overview["topics"] |> Map.values() |> Enum.sort_by(& &1["name"]),
-      "available" => not state.failing
+      "available" => not state.failing,
+      "serving" => state.serving
     }
 
     %{id: id(state.epoch, state.sequence), event: "snapshot", data: data}

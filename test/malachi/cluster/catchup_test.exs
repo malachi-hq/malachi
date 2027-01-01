@@ -4,6 +4,8 @@ defmodule Malachi.Cluster.CatchupTest do
   alias Malachi.Cluster.Catchup
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Log.Record
+  alias Malachi.Storage.Layout
+  alias Malachi.Test.SegmentFilesHelper
   alias Malachi.Test.TmpDir
 
   @segment {{"events", 0}, 0}
@@ -97,5 +99,32 @@ defmodule Malachi.Cluster.CatchupTest do
     gone = {:no_such_replication_server, :"nonexistent@127.0.0.1"}
 
     assert {:error, {:source, :unreachable}} = Catchup.run(target, gone, @segment, 0, 2)
+  end
+
+  # A read that lands on a frame it cannot decode answers no records rather than an error, and copying "nothing"
+  # leaves the offset where it was, so the copy would ask for the same offset for ever.
+  test "a source that cannot decode the next record is a source error, not an endless copy" do
+    directory = TmpDir.path("malachi_catchup")
+    on_exit(fn -> File.rm_rf!(directory) end)
+    source = start_supervised!({ReplicationServer, directory: directory}, id: :rotted_source)
+    {:ok, 4} = ReplicationServer.replicate(source, @segment, [source], 0, records(["a", "b", "c", "d", "e"]))
+    rot_frame(directory, 2)
+    target = start_broker()
+
+    copy = Task.async(fn -> Catchup.run(target, source, @segment, 0, 5) end)
+
+    assert {:ok, {:error, {:source, :unreadable}}} = Task.yield(copy, 5_000) || Task.shutdown(copy, :brutal_kill)
+    assert read_values(target, 0, 100) == ["a", "b"]
+  end
+
+  # Flips a byte inside the payload of frame `index` of the segment's only file, under the running server.
+  defp rot_frame(directory, index) do
+    [log_file] = SegmentFilesHelper.log_files(Layout.segment_directory(directory, @segment))
+    {frames, _valid_bytes} = Record.decode_all(File.read!(log_file))
+    {_record, position} = Enum.at(frames, index)
+    {:ok, fd} = :file.open(log_file, [:read, :write, :raw, :binary])
+    {:ok, <<byte>>} = :file.pread(fd, position + 12, 1)
+    :ok = :file.pwrite(fd, position + 12, <<Bitwise.bxor(byte, 0xFF)>>)
+    :ok = :file.close(fd)
   end
 end

@@ -15,12 +15,13 @@ defmodule Malachi.Cluster.BindTopicPolicyUpgradeMultinodeTest do
   @moduletag :multinode
   @moduletag timeout: 180_000
 
-  import Malachi.Test.MetadataUpgradeGroup
+  import Malachi.Test.UpgradeGroup
 
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.Cluster.MetadataMachine
   alias Malachi.Metadata
-  alias Malachi.Test.MetadataUpgradeGroup
   alias Malachi.Test.RaPeers
+  alias Malachi.Test.UpgradeGroup
 
   @introduced 4
   @older @introduced - 1
@@ -34,7 +35,7 @@ defmodule Malachi.Cluster.BindTopicPolicyUpgradeMultinodeTest do
   end
 
   test "a member on the previous release holds the binding back on every member, and finalizing applies it" do
-    group = MetadataUpgradeGroup.start([nil, nil, @older], "bind_upgrade")
+    group = UpgradeGroup.start(MetadataMachine, [nil, nil, @older], "bind_upgrade")
     assert {:ok, {:ok, _root}} = command(group, {:create_topic, "events", 4})
     barrier(group)
     await_effective(group, @older)

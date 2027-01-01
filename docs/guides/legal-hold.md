@@ -19,7 +19,8 @@ While a topic is held:
   `malachi_retention_expire_failures_total{reply="legal_hold"}`. The refusal is made
   by the topic's own vnode, so it holds whichever node the request reaches and however stale that node's
   view is. A sweep that read the metadata just before the hold landed is refused at its deletes too.
-- **Writes and reads go on.** A hold keeps data; it does not stop a topic.
+- **Writes and reads go on.** A hold keeps data; it does not stop a topic. A message past its
+  [TTL](per-topic-retention.md#message-ttl) is still not delivered on a held topic: the hold keeps it on disk.
 
 A hold covers **segment data only**. The control plane snapshots and truncates its own Raft log as always,
 and copy repair, the scrubber and failover still replace damaged or divergent copies of a segment, which
@@ -38,8 +39,9 @@ mix malachi.hold show orders
 mix malachi.hold release orders
 ```
 
-Connection options are `--node` (or `$MALACHI_NODE`) and the cookie in `$RELEASE_COOKIE` (or `--cookie`, which
-shows in `ps` and the shell history), as for every `mix malachi.*` task.
+Connection options are `--node` (or `$MALACHI_NODE`) and the cookie in `$RELEASE_COOKIE` or in the file
+`$RELEASE_COOKIE_FILE` names (or `--cookie`, which shows in `ps` and the shell history), as for every `mix malachi.*`
+task.
 
 On the wire the keys are 36 (`set_topic_hold`, the topic and a reason), 37 (`release_topic_hold`) and 38
 (`get_topic_hold`), all `admin` only. The hold records **who placed it** (the session's user on the wire,

@@ -67,6 +67,26 @@ on:
           - plain
           - tls plain
         default: tls
+      dist_buffer:
+        description: 'What chooses the default distribution buffer busy limit: six arms of the 3-node cluster at RF 3 on a real disk, or, as stalled, the memory a frozen node costs the others at the limit in force. About an hour.'
+        type: choice
+        options:
+          - 'no'
+          - select
+          - stalled
+        default: 'no'
+      dist_buffer_reps:
+        description: 'Repetitions per arm of the distribution buffer benchmark (the rule was written for 5)'
+        type: string
+        default: '5'
+      dist_buffer_records:
+        description: 'Records each case of the distribution buffer select arms acknowledges (stalled cases run a fixed window)'
+        type: string
+        default: '1000000'
+      dist_buffer_base:
+        description: 'What the base arm is built from: the point this ref departs from that branch'
+        type: string
+        default: 'main'
       quota_flake_hunt:
         description: 'Run the whole test suite many times, counting publish quotas admitted over their limit (issue #151). About an hour.'
         type: boolean
@@ -87,6 +107,31 @@ on:
         description: 'Repetitions per arm (a verdict needs at least 5)'
         type: string
         default: '7'
+      record_scan_ab:
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, the routes, the publish quotas and the checks behind Live, as console_parts, which part of those tabs costs it, and as console_50k, those tabs over 50,000 segments; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15; or, as ttl, what per-message TTL costs produce, consume and recovery against a baseline_ref from before it; or, as audit_read, what a console audit page costs one node over a million audit events; or, as serve_batches, what serving consumers costs a broker against baseline_ref, a runner per case, about 40 minutes (one choice for them all: a dispatch takes 25 inputs).'
+        type: choice
+        options:
+          - 'no'
+          - all
+          - group_lag
+          - console
+          - console_parts
+          - console_50k
+          - heal_pass
+          - batch_format
+          - batch_format_15_reps
+          - ttl
+          - audit_read
+          - serve_batches
+        default: 'no'
+      verbatim_replication_ab:
+        description: 'Verbatim replication against baseline_ref: RF 3 produce in four arms, and a timed backfill. Two to three hours.'
+        type: boolean
+        default: false
+      verbatim_replication_ab_reps:
+        description: 'Repetitions per arm and segment format'
+        type: string
+        default: '5'
 
 permissions:
   contents: read
@@ -299,7 +344,7 @@ jobs:
         run: |
           cases="$RUNNER_TEMP/docker-cluster/cases.jsonl"
           if [ -s "$cases" ]; then
-            jq -rs -f benchmark/docker-cluster-summary.jq "$cases" | tee -a "$GITHUB_STEP_SUMMARY"
+            jq -rs -L benchmark -f benchmark/docker-cluster-summary.jq "$cases" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "No case was recorded." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
@@ -310,6 +355,77 @@ jobs:
         with:
           name: docker-cluster-durability
           path: ${{ runner.temp }}/docker-cluster/cases.jsonl
+          if-no-files-found: warn
+
+  # The measurement behind the default of MALACHI_DIST_BUF_BUSY_LIMIT_KB. The arms, their order and the rule that turns
+  # them into a default are in benchmark/dist-buffer.sh and benchmark/dist-buffer-summary.jq. Dispatch-only and its own
+  # job, so it runs on a runner nothing else is using.
+  dist-buffer:
+    name: Distribution buffer busy limit
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dist_buffer == 'select' || inputs.dist_buffer == 'stalled') }}
+    runs-on: ubuntu-latest
+    # 30 cases of under two minutes plus two image builds at the default 5 repetitions. Twice that is stuck, not slow.
+    timeout-minutes: 120
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # The whole history, for the merge base the base server is built from. This job runs repository code (the
+        # images and the harness) and does no authenticated git.
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # RF 3 on disk asks for 64MB of room per topic and replica, as in the job above.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Run the arms
+        env:
+          SCENARIO: ${{ inputs.dist_buffer }}
+          REPS: ${{ inputs.dist_buffer_reps }}
+          RECORDS: ${{ inputs.dist_buffer_records }}
+          BASE_INPUT: ${{ inputs.dist_buffer_base }}
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          OUT: ${{ runner.temp }}/dist-buffer/cases.jsonl
+        run: |
+          set -euo pipefail
+          # The harness checks the scenario, the repetitions and the records; the branch name is only ever a ref here.
+          case "$BASE_INPUT" in
+            '' | -* | *[!A-Za-z0-9._/-]*) echo "dist_buffer_base must be a branch name, got '$BASE_INPUT'"; exit 2 ;;
+          esac
+          mkdir -p "$(dirname "$OUT")"
+          BASE_REF="origin/$BASE_INPUT" benchmark/dist-buffer.sh
+
+      # always(): the cases that finished are still worth reading, and the summary names the ones that did not.
+      - name: Summarize
+        if: always()
+        env:
+          SCENARIO: ${{ inputs.dist_buffer }}
+        run: |
+          cases="$RUNNER_TEMP/dist-buffer/cases.jsonl"
+          program=benchmark/dist-buffer-summary.jq
+          [ "$SCENARIO" != stalled ] || program=benchmark/dist-buffer-stalled.jq
+          if [ -s "$cases" ]; then
+            jq -rs -f "$program" "$cases" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No case was recorded." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the cases
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-buffer-${{ inputs.dist_buffer }}
+          path: ${{ runner.temp }}/dist-buffer/cases.jsonl
           if-no-files-found: warn
 
   # The hunt behind issue #151: a publish quota admitted one request over its limit twice in CI, in full
@@ -420,6 +536,385 @@ jobs:
           path: ${{ runner.temp }}/quota-flake-hunt
           if-no-files-found: warn
 
+  # The cluster produce path with replicas taking the primary's own frames, against the release this goes into, and
+  # what that does to filling a replica on a real disk. Its own job, so nothing shares the runner with it. The arms,
+  # the rotation and the rule that claims a difference are in benchmark/verbatim-replication-ab.sh.
+  verbatim-replication-ab:
+    name: Verbatim replication, branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verbatim_replication_ab }}
+    runs-on: ubuntu-latest
+    # 40 cases of about three minutes at the default 5 repetitions, two image builds and the backfill.
+    timeout-minutes: 300
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # This job runs repository code (the images and the harness) and does no authenticated git.
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: verbatim-baseline
+          persist-credentials: false
+
+      # The same cpuset split as the Docker cluster job above: the runner has four cores.
+      - name: Run the arms and the backfill
+        env:
+          REPS: ${{ inputs.verbatim_replication_ab_reps }}
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+        run: |
+          mv verbatim-baseline "$RUNNER_TEMP/baseline"
+          benchmark/verbatim-replication-ab.sh "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/verbatim-ab"
+
+      - name: Summarize
+        if: always()
+        run: |
+          summary="$RUNNER_TEMP/verbatim-ab/summary.md"
+          if [ -s "$summary" ]; then cat "$summary"; else echo "No summary was written."; fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the cases
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verbatim-replication-ab
+          path: ${{ runner.temp }}/verbatim-ab/
+          if-no-files-found: warn
+
+  # What a record search costs the node that serves it: produce, consume and the broker's queues while searches
+  # read at their budget, against the same tree with nobody searching, and the unused routes against the
+  # baseline. Its own job, so no other work shares the runner; the runner's temp dir is ext4 on a real disk.
+  record-scan-ab:
+    name: Record search cost, searching against not
+    if: ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "group_lag", "console", "console_parts", "console_50k"]'), inputs.record_scan_ab) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # A runner for each part of the console, so none waits for another, and two for console; every other choice is
+        # one job.
+        cases: ${{ fromJSON(inputs.record_scan_ab == 'console_parts' && '["console_streams", "console_lists", "console_groups", "console_ready open"]' || inputs.record_scan_ab == 'console' && '["routes console", "quota serving"]' || inputs.record_scan_ab == 'console_50k' && '["console", "open"]' || inputs.record_scan_ab == 'group_lag' && '["group_lag open"]' || '[""]') }}
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: record-scan-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      - name: Run the record search A/B
+        env:
+          AB_CASES: ${{ matrix.cases }}
+          AB_SEGMENTS: ${{ inputs.record_scan_ab == 'console_50k' && '50000' || '4000' }}
+        run: |
+          mv record-scan-baseline "$RUNNER_TEMP/baseline"
+          benchmark/record_scan_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/record-scan-ab"
+
+      - name: Upload the record search A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: record-scan-ab${{ startsWith(inputs.record_scan_ab, 'console') && format('-{0}', strategy.job-index) || '' }}
+          path: |
+            ${{ runner.temp }}/record-scan-ab
+            ${{ runner.temp }}/record-scan-ab.open
+          if-no-files-found: warn
+
+  # What a heal pass costs over the active segments of a healthy cluster, and how long it keeps a produce waiting,
+  # against the baseline. Its own job, so the samples share the runner with nothing; the runner's temp dir is ext4 on
+  # a real disk.
+  heal-pass-ab:
+    name: Heal pass cost, branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'heal_pass' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: heal-pass-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      # Three replicas in one VM, each with one log open per segment.
+      - name: Run the heal pass A/B
+        env:
+          AB_DIR: ${{ runner.temp }}/heal-pass-fixtures
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          mv heal-pass-baseline "$RUNNER_TEMP/baseline"
+          benchmark/heal_pass_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/heal-pass-ab"
+
+      - name: Summarize
+        if: always()
+        run: |
+          verdict="$RUNNER_TEMP/heal-pass-ab/verdict.txt"
+          { echo '```'; if [ -s "$verdict" ]; then cat "$verdict"; else echo "No verdict was written."; fi; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the heal pass A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heal-pass-ab
+          path: ${{ runner.temp }}/heal-pass-ab
+          if-no-files-found: warn
+
+  # What per-message TTL costs topics that do not use it, against a baseline from before it: produce, consume and
+  # recovery (ttl), the consume read by number of segments (read) and a node's restart (restart). One runner each, so the
+  # samples share it with nothing.
+  ttl-ab:
+    name: Message TTL cost (${{ matrix.ab }}), branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'ttl' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        ab: [ttl, read, restart]
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: ttl-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      # The ttl and read samples write to memory, where an fsync costs nothing and cannot hide what the code costs; a
+      # restart is about the disk.
+      - name: Run the message TTL A/B
+        env:
+          AB: ${{ matrix.ab }}
+          AB_REPS: '10'
+          AB_DIR: /dev/shm/ttl-ab
+          AB_CELLS: restart:100:67108864:volume:10 first_produce:100:67108864:volume:10
+          AB_VOLUME_DIR: ${{ runner.temp }}/restart-volume
+          AB_OVERLAY_DIR: ${{ runner.temp }}/restart-overlay
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          mv ttl-baseline "$RUNNER_TEMP/baseline"
+          case "$AB" in
+            ttl) script=benchmark/ttl_ab.sh ;;
+            read) script=benchmark/read_consume_ab.sh ;;
+            restart) script=benchmark/restart_recovery_ab.sh ;;
+          esac
+          set -o pipefail
+          "$script" "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/ttl-ab" 2>&1 | tee "$RUNNER_TEMP/ttl-ab.txt"
+
+      - name: Summarize
+        if: always()
+        run: |
+          output="$RUNNER_TEMP/ttl-ab.txt"
+          { echo '```'; if [ -s "$output" ]; then sed -n '/analyzing/,$p' "$output"; else echo "Nothing was run."; fi; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the message TTL A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ttl-ab-${{ matrix.ab }}
+          path: |
+            ${{ runner.temp }}/ttl-ab
+            ${{ runner.temp }}/ttl-ab.txt
+          if-no-files-found: warn
+
+  # What serving consumers costs a broker, against the baseline: sealed history and the live edge, in both segment
+  # formats. A runner for each case, whose three arms share it, and two CPUs each for the broker and the client.
+  serve-batches-ab:
+    name: Consume path cost (${{ matrix.case }}), branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'serve_batches' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+          - hist_batch_c5
+          - hist_batch_c1
+          - hist_record_c5
+          - hist_record_c1
+          - hist_batch_c5_b1
+          - hist_batch_c5_b1000
+          - live_batch_c5
+          - live_batch_c1
+          - live_record_c5
+          - live_record_c1
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: serve-batches-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      - name: Run the consume path A/B
+        env:
+          AB_CASES: ${{ matrix.case }}
+          AB_REPS: '15'
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          mv serve-batches-baseline "$RUNNER_TEMP/baseline"
+          set -o pipefail
+          benchmark/serve_batches_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/serve-batches-ab" 2>&1 |
+            tee "$RUNNER_TEMP/serve-batches-ab.txt"
+
+      - name: Summarize
+        if: always()
+        run: |
+          output="$RUNNER_TEMP/serve-batches-ab.txt"
+          if [ -s "$output" ]; then sed -n '/analyzing/,$p' "$output" | tail -n +2; else echo "Nothing was run."; fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the consume path A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: serve-batches-ab-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/serve-batches-ab
+            ${{ runner.temp }}/serve-batches-ab.txt
+          if-no-files-found: warn
+
+  # The batch_format cluster flag against a baseline from before it: nothing changes while it is off, and what the format
+  # itself changes once it is on. Its own job, so the samples share the runner with nothing.
+  batch-format-ab:
+    name: Batch format flag, branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.record_scan_ab, 'batch_format') }}
+    runs-on: ubuntu-latest
+    # Measured at 38 minutes with 7 repetitions, so about 80 with 15.
+    timeout-minutes: 180
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: batch-format-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      # The same cpuset split as the published sweep: three cores for the server and one for the generator.
+      - name: Run the batch format A/B
+        env:
+          REPS: ${{ inputs.record_scan_ab == 'batch_format_15_reps' && '15' || '7' }}
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+        run: |
+          mv batch-format-baseline "$RUNNER_TEMP/baseline"
+          benchmark/batch_format_ab.sh "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/batch-format-ab"
+
+      - name: Summarize
+        if: always()
+        run: |
+          summary="$RUNNER_TEMP/batch-format-ab/summary.md"
+          if [ -s "$summary" ]; then cat "$summary"; else echo "No summary was written."; fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the batch format A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: batch-format-ab
+          path: ${{ runner.temp }}/batch-format-ab
+          if-no-files-found: warn
+
   # The cost side of issue #151: the publish quota check before and after its window moved to the
   # monotonic clock and its shard count started being read once. Its own job, so the samples do not share
   # a runner with anything, and main is checked out beside the branch, each built from its own sources.
@@ -472,3 +967,54 @@ jobs:
           name: rate-limit-ab
           path: ${{ runner.temp }}/rate-limit-ab
           if-no-files-found: warn
+
+  # What one node's part of a console audit page costs (benchmark/audit_read.exs): the first page at 50 and 200, a
+  # failure filtered page, a filter that walks the whole scan cap, and the bytes of a page and of each index entry, over
+  # a log of a million events. Nothing it measures is on the produce or consume path, so it has no baseline.
+  audit-read:
+    name: Console audit read cost
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'audit_read' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      - name: Install dependencies
+        run: |
+          # Retry: the Hex registry occasionally drops the connection mid-fetch.
+          for i in 1 2 3; do
+            mix deps.get && exit 0
+            echo "mix deps.get failed (attempt $i/3)"
+            if [ "$i" -lt 3 ]; then sleep 5; fi
+          done
+          exit 1
+
+      # --no-start: the script starts the audit log alone, not the node's supervision tree.
+      - name: Measure the audit read
+        env:
+          AUDIT_BENCH_OUT: ${{ runner.temp }}/audit-read.json
+        run: mix run --no-start benchmark/audit_read.exs
+
+      - name: Upload the measurement
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-read
+          path: ${{ runner.temp }}/audit-read.json
+          if-no-files-found: error

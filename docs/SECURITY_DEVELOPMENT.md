@@ -178,8 +178,8 @@ containers on the cluster's own network, which has no route out. It runs **only 
 
 | Job | What it runs |
 |---|---|
-| `cluster` | The default configuration (`docker-compose.pentest.yml`), then the hardened one (`docker-compose.pentest-hardened.yml`): container posture, ports (nmap), TLS protocols, ciphers and vulnerability verdicts (testssl.sh), a passive ZAP baseline of the dashboard and the console, and the Elixir probes (`scripts/pentest_probes.exs`) of the distribution, client protocol and HTTP boundaries |
-| `canary` | A cluster weakened on purpose (`docker-compose.pentest-canary.yml`: dashboard authentication off, a huge frame cap, a leaked cookie). Its probes must report those breaches, or they are blind and the run is red |
+| `cluster` | The default configuration (`docker-compose.pentest.yml`), then the hardened one (`docker-compose.pentest-hardened.yml`): container posture, ports (nmap), TLS protocols, ciphers and vulnerability verdicts (testssl.sh), a passive ZAP baseline of the dashboard and the console, and the Elixir probes (`scripts/pentest_probes.exs`) of the distribution, client protocol and HTTP boundaries, sending records and terminal sessions included |
+| `canary` | A cluster weakened on purpose (`docker-compose.pentest-canary.yml`: dashboard authentication off on two nodes, a huge frame cap, a password in a variable, a leaked cookie, and probes of the console that hold credentials which may do what they try). Its probes must report those breaches, or they are blind and the run is red |
 | `fuzz` | The frame decoder fuzzer (`test/malachi/wire_fuzz_test.exs`) at 250,000 cases a property in each of four shards, each with its own seed |
 
 Every check, its surface, whether it is sensitive, and what each configuration must answer are in
@@ -198,8 +198,9 @@ The workflow keeps one comment of `github-actions[bot]` on the release pull requ
 - the fuzzer's verdict and seed per shard. A fuzzer failure is public like any failing test: replay it with
   `MALACHI_FUZZ_RUNS=250000 mix test test/malachi/wire_fuzz_test.exs --seed <seed>`.
 
-Statuses: `held` (the control resisted), `weak (known)` (a documented default, such as plain HTTP on the
-dashboard), `info`, `n/a`, `BREACHED` and `ERROR` (the probe could not decide).
+Statuses: `held` (the control resisted), `weak (known)` (a documented default the matrix accepts), `info`, `n/a`,
+`BREACHED` and `ERROR` (the probe could not decide). A check has to show, in the same run, that it can see what it looks
+for: one that finds nothing because it could not look answers `ERROR`, never `held`.
 
 ### Decrypting the private record
 

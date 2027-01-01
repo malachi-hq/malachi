@@ -1,0 +1,15 @@
+# The static binary, for either architecture from either: clang and lld do both, with the C runtime that comes with
+# the Rust target. CARGO_BUILD_TARGET picks which.
+[target.aarch64-unknown-linux-musl]
+linker = "clang"
+rustflags = ["-C", "link-arg=--target=aarch64-unknown-linux-musl", "-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Wno-unused-command-line-argument", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
+[target.x86_64-unknown-linux-musl]
+linker = "clang"
+rustflags = ["-C", "link-arg=--target=x86_64-unknown-linux-musl", "-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Wno-unused-command-line-argument", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
+[env]
+CC_aarch64_unknown_linux_musl = "clang"
+CC_x86_64_unknown_linux_musl = "clang"
+AR_aarch64_unknown_linux_musl = "llvm-ar"
+AR_x86_64_unknown_linux_musl = "llvm-ar"

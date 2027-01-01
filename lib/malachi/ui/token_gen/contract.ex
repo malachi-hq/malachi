@@ -216,6 +216,7 @@ defmodule Malachi.UI.TokenGen.Contract do
 
     palettes
     |> Map.put("ANSI16", Map.new(tui, fn {f, t} -> {f, t["ansi16"]["ratatui"]} end))
+    |> Map.put("NONE", Map.new(tui, fn {f, _t} -> {f, "Color::Reset"} end))
     |> Map.merge(surfaces)
   end
 

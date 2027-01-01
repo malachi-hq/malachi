@@ -70,6 +70,9 @@ assert.throws(() => wire.encodeDefinePolicyReq('p', [['retention.max_bytes', 2n 
 assert.doesNotThrow(() => wire.encodeDefinePolicyReq('p', [['retention.max_bytes', Number.MAX_SAFE_INTEGER]]));
 assert.doesNotThrow(() => wire.encodeDefinePolicyReq('p', [['retention.max_bytes', 2n ** 64n - 1n]]));
 
+// A list holds strings only.
+assert.throws(() => wire.encodeDefinePolicyReq('p', [['consumer_groups', ['a', 1]]]), /list of strings/);
+
 // A budget past 2^53 is carried exactly, as a BigInt.
 const huge = 2n ** 60n;
 const encoded = wire.encodeDefinePolicyReq('p', [['retention.max_bytes', huge]]);

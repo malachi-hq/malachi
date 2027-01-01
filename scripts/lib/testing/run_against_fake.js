@@ -6,7 +6,9 @@
  *
  *   node scripts/lib/testing/run_against_fake.js POLICY -- LOADTEST ARGS...
  *
- * POLICY is JSON: { "open": "ok" | "silent" | { "refuse": reason }, "append": "ack" | "silent",
+ * POLICY is JSON: { "open": "ok" | "silent" | { "refuse": reason }, "append": "ack" | "silent" |
+ * { "after": n, "delayMs": ms } (the appends after the first n acknowledged that many ms late, or never without
+ * delayMs),
  * "consume": "ok" | { "refuse": reason } | { "dropAfterMs": ms }, "fetch": "ok" | "silent" | "drop",
  * "tls": { "cert": path, "key": path } (the broker serves TLS only, reached as localhost), "env": { NAME: value }
  * (more environment for the generator) }. Prints
@@ -25,7 +27,14 @@ const { FakeBroker } = require('./fake_broker');
   const tls = policy.tls ? { tls: { cert: fs.readFileSync(policy.tls.cert), key: fs.readFileSync(policy.tls.key) } } : {};
   const broker = await new FakeBroker().start(0, tls);
   broker.openPolicy = () => policy.open || 'ok';
-  broker.appendPolicy = () => policy.append || 'ack';
+  let appends = 0;
+  broker.appendPolicy = () => {
+    const append = policy.append || 'ack';
+    if (append.after === undefined) return append;
+    appends += 1;
+    if (appends <= append.after) return 'ack';
+    return append.delayMs === undefined ? 'silent' : { delayMs: append.delayMs };
+  };
   broker.consumePolicy = () => policy.consume || 'ok';
   broker.fetchPolicy = () => policy.fetch || 'ok';
   const started = Date.now();

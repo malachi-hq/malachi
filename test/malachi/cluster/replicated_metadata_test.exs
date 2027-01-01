@@ -128,6 +128,88 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
              )
   end
 
+  for {shape, expiry} <- [{"without an expiry", []}, {"with one", [:some]}] do
+    test "an operator's seal #{shape} follows the log, never what a lagging cache would decide" do
+      assert_seal_follows_the_log(unquote(expiry))
+    end
+  end
+
+  defp assert_seal_follows_the_log(expiry) do
+    replicated = start()
+    {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    id = {root, 0}
+    {:ok, replicated} = command_ok(replicated, {:register_segment, root, id, [:a, :b, :c], 0})
+    lagging = replicated.cache
+    {:ok, replicated} = command_ok(replicated, {:set_segment_replicas, id, [:c, :a, :b]})
+
+    # refused by the log for the set it holds, though the cache holds the set the seal names
+    seal = &List.to_tuple([:seal_blocked_segment, id, &1, :b, 5, 90, 50, 77] ++ expiry)
+    apply = &ReplicatedMetadata.apply_command(replicated.server_id, lagging, seal.(&1))
+    assert {^lagging, {:error, :replica_set_changed}} = apply.([:a, :b, :c])
+
+    # taken by the log for the set it holds, though the cache holds another
+    assert {followed, :ok} = apply.([:c, :a, :b])
+    assert %{state: :sealed, length: 90, replica_set: [:b, :c, :a]} = Metadata.get_segment(followed, id)
+
+    # and the cache agrees with the log on everything but the clock each of them opened the segment by
+    {:ok, %{cache: logged}} = ReplicatedMetadata.refresh(replicated)
+    [from_cache, from_log] = for state <- [followed, logged], do: Metadata.get_segment(state, id)
+    assert Map.delete(from_cache, :opened_at) == Map.delete(from_log, :opened_at)
+  end
+
+  test "a compare-and-set binding the log refuses leaves a lagging cache as it was" do
+    replicated = start()
+    {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+
+    # The binding a stale preview saw, and the cache that saw it; the log then binds the topic elsewhere.
+    lagging = replicated.cache
+    stale = Metadata.binding(lagging, "events")
+    {:ok, replicated} = command_ok(replicated, {:bind_topic_policy, "events", "other"})
+
+    # The swap matches the lagging cache, so a cache that applied it would say "durable", which the log refused.
+    assert {^lagging, {:error, :binding_changed}} =
+             ReplicatedMetadata.apply_command(
+               replicated.server_id,
+               lagging,
+               {:bind_topic_policy, "events", "durable", stale}
+             )
+  end
+
+  test "a compare-and-set binding the log accepts is taken by a lagging cache too" do
+    replicated = start()
+    {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+
+    # The cache has not seen the topic bound to "other" through another node, but the preview read the log,
+    # which has: the log accepts the swap, and the cache must follow it rather than judge it again.
+    lagging = replicated.cache
+    {:ok, replicated} = command_ok(replicated, {:bind_topic_policy, "events", "other"})
+    expected = Metadata.binding(replicated.cache, "events")
+
+    assert {followed, :ok} =
+             ReplicatedMetadata.apply_command(
+               replicated.server_id,
+               lagging,
+               {:bind_topic_policy, "events", "durable", expected}
+             )
+
+    assert %{policy: "durable"} = Metadata.binding(followed, "events")
+  end
+
+  test "a compare-and-set binding on a topic the log no longer has leaves a lagging cache as it was" do
+    replicated = start()
+    {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    lagging = replicated.cache
+    expected = Metadata.binding(lagging, "events")
+    {:ok, replicated} = command_ok(replicated, {:delete_topic, "events"})
+
+    assert {^lagging, {:error, :no_such_topic}} =
+             ReplicatedMetadata.apply_command(
+               replicated.server_id,
+               lagging,
+               {:bind_topic_policy, "events", "durable", expected}
+             )
+  end
+
   test "a compare-and-swap on a segment the log no longer has leaves a lagging cache as it was" do
     replicated = start()
     {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
@@ -175,6 +257,28 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     assert %{state: :sealed} = Map.fetch!(cache.segments, segment)
   end
 
+  test "a registration the log refuses leaves in a lagging cache what the log has, or nothing" do
+    {{:ok, root}, replicated} = ReplicatedMetadata.command(start(), {:create_topic, "events", 4})
+    lagging = ReplicatedMetadata.metadata(replicated)
+    id = {root, 0}
+    winner = Metadata.register_command(root, id, [:a, :b], 0, :batch, <<1::128>>)
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, winner)
+    server_id = replicated.server_id
+
+    # the shape that says what the range did
+    loser = Metadata.register_command(root, id, [:c, :d], 0, :batch, nil)
+
+    assert {cache, {:error, {:range_ahead, :segment_exists, [open]}}} =
+             ReplicatedMetadata.apply_command(server_id, lagging, loser)
+
+    assert %{replica_set: [:a, :b], format: :batch, opened_by: <<1::128>>} = open
+    assert Metadata.get_segment(cache, id) == open
+
+    # the shapes that do not
+    older = Metadata.register_command(root, id, [:c, :d], 0, :batch)
+    assert ReplicatedMetadata.apply_command(server_id, lagging, older) == {lagging, {:error, :segment_exists}}
+  end
+
   test "a group member's commit the log refused stays out of a cache that would have taken it" do
     # The cache lags the log: the range's next owner committed at a later generation through another
     # node. The log refuses the earlier owner's commit, and the lagging cache, whose fence has not seen the
@@ -207,11 +311,64 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     stale = ReplicatedMetadata.metadata(replicated)
     {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", %{reason: "r", actor: "a"}})
 
-    for command <- [{:set_range_starts, "events", %{root => 5}}, {:delete_segment, "seg1"}, {:delete_topic, "events"}] do
+    for command <- [
+          {:set_range_starts, "events", %{root => 5}},
+          {:delete_segment, "seg1"},
+          {:retire_topic, "events", elem(root, 1)}
+        ] do
       assert {^stale, {:error, :legal_hold}} =
                ReplicatedMetadata.apply_command(replicated.server_id, stale, command),
              inspect(command)
     end
+  end
+
+  test "a delete the log took reaches a cache that shows an older topic of the name, or a hold since released" do
+    replicated = start()
+    server = replicated.server_id
+    {{:ok, {_name, old}}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    holding_old = ReplicatedMetadata.metadata(replicated)
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, {:retire_topic, "events", old})
+    {{:ok, {_name, new}}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", %{reason: "r", actor: "a"}})
+    held = ReplicatedMetadata.metadata(replicated)
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", nil})
+
+    # refused for a topic created since: only a cache that still holds the one asked about lets go of it
+    stale = {:retire_topic, "events", old}
+    current = ReplicatedMetadata.metadata(replicated)
+    assert {^current, {:error, :topic_changed}} = ReplicatedMetadata.apply_command(server, current, stale)
+    assert {%{topics: gone}, {:error, :topic_changed}} = ReplicatedMetadata.apply_command(server, holding_old, stale)
+    assert gone == %{}
+
+    assert {%{topics: topics}, :ok} =
+             ReplicatedMetadata.apply_command(server, holding_old, {:retire_topic, "events", new})
+
+    assert topics == %{}
+    assert Metadata.follow_retire(held, "events", new).topics == %{}
+  end
+
+  test "a create reaches a cache that missed the delete before it as the topic the log created" do
+    replicated = start()
+    server = replicated.server_id
+    unaware = ReplicatedMetadata.metadata(replicated)
+    {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    {{:ok, 1}, replicated} = ReplicatedMetadata.command(replicated, {:open_group, "g", "events"})
+    commit = {:commit_offset, "g", "events", %{root => {0, 7}}, Bitwise.bsl(1, 32)}
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, commit)
+    holding_old = ReplicatedMetadata.metadata(replicated)
+    {{:ok, _left, _right}, replicated} = ReplicatedMetadata.command(replicated, {:split_range, root})
+    {:ok, _replicated} = ReplicatedMetadata.command(replicated, {:retire_topic, "events"})
+
+    create = {:create_topic, "events", 4}
+    assert {followed, {:ok, {"events", 3} = new_root}} = ReplicatedMetadata.apply_command(server, holding_old, create)
+    assert Map.keys(followed.ranges) == [new_root]
+    refute Metadata.group_known?(followed, "g", "events")
+    assert Metadata.committed_offsets(followed, "g", "events") == %{}
+
+    # the same for a cache that never heard of the first topic at all
+    followed = Metadata.follow_create(unaware, create, new_root, 0)
+    {:ok, log} = MetadataServer.query(server, & &1)
+    assert {followed.topics, followed.ranges} == {log.topics, log.ranges}
   end
 
   test "the cache equals the replicated state (refresh is a no-op for the sole writer)" do
@@ -289,7 +446,7 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     for command <- [
           {:set_topic_hold, "t", %{reason: "r", actor: "a"}},
           {:set_topic_hold, "t", nil},
-          {:delete_topic, "t"}
+          {:retire_topic, "t", 0}
         ] do
       {elapsed_us, result} = :timer.tc(fn -> ReplicatedMetadata.apply_command({silent, node()}, cache, command) end)
       assert result == {cache, {:error, :timeout}}, inspect(command)

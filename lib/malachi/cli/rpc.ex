@@ -7,6 +7,7 @@ defmodule Malachi.CLI.Rpc do
   """
 
   alias Malachi.Cluster.DistGuard
+  alias Malachi.Config
 
   @default_node "malachi@127.0.0.1"
   # How a task's VM starts with TLS distribution: the protocol is fixed when a VM boots.
@@ -25,12 +26,11 @@ defmodule Malachi.CLI.Rpc do
 
   @doc """
   Brings this task's VM up as a distributed node (if not already) and connects to `node`, applying `cookie`
-  (or `$RELEASE_COOKIE`). Returns `:ok`, or `{:error, message}` when the node cannot be reached.
+  (or `$RELEASE_COOKIE`, or what the file `$RELEASE_COOKIE_FILE` names holds). Returns `:ok`, or `{:error, message}` when the node cannot be reached.
   """
   @spec connect(node(), String.t() | nil) :: :ok | {:error, String.t()}
   def connect(node, cookie) do
-    with :ok <- ensure_distribution() do
-      cookie_value = cookie || System.get_env("RELEASE_COOKIE")
+    with {:ok, cookie_value} <- cookie(cookie), :ok <- ensure_distribution() do
       if cookie_value, do: Node.set_cookie(node, String.to_atom(cookie_value))
 
       if connect_with_retry(node, @connect_attempts) do
@@ -42,6 +42,12 @@ defmodule Malachi.CLI.Rpc do
       end
     end
   end
+
+  @doc "The cookie a task uses: the one given, else the environment's (`Malachi.Config.fetch_secret/3`), else `nil`."
+  @spec cookie(String.t() | nil, (String.t() -> String.t() | nil)) :: {:ok, String.t() | nil} | {:error, String.t()}
+  def cookie(given, getenv \\ &System.get_env/1)
+  def cookie(nil, getenv), do: Config.fetch_secret("RELEASE_COOKIE", getenv)
+  def cookie(given, _getenv), do: {:ok, given}
 
   defp ensure_distribution do
     if Node.alive?() do
@@ -88,13 +94,13 @@ defmodule Malachi.CLI.Rpc do
 
   @doc """
   The usage text for reaching a node, which every task that does (`mix malachi.user`, `acl`, `ring`, `reshard`,
-  `flag`, `hold`, `policy`, `purge`) prints.
+  `flag`, `hold`, `policy`, `purge`, `range`, `session`, `lockout`) prints.
   """
   @spec connection_usage() :: String.t()
   def connection_usage do
     """
     connection: --node (or $MALACHI_NODE, default malachi@127.0.0.1), and the cookie in $RELEASE_COOKIE
-      (--cookie also takes it, but a flag shows in ps and in the shell history)
+      or in the file $RELEASE_COOKIE_FILE names (--cookie also takes it, but a flag shows in ps and in the shell history)
       a node on TLS distribution: MALACHI_DIST_TLS=true #{@tls_erl_options}\
     """
   end
@@ -131,7 +137,20 @@ defmodule Malachi.CLI.Rpc do
     end
   end
 
-  @doc "Formats an RPC transport failure for display."
+  @doc """
+  Formats an RPC transport failure for display. A function the node does not have, as on a release before the one
+  that added it, is named without the arguments of the call, which can hold a password.
+
+      iex> Malachi.CLI.Rpc.rpc_error({:EXIT, {:undef, [{Malachi.Auth, :change_password, ["alice", "secret"], []}]}})
+      "rpc failed: the node has no Malachi.Auth.change_password/2; is it on another release?"
+
+      iex> Malachi.CLI.Rpc.rpc_error(:nodedown)
+      "rpc failed: :nodedown"
+  """
   @spec rpc_error(term()) :: String.t()
+  def rpc_error({:EXIT, {:undef, [{module, fun, args, _location} | _rest]}}) when is_list(args) do
+    "rpc failed: the node has no #{inspect(module)}.#{fun}/#{length(args)}; is it on another release?"
+  end
+
   def rpc_error(reason), do: "rpc failed: #{inspect(reason)}"
 end

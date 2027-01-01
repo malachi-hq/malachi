@@ -52,6 +52,14 @@ defmodule Malachi.Cluster.PlacementTest do
       assert length(replicas) == 3
     end
 
+    test "under_replicated_live/3 answers each flagged segment's distinct live copies, by id" do
+      metadata =
+        with_segments([{"s2", [:a, :x, :y]}, {"s1", [:a, :a, :b]}, {"s3", [:x, :y, :z]}, {"s4", [:a, :b, :c]}], rf: 3)
+
+      assert Placement.under_replicated_live(metadata, [:a, :b, :c], 3) == [{"s1", 2}, {"s2", 1}, {"s3", 0}]
+      assert Placement.under_replicated(metadata, [:a, :b, :c], 3) == ["s1", "s2", "s3"]
+    end
+
     test "a fully-live segment is not flagged" do
       metadata = with_segments([{"s1", [:a, :b, :c]}], rf: 3)
       assert Placement.under_replicated(metadata, [:a, :b, :c, :d], 3) == []
@@ -203,6 +211,38 @@ defmodule Malachi.Cluster.PlacementTest do
   defp live_subset([]), do: constant([])
   defp live_subset(all_brokers), do: member_subset(all_brokers)
 
+  describe "lead_with/4 and place_led/5" do
+    property "the set is led by a broker that leads when there is one, and covers every domain it did" do
+      check all(
+              brokers <- uniq_list_of(broker(), min_length: 1, max_length: 8),
+              racks <- list_of(member_of(["a", "b", "c"]), length: length(brokers)),
+              leading <- list_of(boolean(), length: length(brokers)),
+              rf <- integer(1..4),
+              segment_id <- segment_id()
+            ) do
+        attributes = brokers |> Enum.zip(racks) |> Map.new(fn {broker, rack} -> {broker, %{"rack" => rack}} end)
+        leads = for {broker, true} <- Enum.zip(brokers, leading), into: MapSet.new(), do: broker
+        opts = [spread: {"rack", attributes}]
+        {:ok, placed} = Placement.place(segment_id, brokers, rf, opts)
+
+        assert {:ok, led} = Placement.place_led(segment_id, brokers, rf, opts, &MapSet.member?(leads, &1))
+        assert length(led) == length(placed)
+        assert length(Enum.uniq(led)) == length(led)
+        assert Placement.domains_covered(led, opts) >= Placement.domains_covered(placed, opts)
+        if MapSet.size(leads) > 0, do: assert(hd(led) in leads), else: assert(led == placed)
+      end
+    end
+
+    test "a :hard placement the leader keeps is placed, and one place/4 refuses is refused" do
+      attributes = %{j1: %{"rack" => "a"}, j2: %{"rack" => "b"}, s1: %{"rack" => "a"}}
+      opts = [spread: {"rack", attributes}, min_domains: 2, policy: :hard]
+      assert {:ok, [:s1, other]} = Placement.place_led({"t", 0}, [:j1, :j2, :s1], 2, opts, &(&1 == :s1))
+      assert Placement.domains_covered([:s1, other], opts) == 2
+
+      assert Placement.place_led({"t", 0}, [:j1, :s1], 2, opts, &(&1 == :s1)) == {:error, {:insufficient_domains, 1, 2}}
+    end
+  end
+
   describe "place/4, spread (rack-aware)" do
     # rack of each broker; brokers a1/a2 share rack "a"
     @attrs %{a1: %{"rack" => "a"}, a2: %{"rack" => "a"}, b1: %{"rack" => "b"}, c1: %{"rack" => "c"}}
@@ -279,25 +319,27 @@ defmodule Malachi.Cluster.PlacementTest do
     end
   end
 
-  describe "domain_violations/4" do
+  describe "domain_violations/3" do
     @dattrs2 %{a1: %{"rack" => "a"}, a2: %{"rack" => "a"}, b1: %{"rack" => "b"}, c1: %{"rack" => "c"}}
 
     test "flags segments spanning fewer than min_domains distinct domains" do
       metadata = with_segments([{"diverse", [:a1, :b1, :c1]}, {"concentrated", [:a1, :a2]}], rf: 3)
 
-      assert Placement.domain_violations(metadata, "rack", @dattrs2, 2) == ["concentrated"]
+      assert Placement.domain_violations(metadata, 2, fn _segment -> [spread: {"rack", @dattrs2}] end) == [
+               "concentrated"
+             ]
     end
 
     test "empty when every segment meets the target" do
       metadata = with_segments([{"s1", [:a1, :b1]}, {"s2", [:b1, :c1]}], rf: 2)
 
-      assert Placement.domain_violations(metadata, "rack", @dattrs2, 2) == []
+      assert Placement.domain_violations(metadata, 2, fn _segment -> [spread: {"rack", @dattrs2}] end) == []
     end
 
     test "a higher target flags more segments and results are sorted" do
       metadata = with_segments([{"z", [:a1, :b1]}, {"a", [:a1, :b1, :c1]}], rf: 3)
 
-      assert Placement.domain_violations(metadata, "rack", @dattrs2, 3) == ["z"]
+      assert Placement.domain_violations(metadata, 3, fn _segment -> [spread: {"rack", @dattrs2}] end) == ["z"]
     end
   end
 

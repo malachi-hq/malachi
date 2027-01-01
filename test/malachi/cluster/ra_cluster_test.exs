@@ -7,6 +7,9 @@ defmodule Malachi.Cluster.RaClusterTest do
   """
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
+  alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Ring
@@ -147,6 +150,230 @@ defmodule Malachi.Cluster.RaClusterTest do
 
     assert RaCluster.reconcile(RingMachine, name, [node()]) == :ok
     assert RaCluster.ready?({name, node()})
+  end
+
+  describe "start_awaited/4" do
+    # Answers come off `answers` in order, one per try; the clock moves `step` ms per read.
+    defp scripted(answers, step) do
+      {:ok, script} = Agent.start_link(fn -> answers end)
+      clock = :counters.new(1, [])
+      test_pid = self()
+
+      [
+        start: fn -> Agent.get_and_update(script, fn [answer | rest] -> {answer, rest} end) end,
+        now_ms: fn ->
+          :counters.add(clock, 1, step)
+          :counters.get(clock, 1)
+        end,
+        sleep: &send(test_pid, {:slept, &1}),
+        retry_ms: 7
+      ]
+    end
+
+    test "asks again while the member is awaited, and answers once it is local" do
+      opts = scripted([{:awaiting, {:meta, :peer@h}}, {:awaiting, :silent}, {:ok, {:meta, node()}}], 1)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
+               {:ok, {:meta, node()}}
+
+      assert_received {:slept, 7}
+      assert_received {:slept, 7}
+      refute_received {:slept, _ms}
+    end
+
+    test "an answer other than awaited is returned at once" do
+      opts = scripted([{:error, :system_not_started}], 1)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
+               {:error, :system_not_started}
+
+      refute_received {:slept, _ms}
+    end
+
+    test "a formation ra undid, or a member whose directory its cleanup already deleted, is asked again" do
+      opts = scripted([{:error, :cluster_not_formed}, {:error, :enoent}, {:ok, {:meta, node()}}], 1)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
+               {:ok, {:meta, node()}}
+
+      assert_received {:slept, 7}
+      assert_received {:slept, 7}
+
+      opts = scripted(List.duplicate({:error, :cluster_not_formed}, 10), 40)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 100] ++ opts) ==
+               {:error, :cluster_not_formed}
+    end
+
+    # At a first formation, the member a peer's group counts here may be the one its `start_cluster` is creating:
+    # the broker's boot only awaits it, and leaves a repair to the store's reconciler.
+    test "start/5 with repair: false awaits a member the group counts here, and asks no member to repair it" do
+      name = :"racluster_norepair_#{System.unique_integer([:positive])}"
+      test_pid = self()
+      members_of = fn {^name, :peer@h}, _timeout -> {:ok, [{name, :peer@h}, {name, node()}], {name, :peer@h}} end
+      request_repair = fn _machine, ^name, members -> send(test_pid, {:repair, members}) && :peer@h end
+      seams = [members_of: members_of, request_repair: request_repair]
+      verdict = {:registered, [:peer@h]}
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@h], verdict, [repair: false] ++ seams) ==
+               {:awaiting, {name, :peer@h}}
+
+      refute_received {:repair, _members}
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@h], verdict, seams) == {:awaiting, {name, :peer@h}}
+      assert_received {:repair, _members}
+      refute :ra_directory.uid_of(:default, name) != :undefined
+    end
+
+    test "past the timeout the last awaited answer is returned" do
+      opts = scripted(List.duplicate({:awaiting, :silent}, 10), 40)
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 100] ++ opts) == {:awaiting, :silent}
+      assert_received {:slept, 7}
+    end
+  end
+
+  describe "start/4 and reconcile/3 on a node with peers" do
+    defp fresh_name, do: :"racluster_grow_#{System.unique_integer([:positive])}"
+
+    defp registered?(name), do: :ra_directory.uid_of(:default, name) != :undefined
+
+    test "a store another node registers is waited for, never created here" do
+      name = fresh_name()
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], {:registered, [:peer@nowhere]}) ==
+               {:awaiting, {name, :peer@nowhere}}
+
+      refute registered?(name)
+    end
+
+    test "silence neither forms nor waits for a member" do
+      name = fresh_name()
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], {:silent, [:peer@nowhere]}) ==
+               {:awaiting, :silent}
+
+      refute registered?(name)
+    end
+
+    test "a formation decided earlier is probed again, and a peer gone silent since does not form" do
+      name = fresh_name()
+      # A peer that sorts after this node, which is then the former and probes before it forms.
+      assert RaCluster.start(RingMachine, name, [node(), :zz@nowhere], :none) == {:awaiting, :silent}
+      refute registered?(name)
+    end
+
+    test "a node that is not the former waits for it, without probing" do
+      name = fresh_name()
+      assert RaCluster.start(RingMachine, name, [node(), :a@nowhere], :none) == {:awaiting, {name, :a@nowhere}}
+      refute registered?(name)
+    end
+
+    test "the former does not form without agreement on the list, and says which node differs" do
+      name = fresh_name()
+
+      for {answer, expected} <- [
+            {{:differs, %{zz@nowhere: [:zz@nowhere]}}, ["[:zz@nowhere]", "with #{inspect([node()])}"]},
+            {{:unknown, [:zz@nowhere]}, ["zz@nowhere"]}
+          ] do
+        log =
+          capture_log(fn ->
+            assert RaCluster.start(RingMachine, name, [node()], :none, agreement: fn _nodes -> answer end) ==
+                     {:awaiting, :silent}
+          end)
+
+        for text <- expected, do: assert(log =~ text)
+      end
+
+      refute registered?(name)
+    end
+
+    test "a formation of the same store already running here is awaited, not run twice" do
+      name = fresh_name()
+      test_pid = self()
+
+      holder =
+        Task.async(fn ->
+          ControlPlaneGrowth.forming(name, fn ->
+            send(test_pid, :held)
+            receive do: (:done -> :released)
+          end)
+        end)
+
+      assert_receive :held
+      assert RaCluster.start(RingMachine, name, [node()], :none) == {:awaiting, {name, node()}}
+      refute registered?(name)
+
+      send(holder.pid, :done)
+      assert Task.await(holder) == :released
+    end
+
+    test "a formation every node still agrees on forms" do
+      name = fresh_name()
+      on_exit(fn -> RaCluster.delete(name) end)
+
+      assert RaCluster.start(RingMachine, name, [node()], :none) == {:ok, {name, node()}}
+      assert RaCluster.ready?({name, node()})
+    end
+
+    test "a store started here before is resumed, whatever the verdict says" do
+      {name, server_id} = start_cluster()
+      :ok = :ra.stop_server(:default, server_id)
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], {:silent, [:peer@nowhere]}) ==
+               {:ok, server_id}
+
+      assert RaCluster.ready?(server_id)
+    end
+
+    test ":probe asks the configured nodes first: a node that cannot hear one never forms the store" do
+      name = fresh_name()
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], :probe) == {:awaiting, :silent}
+      refute registered?(name)
+    end
+
+    test ":probe forms at once for a node alone, and resumes a store started here before" do
+      name = fresh_name()
+      on_exit(fn -> RaCluster.delete(name) end)
+      assert RaCluster.start(RingMachine, name, [node()], :probe) == {:ok, {name, node()}}
+
+      :ok = :ra.stop_server(:default, {name, node()})
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], :probe) == {:ok, {name, node()}}
+      assert RaCluster.ready?({name, node()})
+    end
+
+    test "reconcile/3 asks the peers in a task, and never creates a server over a cluster this node cannot see" do
+      name = fresh_name()
+      test_pid = self()
+      later = [spawn: fn fun -> send(test_pid, {:spawned, fun}) end]
+
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere], later) == :ok
+      assert_received {:spawned, probe}
+      refute registered?(name)
+
+      assert probe.() == {:awaiting, :silent}
+      refute registered?(name)
+    end
+
+    test "reconcile/3 resumes a store started here before without a task, peers or not" do
+      {name, server_id} = start_cluster()
+      :ok = :ra.stop_server(:default, server_id)
+      no_task = [spawn: fn _fun -> flunk("spawned") end]
+
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere], no_task) == :ok
+      assert RaCluster.ready?(server_id)
+    end
+
+    test "reconcile/3 on the leader admits the configured nodes the group lacks, in a task, and answers at once" do
+      {name, _server_id} = start_cluster()
+      test_pid = self()
+      opts = [spawn: fn fun -> send(test_pid, {:spawned, fun}) end, connected?: fn _ -> false end]
+
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere], opts) == :ok
+      assert_received {:spawned, admission}
+      assert admission.() == %{peer@nowhere: {:skipped, :not_connected}}
+      assert {:ok, [{^name, member}], _leader} = :ra.members({name, node()})
+      assert member == node()
+    end
   end
 
   test "query/2 and ready?/2 bound the wait on a member that answers nothing" do

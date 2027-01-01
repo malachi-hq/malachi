@@ -12,7 +12,14 @@ defmodule Malachi.ApplicationHealTest do
   setup do
     previous =
       Map.new(
-        [:log_spread_by, :log_min_domains, :log_nodes, :log_replication_factor],
+        [
+          :log_spread_by,
+          :log_min_domains,
+          :log_nodes,
+          :log_replication_factor,
+          :heal_max_segments_per_pass,
+          :heal_pass_budget_ms
+        ],
         &{&1, Application.get_env(:malachi, &1)}
       )
 
@@ -47,6 +54,24 @@ defmodule Malachi.ApplicationHealTest do
     assert opts[:spread_by] == nil
     assert opts[:min_domains] == nil
     assert is_function(opts[:broker_attributes], 0)
+  end
+
+  test "a pass is paced by the configured cap and budget, and unpaced when none is configured" do
+    Application.put_env(:malachi, :heal_max_segments_per_pass, 32)
+    Application.put_env(:malachi, :heal_pass_budget_ms, 1_500)
+
+    assert Keyword.take(heal_opts(), [:max_segments_per_pass, :pass_budget_ms]) == [
+             max_segments_per_pass: 32,
+             pass_budget_ms: 1_500
+           ]
+
+    Application.delete_env(:malachi, :heal_max_segments_per_pass)
+    Application.delete_env(:malachi, :heal_pass_budget_ms)
+
+    assert Keyword.take(heal_opts(), [:max_segments_per_pass, :pass_budget_ms]) == [
+             max_segments_per_pass: :infinity,
+             pass_budget_ms: :infinity
+           ]
   end
 
   describe "the replica floor a pass seals an active segment below" do

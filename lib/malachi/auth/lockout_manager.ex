@@ -30,6 +30,8 @@ defmodule Malachi.Auth.LockoutManager do
   """
   use GenServer
   require Logger
+  alias Malachi.AdminCall
+  alias Malachi.Auth.LockoutRegistry
   alias Malachi.Auth.LockoutServer
   alias Malachi.I18n
   alias Malachi.IPAddress
@@ -98,12 +100,67 @@ defmodule Malachi.Auth.LockoutManager do
 
   `ip` is a specific IP or `:all` to unlock every IP for the user. Synchronous, returns `:ok` (single IP)
   or `{:ok, cleared_count}` (`:all`) once the change is committed, or `{:error, reason}` if the store is
-  unreachable.
+  unreachable, or did not answer in time, when it may have been committed all the same.
+
+  Options: `:actor`, the operator the audit entry is recorded under, with the account as its `target` (the
+  account itself without one), and `:audit_id`, the id of the request's own entry. An unlock that failed is
+  audited too when it has an actor.
   """
-  @spec unlock_account(String.t(), ip() | :all) :: :ok | {:ok, non_neg_integer()} | {:error, term()}
-  def unlock_account(username, ip \\ :all)
-  def unlock_account(username, :all), do: unlock_all(username)
-  def unlock_account(username, ip), do: unlock_one(username, ip)
+  @spec unlock_account(String.t(), ip() | :all, keyword()) :: :ok | {:ok, non_neg_integer()} | {:error, term()}
+  def unlock_account(username, ip \\ :all, opts \\ [])
+  def unlock_account(username, :all, opts), do: unlock_all(username, opts)
+  def unlock_account(username, ip, opts), do: unlock_one(username, ip, opts)
+
+  @doc """
+  The address of a lockout as the store keys it, from what an operator wrote: an address in any of its forms, or
+  what `Malachi.IPAddress.format/1` answers for a client whose address could not be read, a key like any other.
+
+      iex> Malachi.Auth.LockoutManager.parse_address("0:0:0:0:0:0:0:1")
+      {:ok, "::1"}
+      iex> Malachi.Auth.LockoutManager.parse_address("unknown")
+      {:ok, "unknown"}
+      iex> Malachi.Auth.LockoutManager.parse_address("somewhere")
+      :error
+  """
+  @spec parse_address(term()) :: {:ok, String.t()} | :error
+  def parse_address(ip) when ip in ["unknown", "invalid"], do: {:ok, ip}
+
+  def parse_address(ip) when is_binary(ip) do
+    with {:ok, parsed} <- IPAddress.parse(ip), do: {:ok, IPAddress.format(parsed)}
+  end
+
+  def parse_address(_ip), do: :error
+
+  @doc """
+  What `unlock_account/3` would clear: `locked`, the account's lockouts in force from `ip` or from every address, in
+  address order, by a linearizable read; and `attempts_reset`, how many addresses that are not locked out would
+  have their failed attempts forgotten. That count, and each `locked_at`, are this node's replica's, `0` and
+  `nil` when it does not answer. `{:error, {:control_plane_unavailable, :no_quorum}}` when the store does not.
+  """
+  @spec account_lockouts(String.t(), ip() | :all) ::
+          {:ok, %{locked: [LockoutRegistry.info()], attempts_reset: non_neg_integer()}}
+          | {:error, {:control_plane_unavailable, :no_quorum}}
+  def account_lockouts(username, ip) do
+    ip = if ip == :all, do: :all, else: IPAddress.format(ip)
+
+    case LockoutServer.lockouts(server_id()) do
+      {:ok, lockouts} ->
+        attempts =
+          case LockoutServer.attempts_for(server_id(), username, ip) do
+            {:ok, attempts} -> attempts
+            {:error, _reason} -> %{}
+          end
+
+        locked =
+          for lockout <- LockoutRegistry.locked_for(lockouts, username, ip, now()),
+              do: %{lockout | locked_at: LockoutRegistry.locked_at(lockout, attempts[lockout.ip])}
+
+        {:ok, %{locked: locked, attempts_reset: map_size(Map.drop(attempts, Enum.map(locked, & &1.ip)))}}
+
+      {:error, _reason} ->
+        {:error, {:control_plane_unavailable, :no_quorum}}
+    end
+  end
 
   @doc "Returns the number of failed attempts for a username + IP."
   @spec get_failed_attempts(String.t(), ip()) :: non_neg_integer()
@@ -186,7 +243,7 @@ defmodule Malachi.Auth.LockoutManager do
     end
   end
 
-  defp unlock_all(username) do
+  defp unlock_all(username, opts) do
     case LockoutServer.unlock_user(server_id(), username) do
       {:ok, {:ok, cleared}} ->
         Logger.info(I18n.t(:account_unlocked_all_ips, username: username),
@@ -194,22 +251,16 @@ defmodule Malachi.Auth.LockoutManager do
           lockouts_cleared: cleared
         )
 
-        Malachi.AuditLog.log_event(
-          :account_unlocked,
-          %{username: username},
-          "unlock_all_ips",
-          :success,
-          %{cleared_ips: cleared}
-        )
-
+        audit_unlock(:success, username, nil, "unlock_all_ips", %{cleared_ips: cleared}, opts)
         {:ok, cleared}
 
       {:error, reason} ->
+        audit_unlock(:failure, username, nil, "unlock_all_ips", %{reason: AdminCall.reason_string(reason)}, opts)
         {:error, reason}
     end
   end
 
-  defp unlock_one(username, ip) do
+  defp unlock_one(username, ip, opts) do
     case LockoutServer.unlock_key(server_id(), key(username, ip)) do
       {:ok, :ok} ->
         Logger.info(I18n.t(:account_unlocked, username: username, ip: IPAddress.format(ip)),
@@ -217,18 +268,34 @@ defmodule Malachi.Auth.LockoutManager do
           ip: IPAddress.format(ip)
         )
 
-        Malachi.AuditLog.log_event(
-          :account_unlocked,
-          %{username: username, ip: ip},
-          "unlock_account",
-          :success,
-          %{}
-        )
-
+        audit_unlock(:success, username, ip, "unlock_account", %{}, opts)
         :ok
 
       {:error, reason} ->
+        audit_unlock(:failure, username, ip, "unlock_account", %{reason: AdminCall.reason_string(reason)}, opts)
         {:error, reason}
+    end
+  end
+
+  # An operator's unlock is recorded as theirs, like every administrative act, with the account and the address it
+  # was about in the metadata: the entry's own `ip` is where a request came from.
+  defp audit_unlock(status, username, ip, action, metadata, opts) do
+    case Keyword.get(opts, :actor) do
+      nil when status == :success ->
+        Malachi.AuditLog.log_event(:account_unlocked, %{username: username, ip: ip}, action, status, metadata)
+
+      nil ->
+        :ok
+
+      actor ->
+        about = %{
+          target: AdminCall.describe_text(username, AdminCall.max_name_bytes()),
+          address: if(ip, do: IPAddress.format(ip), else: "all"),
+          node: Atom.to_string(node()),
+          audit_id: Keyword.get(opts, :audit_id)
+        }
+
+        Malachi.AuditLog.log_event(:account_unlocked, %{username: actor}, action, status, Map.merge(metadata, about))
     end
   end
 

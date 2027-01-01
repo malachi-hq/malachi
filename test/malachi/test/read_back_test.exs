@@ -6,6 +6,8 @@ defmodule Malachi.Test.ReadBackTest do
   # in an error, and a server that is not a broker raises.
   use ExUnit.Case, async: false
 
+  import Malachi.Test.TeardownHelper
+
   alias Malachi.BrokerServer
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -51,7 +53,7 @@ defmodule Malachi.Test.ReadBackTest do
       {:ok, broker} = BrokerServer.start_link(dir, name: :"read_back_#{System.unique_integer([:positive])}")
 
       on_exit(fn ->
-        if Process.alive?(broker), do: GenServer.stop(broker)
+        stop_quietly(broker)
         File.rm_rf!(dir)
       end)
 

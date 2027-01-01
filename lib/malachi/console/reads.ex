@@ -10,10 +10,18 @@ defmodule Malachi.Console.Reads do
   change for the nodes of a rolling upgrade, which report it as unsupported; add a new function instead.
   """
 
+  alias Malachi.AuditLog
   alias Malachi.Auth.SessionManager
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
+  alias Malachi.Console.AuditView
+  alias Malachi.Console.LowPriority
   alias Malachi.Console.Samples
+  alias Malachi.Consumer.FirstUnread
+  alias Malachi.Flags
+  alias Malachi.Metadata
   alias Malachi.Metrics
   alias Malachi.Storage.FormatMarker
 
@@ -66,6 +74,22 @@ defmodule Malachi.Console.Reads do
   end
 
   @doc """
+  What this node knows of the cluster's flags, for `Malachi.Flags`: the ones it has seen enabled and paused, or
+  `read: false` when it has not read the store yet, with the format marker and the machine versions `node_info/0`
+  gives, which say what it can be rolled back to.
+  """
+  @spec flag_adoption() :: map()
+  def flag_adoption do
+    %{
+      read: ClusterFlagsCache.read?(),
+      enabled: Enum.map(ClusterFlagsCache.enabled(), &Atom.to_string/1),
+      paused: Enum.map(ClusterFlagsCache.paused(), &Atom.to_string/1),
+      format: format_marker(),
+      machine_versions: machine_versions()
+    }
+  end
+
+  @doc """
   The effective machine version of every `ra` member this node hosts, with the version this release
   supports and whether the member is stuck (it met a version above that, and stops applying until it runs
   newer code). Sorted by machine, then member. `system` is the `ra` system the members run in; none when
@@ -76,7 +100,7 @@ defmodule Malachi.Console.Reads do
     supported = MachineVersion.version()
 
     for {name, _uid} <- registered_members(system),
-        effective = effective_version({name, node()}),
+        effective = MachineVersion.effective_version({name, node()}),
         effective != nil do
       %{
         machine: Map.get(@machines, name, "metadata"),
@@ -93,13 +117,6 @@ defmodule Malachi.Console.Reads do
     :ra_directory.list_registered(system)
   rescue
     _not_running -> []
-  end
-
-  defp effective_version(server_id) do
-    case :ra_counters.counters(server_id, [:effective_machine_version]) do
-      %{effective_machine_version: effective} -> effective
-      _not_registered -> nil
-    end
   end
 
   # `Malachi.LogRing` reads as `ring`, a vnode id as itself
@@ -144,8 +161,16 @@ defmodule Malachi.Console.Reads do
   its own bound rather than adding to the other's. A list that could not be read this time is `:unknown`
   even when an older one is kept: a copy that failed after that older list was taken must not show as
   healthy.
+
+  `blocked` is the segments the last pass of the healers on this node could not seal for lack of answers
+  (`Malachi.Metrics.blocked_segments/0`), for the blocked ranges listing. A node of a release from before the listing
+  answers without it.
   """
-  @spec copy_health() :: %{failed: [term()] | :unknown, damaged: [term()] | :unknown | :not_scrubbed}
+  @spec copy_health() :: %{
+          failed: [term()] | :unknown,
+          damaged: [term()] | :unknown | :not_scrubbed,
+          blocked: [term()]
+        }
   def copy_health do
     failed = Task.async(fn -> Samples.failed() end)
     damaged = Samples.damaged()
@@ -163,8 +188,93 @@ defmodule Malachi.Console.Reads do
           {:ok, %{value: damaged, stale: false}} -> damaged
           :none -> :not_scrubbed
           _stale_or_unavailable -> :unknown
-        end
+        end,
+      blocked: Metrics.blocked_segments()
     }
+  end
+
+  @signals_window_seconds 300
+
+  # The counters a signal is raised from when they grow, each the sum of the snapshot fields named here.
+  defp signal_counters do
+    %{
+      orphaned_fences: [[:operations, :orphaned_fences]],
+      scrub_verified: [[:operations, :scrub_segments_verified]],
+      scrub_unrepairable: [[:operations, :scrub_segments_unrepairable]],
+      storage_failures: [
+        [:operations, :storage_failure_enospc],
+        [:operations, :storage_failure_eio],
+        [:operations, :storage_failure_eacces],
+        [:operations, :storage_failure_other]
+      ],
+      retention_sweeps: [[:operations, :retention_sweeps]],
+      consumer_records_expired: [[:operations, :consumer_records_expired]],
+      unexpected_messages: [[:operations, :unexpected_messages, Elixir.Access.all(), :count]]
+    }
+  end
+
+  @doc """
+  What this node knows that may need an operator's attention, for `Malachi.Console.Signals`: how much each
+  counter grew over the history it keeps (`nil` with fewer than two samples), the ranges its healers could not
+  seal (`nil` when none here reported), the copies its scrubber found damaged and the ones whose storage failed,
+  and what it runs. From one sample (`Malachi.Console.Samples.signals/1`); one that could not be taken now exits,
+  which the fan-out counts as a node that did not answer, since an old report would hide what began after it.
+  """
+  @spec signals() :: Malachi.Console.Signals.report()
+  def signals do
+    case Samples.signals(fn -> {:ok, read_signals()} end) do
+      {:ok, %{value: report, stale: false}} -> report
+      _stale_or_unavailable -> exit(:signals_unavailable)
+    end
+  end
+
+  defp read_signals do
+    health = copy_health()
+    {window, growth} = counter_growth()
+    versions = machine_versions()
+    format = format_marker()
+
+    %{
+      version: release_version(),
+      window_seconds: window,
+      growth: growth,
+      blocked: if(Metrics.blocked_ranges(), do: health.blocked),
+      damaged: health.damaged,
+      failed: health.failed,
+      machine_versions: versions,
+      rollback_floor: Flags.rollback_floor([%{format: format, machine_versions: versions}]),
+      retention_interval_ms: Application.get_env(:malachi, :retention_interval_ms, 60_000)
+    }
+  end
+
+  defp counter_growth do
+    case Metrics.history_edges(@signals_window_seconds) do
+      nil ->
+        {0, nil}
+
+      {first, last} ->
+        growth =
+          Map.new(signal_counters(), fn {name, paths} -> {name, max(sum(last, paths) - sum(first, paths), 0)} end)
+
+        {last.timestamp - first.timestamp, growth}
+    end
+  end
+
+  defp sum(%{system: system}, paths),
+    do: paths |> Enum.flat_map(&List.wrap(get_in(system, &1))) |> Enum.sum()
+
+  @doc """
+  Where this node's copies of some segments end, by segment id, for the blocked ranges listing and for the plan of a
+  topic's delete (`Malachi.Console.Samples.replica_ends/1`). `copies` names each replication server of this node with the segments
+  it is asked about. A sample that could not be taken now exits, which the fan-out counts as a node that did not
+  answer: an operator decides what to give up on these numbers, so an older one is not offered as current.
+  """
+  @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: %{optional(term()) => term()}
+  def replica_ends(copies) do
+    case Samples.replica_ends(copies) do
+      {:ok, %{value: evidence, stale: false}} -> evidence
+      _stale_or_unavailable -> exit(:replica_ends_unavailable)
+    end
   end
 
   # The node-wide coordinator's name, and the prefix of each vnode's (`Malachi.Consumer.CoordinatorRouter`).
@@ -211,6 +321,33 @@ defmodule Malachi.Console.Reads do
   end
 
   @doc """
+  Where each range of `topics` this node leads ends for its readers, for the lag of their consumer groups
+  (`Malachi.Consumer.Lag`), `:unknown` while this node has yet to recover it. A range that is not in it is not led
+  here.
+
+  An older sample does not answer: the groups go on committing, so against an end that stopped moving they
+  would look caught up. A node that has no fresh one exits, which the fan-out counts as one that did not answer.
+  """
+  @spec range_ends([Metadata.topic_name()]) :: %{Metadata.range_id() => non_neg_integer() | :unknown}
+  def range_ends(topics) do
+    topics = MapSet.new(topics)
+
+    case Samples.range_ends() do
+      {:ok, %{value: ends, stale: false}} -> Map.filter(ends, fn {{topic, _seq}, _end} -> topic in topics end)
+      :none -> %{}
+      _stale_or_unavailable -> exit(:range_ends_unavailable)
+    end
+  end
+
+  @doc """
+  The timestamp of the record at or after each of `positions` in `topic`, read here within `timeout_ms`
+  (`Malachi.Consumer.FirstUnread.times/3`). One that was not read is left out. Nothing else of a record is in it.
+  """
+  @spec first_unread_times(Metadata.topic_name(), [FirstUnread.position()], pos_integer()) ::
+          %{FirstUnread.position() => integer()}
+  def first_unread_times(topic, positions, timeout_ms), do: FirstUnread.times(topic, positions, timeout_ms)
+
+  @doc """
   The active sessions of this node, which keeps its own (`Malachi.Auth.SessionManager`), each named by
   `Malachi.Console.Access.session_digest/1`, the identifier the API rate limit and its audit events use,
   and never by any part of its token. A read of an ETS table: no process is called.
@@ -219,8 +356,31 @@ defmodule Malachi.Console.Reads do
   def sessions do
     node = Atom.to_string(node())
 
-    for session <- SessionManager.list_sessions_identified(&Access.session_digest/1),
-        do: Map.put(session, :node, node)
+    for session <- SessionManager.list_sessions(), do: Map.put(session, :node, node)
+  end
+
+  @doc """
+  The session of this node named `digest`, for `Malachi.Sessions`: whose it is, when it was created and how many
+  wire connections it holds, or `nil`. A scan of an ETS table that digests each active session: rare, an operator's
+  own action asks for it.
+  """
+  @spec session(String.t()) ::
+          %{username: String.t(), created_at: integer(), connections: non_neg_integer()} | nil
+  def session(digest) do
+    with %{} = identity <- SessionManager.find_identified(&Access.session_digest/1, digest),
+         do: Map.put(identity, :connections, length(ConnectionRegistry.sessions_of({:session, digest})))
+  end
+
+  @doc "The sessions `username` has on this node, by digest, and how many wire connections they hold."
+  @spec user_sessions(String.t()) :: %{
+          sessions: [%{session: String.t(), created_at: integer()}],
+          connections: non_neg_integer()
+        }
+  def user_sessions(username) do
+    %{
+      sessions: SessionManager.user_sessions(&Access.session_digest/1, username),
+      connections: length(ConnectionRegistry.sessions_of({:user, username}))
+    }
   end
 
   # The series `metrics_history/2` serves, by the name a client asks for, each a path into a sample of
@@ -273,5 +433,47 @@ defmodule Malachi.Console.Reads do
           {name, Enum.map(samples, &get_in(&1.system, path))}
         end
     }
+  end
+
+  # How many outcomes one request's read returns; a revoke of a user's sessions writes one per node.
+  @max_linked_outcomes 100
+
+  @doc """
+  One page of this node's console mutation requests, newest first, as `Malachi.Console.AuditView` rows, for
+  `GET /api/v1/audit`. `query` is built by the node that asked, never by a client: `after` (where this node
+  resumes, as `Malachi.AuditLog.mutation_page/4` takes it), `limit`, `scan_cap` and `filter`. Answers the rows
+  and the frontier the walk stopped at, which is `:end` when nothing older is left.
+
+  It runs at low process priority, as a plan does, and a node whose audit log is not running (restarting)
+  answers no rows and `:end`, rather than not answering.
+  """
+  @spec audit(%{after: term(), limit: pos_integer(), scan_cap: pos_integer(), filter: map()}) ::
+          %{rows: [AuditView.row()], frontier: AuditLog.frontier()}
+  def audit(%{after: after_key, limit: limit, scan_cap: scan_cap, filter: filter}) do
+    LowPriority.run(fn ->
+      {entries, frontier} = AuditLog.mutation_page(after_key, limit, filter, scan_cap)
+      %{rows: Enum.map(entries, &row/1), frontier: frontier}
+    end)
+  end
+
+  # A dry run has no outcomes, and neither has a request refused before its apply; the rest read theirs.
+  defp row(%{event_type: :mutation_requested, status: :success} = entry) do
+    {outcomes, _truncated} = AuditLog.outcomes(entry.event_id, @max_linked_outcomes)
+    AuditView.summarize(entry, outcomes)
+  end
+
+  defp row(entry), do: AuditView.summarize(entry, [])
+
+  @doc """
+  What this node holds of the console request `audit_id`: its entry, `nil` when another node holds it, and up
+  to #{@max_linked_outcomes} of the outcome entries linked to it written here, with `truncated` past that.
+  `audit_id` is checked by the node that asked. At low process priority, as `audit/1`.
+  """
+  @spec audit_linked(String.t()) :: %{request: map() | nil, outcomes: [map()], truncated: boolean()}
+  def audit_linked(audit_id) when is_binary(audit_id) do
+    LowPriority.run(fn ->
+      {request, outcomes, truncated} = AuditLog.linked(audit_id, @max_linked_outcomes)
+      %{request: request, outcomes: outcomes, truncated: truncated}
+    end)
   end
 end

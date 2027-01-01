@@ -2,8 +2,47 @@ defmodule Malachi.ConfigTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Config
+  alias Malachi.Test.SecretCases
 
   doctest Malachi.Config
+
+  describe "a secret from a variable or from a file" do
+    @describetag :tmp_dir
+
+    for %{name: name} <- SecretCases.all() do
+      test "#{name}", %{tmp_dir: dir} do
+        secret_case = SecretCases.named(unquote(name))
+        env = Map.new(SecretCases.env(secret_case, "MALACHI_ADMIN_PASS", dir))
+
+        case {secret_case.expect, Config.fetch_secret("MALACHI_ADMIN_PASS", &env[&1])} do
+          {{:ok, secret}, got} ->
+            assert got == {:ok, secret}
+            assert Config.secret!("MALACHI_ADMIN_PASS", &env[&1]) == secret
+
+          {{:error, part}, {:error, message}} ->
+            assert message =~ part
+            assert message =~ "MALACHI_ADMIN_PASS_FILE"
+            refute message =~ "c0ffee"
+            assert_raise RuntimeError, message, fn -> Config.secret!("MALACHI_ADMIN_PASS", &env[&1]) end
+        end
+      end
+    end
+
+    test "a blank variable alone is returned as it is, for its reader to judge" do
+      assert Config.fetch_secret("MALACHI_ADMIN_PASS", &%{"MALACHI_ADMIN_PASS" => ""}[&1]) == {:ok, ""}
+    end
+
+    test "only the line breaks at the end are taken off: the rest of a secret is its own" do
+      read = fn "/s" -> {:ok, " two\nlines \n"} end
+      assert Config.fetch_secret("X", &%{"X_FILE" => "/s"}[&1], read) == {:ok, " two\nlines "}
+    end
+
+    test "a file this user may not read is an error that names the path" do
+      read = fn "/run/secrets/admin" -> {:error, :eacces} end
+      assert {:error, message} = Config.fetch_secret("X", &%{"X_FILE" => "/run/secrets/admin"}[&1], read)
+      assert message == "the file X_FILE names (/run/secrets/admin) cannot be read: permission denied"
+    end
+  end
 
   describe "data_dir/3" do
     test "returns an absolute path unchanged in production" do
@@ -121,6 +160,13 @@ defmodule Malachi.ConfigTest do
 
       assert message.message =~ "MALACHI_RETENTION_MAX_AGE_MS"
       assert message.message =~ "7_776_000_000"
+    end
+  end
+
+  describe "addresses/2" do
+    test "blank items are skipped, and anything that is not an address stops the node" do
+      assert Config.addresses("MALACHI_X", " , 10.0.0.7,") == [{10, 0, 0, 7}]
+      assert_raise RuntimeError, ~r/MALACHI_X.*10\.0\.0\.0\/8/, fn -> Config.addresses("MALACHI_X", "10.0.0.0/8") end
     end
   end
 

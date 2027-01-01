@@ -3,8 +3,8 @@
   "@id": "https://github.com/HectorIFC/malachi/blob/main/.vex/malachi.openvex.json",
   "author": "HectorIFC",
   "role": "Project maintainer",
-  "timestamp": "2026-12-18T00:00:00Z",
-  "version": 5,
+  "timestamp": "2026-12-31T00:00:00Z",
+  "version": 6,
   "statements": [
     {
       "vulnerability": {
@@ -37,7 +37,7 @@
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
-      "impact_statement": "The linux/arm64 image still ships busybox 1.38.0-r9, because Alpine has published no newer aarch64 package. The image invokes busybox wget in exactly one place, the Docker HEALTHCHECK, with a fixed literal URL (http://127.0.0.1:4041/health) on the container's own loopback interface, so no attacker-controlled URL ever reaches wget."
+      "impact_statement": "The linux/arm64 image still ships busybox 1.38.0-r9, because Alpine has published no newer aarch64 package. The image invokes busybox wget in exactly one place, the Docker HEALTHCHECK, with two fixed literal URLs (http://127.0.0.1:4041/health, then https://127.0.0.1:4041/health) on the container's own loopback interface, so no attacker-controlled URL ever reaches wget."
     },
     {
       "vulnerability": {
@@ -54,7 +54,7 @@
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
-      "impact_statement": "The linux/arm64 image still ships busybox 1.38.0-r9, because Alpine has published no newer aarch64 package. The image invokes busybox wget in exactly one place, the Docker HEALTHCHECK, with a fixed literal URL (http://127.0.0.1:4041/health) on the container's own loopback interface, so wget never opens an FTP connection and never resumes a download."
+      "impact_statement": "The linux/arm64 image still ships busybox 1.38.0-r9, because Alpine has published no newer aarch64 package. The image invokes busybox wget in exactly one place, the Docker HEALTHCHECK, with two fixed literal URLs (http://127.0.0.1:4041/health, then https://127.0.0.1:4041/health) on the container's own loopback interface, so wget never opens an FTP connection and never resumes a download."
     }
   ]
 }

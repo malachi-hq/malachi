@@ -45,6 +45,60 @@ updates:
           - "minor"
           - "patch"
 
+  # The web console. What it bundles is in the image; the rest only builds and tests it.
+  - package-ecosystem: "npm"
+    directory: "/assets"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    # A version is taken once it has been public for a week, as the lock file was first written.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    assignees:
+      - "HectorIFC"
+    commit-message:
+      prefix: "chore(deps):"
+      prefix-development: "chore(dev-deps):"
+    groups:
+      console-runtime:
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+      console-tools:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # The terminal interface, whose binary is in the image and in the release.
+  - package-ecosystem: "cargo"
+    directory: "/tui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    # A version is taken once it has been public for a week, as the lock file was first written.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    assignees:
+      - "HectorIFC"
+    commit-message:
+      prefix: "chore(deps):"
+      prefix-development: "chore(dev-deps):"
+    groups:
+      tui:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -71,6 +125,7 @@ updates:
     directories:
       - "/"
       - "/benchmark"
+      - "/tui"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -81,21 +136,3 @@ updates:
       - "HectorIFC"
     commit-message:
       prefix: "chore(docker):"
-
-  # Not chore(deps): that scope publishes a release (scripts/release_lib.sh), and these files are not in the image.
-  # The OCI reference example's providers and lock files (deploy/terraform/oci-always-free). Each root has its own
-  # lock file, so both directories are listed. Provider and lock changes arrive as pull requests, never by hand.
-  - package-ecosystem: "terraform"
-    directories:
-      - "/deploy/terraform/oci-always-free/cluster"
-      - "/deploy/terraform/oci-always-free/orchestrator"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-    assignees:
-      - "HectorIFC"
-    commit-message:
-      prefix: "chore(terraform):"

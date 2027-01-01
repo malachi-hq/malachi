@@ -72,6 +72,16 @@ defmodule Malachi.Storage.SegmentStore do
               | {:error, term()}
 
   @doc """
+  Buffers frames that are already encoded (`Malachi.Log.FrameRun`), consecutive and in `format`, byte for
+  byte. Nothing is checked again: the caller built them or verified them. Same answers as `append/2`, plus
+  `{:error, {:wrong_format, held}}` for a segment of the other format and
+  `{:error, {:wrong_offset, expected, found}}` for frames that do not start at the segment's next offset.
+  """
+  @callback append_frames(handle(), Malachi.Log.Frames.format(), [Malachi.Log.FrameRun.framed(), ...]) ::
+              {:ok, handle(), first :: non_neg_integer(), last :: non_neg_integer()}
+              | {:error, term()}
+
+  @doc """
   Flushes buffered records and makes them durable. After this, appended records are committed and
   readable. An implementation may skip the sync when nothing is buffered, so callers must not use
   this as a barrier for writes made through anything but `append/2`.
@@ -84,6 +94,43 @@ defmodule Malachi.Storage.SegmentStore do
   """
   @callback read(handle(), offset :: non_neg_integer(), max_records :: pos_integer()) ::
               {:ok, [Record.t()]} | :eof | {:error, term()}
+
+  @doc """
+  Reads committed frames as they are stored, for another replica to append byte for byte: whole frames, the
+  first one starting at `offset` and none reaching past `to_offset`, about `max_bytes` of them and always at
+  least one. Every frame's checksum is verified and no batch is inflated, except the one `to_offset` falls
+  inside, which is cut to the records below it.
+
+  Answers `{:ok, run}` (`t:Malachi.Log.FrameRun.run/0`), `:eof` when nothing is committed in the range, or:
+
+    * `{:inside, last}` - `offset` falls inside a frame whose last record is at `last`
+    * `{:error, {:offset_gap, expected, found}}` - the next frame does not start where the one before ended
+    * `{:error, {:damaged, offset, reason}}` - the frame at `offset` cannot be read
+
+  Frames before a gap or damage are answered first, and the call that starts at it reports it. Any other
+  error is a storage failure.
+  """
+  @callback read_frames(
+              handle(),
+              offset :: non_neg_integer(),
+              to_offset :: non_neg_integer(),
+              max_bytes :: pos_integer()
+            ) :: {:ok, Malachi.Log.FrameRun.run()} | :eof | {:inside, non_neg_integer()} | {:error, term()}
+
+  @typedoc "How much one `c:read_batches/4` reads: about `max_bytes`, and no frame above `max_frame` bytes."
+  @type read_limits :: %{max_bytes: pos_integer(), max_frame: pos_integer()}
+
+  @doc """
+  Reads committed frames as they are stored, for a consumer: whole frames, the first one HOLDING `offset`, so it can
+  start below it, and the others while they end within `max_records` of `offset`. The first is answered whole however
+  many records it holds, and nothing is decoded: the reader takes from the run the records it asked for. Nor is any
+  CRC checked: the frames were followed by their headers, and the reader checks each one it uses.
+
+  Answers as `c:read_frames/4` does, without `{:inside, last}`, or `{:large_frame, bytes}` when a frame on the way
+  claims more than `max_frame`, which is then not read. The claim comes from a header nothing has verified.
+  """
+  @callback read_batches(handle(), offset :: non_neg_integer(), max_records :: pos_integer(), read_limits()) ::
+              {:ok, Malachi.Log.FrameRun.run()} | :eof | {:large_frame, pos_integer()} | {:error, term()}
 
   @doc "Flushes, fsyncs, and seals the segment (immutable). Subsequent `append/2` must fail."
   @callback seal(handle()) :: {:ok, handle()} | {:error, term()}
@@ -133,6 +180,12 @@ defmodule Malachi.Storage.SegmentStore do
   copies of a segment in the same format that hold the same records answer the same hash.
   """
   @callback logical_hash(handle()) :: non_neg_integer()
+
+  @doc """
+  What the committed records say about expiry (`t:Malachi.Log.Expiry.tally/0`): how many carry a stamp and the
+  latest one, or `:unknown` for a handle that did not count them, or whose file lost some.
+  """
+  @callback expiry(handle()) :: Malachi.Log.Expiry.tally()
 
   @doc "How many bytes of committed frames the segment's file holds: what retention counts against the disk."
   @callback stored_bytes(handle()) :: non_neg_integer()
@@ -185,6 +238,15 @@ defmodule Malachi.Storage.SegmentStore do
   @callback verify(directory :: Path.t(), segment_id :: term(), opts :: keyword()) ::
               {:ok, %{records: non_neg_integer(), bytes: non_neg_integer()}}
               | {:error, %{position: non_neg_integer(), reason: atom(), file: Path.t()} | :enoent}
+
+  @doc """
+  Reads a damaged segment through to its end, **read-only**, stepping over every damaged frame whose end can
+  be proven, and answers every offset the segment ever assigned: its readable frames, and the stretches of
+  offsets it lost, each exact or a ceiling. `:end_limit` is the base offset of the file that follows in the
+  same log, when there is one. See `Malachi.Storage.ElixirStore.measure/3`.
+  """
+  @callback measure(directory :: Path.t(), segment_id :: term(), opts :: keyword()) ::
+              {:ok, Malachi.Storage.ElixirStore.measurement()} | {:error, term()}
 
   @doc """
   Rewrites the segment's index from the segment itself, replacing whatever was there.

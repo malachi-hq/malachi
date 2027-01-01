@@ -107,7 +107,8 @@ class FakeBroker {
     // what an open is answered: 'ok', { refuse: reason }, 'silent', or 'moved' (answered, and told it moved
     // in the same write, as a seal right behind the open would)
     this.openPolicy = () => 'ok';
-    // what an append is answered: 'ack' (an append_ack passing it), 'silent', or { refuse: reason }
+    // what an append is answered: 'ack' (an append_ack passing it), 'silent', { refuse: reason }, or
+    // { delayMs } (its ack that many ms later)
     this.appendPolicy = () => 'ack';
     this.window = { appends: 64, bytes: 16777216 };
     this.extraBrokers = []; // further brokers the cluster state lists
@@ -336,8 +337,12 @@ class FakeBroker {
     const policy = this.appendPolicy({ stream: id, sequence, values });
     if (policy === 'silent') return;
     if (policy.refuse) return reply(wire.ERROR, str(policy.refuse));
-    s.expected = Math.max(s.expected, sequence + 1);
-    this.ack(id, s.expected);
+    const ack = () => {
+      s.expected = Math.max(s.expected, sequence + 1);
+      this.ack(id, s.expected);
+    };
+    if (policy.delayMs) return setTimeout(ack, policy.delayMs);
+    ack();
   }
 }
 
@@ -409,7 +414,7 @@ function readStart(r) {
 // first `skip` records ones the reader already had.
 function page(topic, range, values, offset, max, { skip = 0, next } = {}) {
   const taken = values.slice(offset, offset + max);
-  const entries = taken.map((value, i) => ({ position: [0, offset + i], tombstone: false, record: { key: null, value, timestamp: 1 } }));
+  const entries = taken.map((value) => ({ tombstone: false, record: { key: null, value, timestamp: 1 } }));
   const end = next || [0, offset + taken.length];
   return Buffer.concat([
     putToken(mint(topic, range, end)),
@@ -419,7 +424,9 @@ function page(topic, range, values, offset, max, { skip = 0, next } = {}) {
     u64(values.length - offset - taken.length),
     u64(0),
     u8(0),
-    wire.encodeBatch(entries, 'none', 'positioned'),
+    u16(0), // the source
+    u8(0), // batches as they are stored
+    ...(taken.length === 0 ? [u16(0)] : [u16(1), u64(offset), wire.encodeBatch(entries, 'none')]),
   ]);
 }
 
@@ -494,6 +501,8 @@ FakeBroker.prototype._fetchRange = function (payload, reply) {
   if (policy.refuse) return reply(wire.ERROR, str(policy.refuse));
   if (policy === 'drop') return reply.socket.destroy();
   if (policy === 'silent') return;
+  // a page that passed `expired` records whose TTL is over and holds none
+  if (policy.expired) return reply(wire.OK, page(topic, range, values, policy.expired, 0));
   // a page whose first `skip` records the reader already had, or naming another position next, as one read
   // from an ancestor's history names the range's own records
   const body = page(topic, range, values, Math.min(offsetOf(start, values), values.length), max, { skip: policy.skip, next: policy.next });

@@ -31,6 +31,7 @@ defmodule Malachi.Cluster.Placement do
   what keeps this layer pure and pins down the contract that membership will have to satisfy.
   """
 
+  alias Malachi.Cluster.Policy
   alias Malachi.Metadata
 
   @typedoc "The target replica count, clamped to the number of available brokers."
@@ -74,6 +75,93 @@ defmodule Malachi.Cluster.Placement do
   def place(segment_id, available_brokers, replication_factor, opts) do
     with {:ok, replica_set} <- replenish(segment_id, [], available_brokers, replication_factor, opts) do
       enforce_min_domains(replica_set, opts)
+    end
+  end
+
+  @doc """
+  `place/4`, then `lead_with/4` over the placed set under the same `opts`: a set led by a broker `leads?` accepts,
+  that covers every failure domain the placed one does, so `:min_domains` holds as `place/4` checked it.
+  """
+  @spec place_led(
+          Metadata.segment_id(),
+          [Metadata.broker()],
+          pos_integer(),
+          keyword(),
+          (Metadata.broker() -> boolean())
+        ) ::
+          {:ok, [Metadata.broker()]}
+          | {:error,
+             :no_brokers
+             | :invalid_replication_factor
+             | {:insufficient_domains, non_neg_integer(), pos_integer()}}
+  def place_led(segment_id, available_brokers, replication_factor, opts, leads?) do
+    with {:ok, placed} <- place(segment_id, available_brokers, replication_factor, opts) do
+      {:ok, lead_with(placed, available_brokers, leads?, opts)}
+    end
+  end
+
+  @doc """
+  `replica_set` with a broker `leads?` accepts at its head: the first such member moved there, the others kept in
+  their order. With no such member, the first broker of `available_brokers` (in their order: the one `place/4`
+  ranked first) that `leads?` accepts comes in at the head, and one member gives way: the last one in that
+  broker's failure domain under `opts`, else the last one whose domain another member also covers, else the last
+  one. So the set never covers fewer domains (`domains_covered/2`) than it did, and a `:min_domains` that
+  `place/4` met still holds. With none at all, the set is as it was.
+
+  The head of an active segment's set is its primary, the broker producers are routed to, so a broker that does
+  not take clients yet must not lead one (`Malachi.Cluster.ServingRole`).
+
+  ## Examples
+
+      iex> serving? = &(&1 not in [:joiner, :j1, :j2])
+      iex> Malachi.Cluster.Placement.lead_with([:joiner, :a, :b], [:joiner, :a, :b], serving?)
+      [:a, :joiner, :b]
+      iex> Malachi.Cluster.Placement.lead_with([:joiner], [:joiner, :a], serving?)
+      [:a]
+      iex> Malachi.Cluster.Placement.lead_with([:a, :b], [:a, :b], serving?)
+      [:a, :b]
+      iex> racks = %{j1: %{"rack" => "a"}, j2: %{"rack" => "b"}, s1: %{"rack" => "a"}}
+      iex> Malachi.Cluster.Placement.lead_with([:j1, :j2], [:j1, :j2, :s1], serving?, spread: {"rack", racks})
+      [:s1, :j2]
+  """
+  @spec lead_with([Metadata.broker()], [Metadata.broker()], (Metadata.broker() -> boolean()), keyword()) ::
+          [Metadata.broker()]
+  def lead_with(replica_set, available_brokers, leads?, opts \\ [])
+
+  def lead_with([], _available_brokers, _leads?, _opts), do: []
+
+  def lead_with([head | _] = replica_set, available_brokers, leads?, opts) do
+    cond do
+      leads?.(head) -> replica_set
+      leader = Enum.find(replica_set, leads?) -> [leader | List.delete(replica_set, leader)]
+      true -> lead_from_outside(replica_set, available_brokers, leads?, opts)
+    end
+  end
+
+  defp lead_from_outside(replica_set, available_brokers, leads?, opts) do
+    case Enum.find(available_brokers, &(leads?.(&1) and &1 not in replica_set)) do
+      nil -> replica_set
+      leader -> [leader | give_way(replica_set, leader, opts)]
+    end
+  end
+
+  # `replica_set` without the member that gives way to `leader` (see `lead_with/4`). With no :spread each broker
+  # is its own domain, so that is the last member.
+  defp give_way(replica_set, leader, opts) do
+    domain = &domain_in(&1, opts)
+    backwards = Enum.reverse(replica_set)
+    shared? = fn member -> Enum.count(replica_set, &(domain.(&1) == domain.(member))) > 1 end
+
+    member =
+      Enum.find(backwards, &(domain.(&1) == domain.(leader))) || Enum.find(backwards, shared?) || hd(backwards)
+
+    List.delete(replica_set, member)
+  end
+
+  defp domain_in(broker, opts) do
+    case Keyword.get(opts, :spread) do
+      {attribute_key, attributes} -> domain_of(broker, attribute_key, attributes)
+      nil -> broker
     end
   end
 
@@ -143,6 +231,35 @@ defmodule Malachi.Cluster.Placement do
   def spread_opts(key, attributes), do: [spread: {key, attributes}]
 
   @doc """
+  The options `place/4` opens a segment of a topic with: the attribute its storage policy (`nil` when it has none)
+  spreads over, and the failure domains `settings` ask for.
+
+  ## Examples
+
+      iex> settings = %{spread_by: "rack", broker_attributes: %{}, min_domains: 2, placement_policy: :hard}
+      iex> Malachi.Cluster.Placement.segment_opts(nil, settings)
+      [spread: {"rack", %{}}, min_domains: 2, policy: :hard]
+      iex> Malachi.Cluster.Placement.segment_opts(%{spread_by: nil}, %{settings | min_domains: nil})
+      []
+
+  """
+  @spec segment_opts(Policy.t() | nil, %{
+          :spread_by => String.t() | nil,
+          :broker_attributes => %{Metadata.broker() => map()},
+          :min_domains => pos_integer() | nil,
+          :placement_policy => :soft | :hard,
+          optional(atom()) => term()
+        }) :: keyword()
+  def segment_opts(topic_policy, settings) do
+    spread = topic_policy |> Policy.spread_key(settings.spread_by) |> spread_opts(settings.broker_attributes)
+
+    case settings.min_domains do
+      nil -> spread
+      min -> spread ++ [min_domains: min, policy: settings.placement_policy]
+    end
+  end
+
+  @doc """
   Places a **whole set** of `items` across `available_brokers` with **best-effort load balancing** (A2:
   global balancing). Each item still ranks brokers by rendezvous hashing, but a broker at capacity is
   skipped in favour of the next-ranked one, so load spreads instead of piling on the highest-ranked few.
@@ -193,12 +310,22 @@ defmodule Malachi.Cluster.Placement do
   @spec under_replicated(Metadata.t(), [Metadata.broker()], pos_integer()) ::
           [Metadata.segment_id()]
   def under_replicated(%Metadata{} = metadata, available_brokers, replication_factor) do
+    metadata |> under_replicated_live(available_brokers, replication_factor) |> Enum.map(&elem(&1, 0))
+  end
+
+  @doc """
+  `under_replicated/3` with the live replica count of each segment, `[{segment_id, live}]` sorted by id: what a
+  heal pass orders by (the fewest live copies first), counted once.
+  """
+  @spec under_replicated_live(Metadata.t(), [Metadata.broker()], pos_integer()) ::
+          [{Metadata.segment_id(), non_neg_integer()}]
+  def under_replicated_live(%Metadata{} = metadata, available_brokers, replication_factor) do
     live = MapSet.new(available_brokers)
     target = min(replication_factor, MapSet.size(live))
 
     metadata.segments
-    |> Enum.filter(fn {_id, segment} -> live_count(segment, live) < target end)
-    |> Enum.map(fn {id, _segment} -> id end)
+    |> Enum.map(fn {id, segment} -> {id, live_count(segment, live)} end)
+    |> Enum.filter(fn {_id, count} -> count < target end)
     |> Enum.sort()
   end
 
@@ -223,21 +350,19 @@ defmodule Malachi.Cluster.Placement do
   end
 
   @doc """
-  The ids of segments whose replica set spans **fewer than `min_domains`** distinct values of
-  `attribute_key` (per `attributes`): i.e. segments whose placement does not meet the failure-domain
+  The ids of segments whose replica set covers **fewer than `min_domains`** failure domains
+  (`domains_covered/2`, under the placement options `opts_of` answers for the segment's id): i.e. segments whose placement does not meet the failure-domain
   diversity target and so are not HA to that degree. Independent of liveness (it audits the placed set,
   not whether replicas are up); `under_replicated/3` covers lost replicas. Returns a sorted list, for
   alerting/observability (`heal/3` re-replicates for durability but stays best-effort about domains, so a
   cluster that lost a whole domain can converge to a diversity violation this surfaces). Empty when every
   segment meets the target.
   """
-  @spec domain_violations(Metadata.t(), term(), %{Metadata.broker() => map()}, pos_integer()) ::
+  @spec domain_violations(Metadata.t(), pos_integer(), (Metadata.segment_id() -> keyword())) ::
           [Metadata.segment_id()]
-  def domain_violations(%Metadata{} = metadata, attribute_key, attributes, min_domains) do
+  def domain_violations(%Metadata{} = metadata, min_domains, opts_of) do
     metadata.segments
-    |> Enum.filter(fn {_id, segment} ->
-      distinct_domains(segment.replica_set, attribute_key, attributes) < min_domains
-    end)
+    |> Enum.filter(fn {id, segment} -> domains_covered(segment.replica_set, opts_of.(id)) < min_domains end)
     |> Enum.map(fn {id, _segment} -> id end)
     |> Enum.sort()
   end

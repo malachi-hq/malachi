@@ -18,12 +18,11 @@ services:
     #
     # Every host port in this file comes from the environment, with today's value as the default, so two
     # stacks (two worktrees, each with its own COMPOSE_PROJECT_NAME) can run side by side. The variable is
-    # the port on the HOST only: inside the container the broker still listens on 4040, 4041 and 4042. There
+    # the port on the HOST only: inside the container the broker still listens on 4040 and 4041. There
     # are no fixed container names either; compose names containers after the project.
     ports:
       - "127.0.0.1:${MALACHI_TCP_PORT:-4040}:4040"
       - "127.0.0.1:${MALACHI_DASHBOARD_PORT:-4041}:4041"
-      - "127.0.0.1:${MALACHI_CONSOLE_PORT:-4042}:4042"
     environment:
       - MALACHI_TCP_PORT=4040
       # Where a client on this machine reaches the node: the loopback port published above. A node with
@@ -31,7 +30,6 @@ services:
       - MALACHI_ADVERTISED_HOST=127.0.0.1
       - MALACHI_ADVERTISED_PORT=${MALACHI_TCP_PORT:-4040}
       - MALACHI_DASHBOARD_PORT=4041
-      - MALACHI_CONSOLE_PORT=4042
       - MALACHI_LOCALE=en_US
       # These defaults used to be admin123 / producer123 / consumer123 / app123, every one of which is
       # on the list Malachi.Auth.ConfigValidator refuses to boot with (the image runs the prod release,
@@ -70,6 +68,9 @@ services:
       - MALACHI_SERVICE_NAME=malachi
     security_opt:
       - no-new-privileges:true
+    # The node runs as a user of its own and binds ports above 1024, so it needs no Linux capability.
+    cap_drop:
+      - ALL
     # The root filesystem stays read-only; the named volume below is the single writable persistent path,
     # which a durable broker requires. /tmp and the log dir are writable tmpfs and do not survive a restart.
     read_only: true
@@ -131,22 +132,14 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
-  # Fetches a dashboard token and keeps the file Prometheus authenticates with fresh. /metrics needs an
-  # authenticated user and a session expires after an hour, so the alternative to this sidecar was a
-  # scrape config that quietly stops working after one. See deploy/prometheus/refresh-token.sh.
-  # Everything shared with the cluster stack lives in the extended file, including the two comments
-  # explaining why this runs as root and why it shares Prometheus's network namespace.
+  # Writes the scrape token Prometheus reads, once, when deploy/prometheus/create-token.sh runs it. It is
+  # not started with the stack; the extended file says why it runs as root.
   metrics-token:
     extends:
       file: deploy/prometheus/metrics-token.yml
       service: metrics-token
-    environment:
-      - MALACHI_TARGETS=malachi=http://malachi:4041
     volumes:
       - malachi-metrics-token:/token
-    depends_on:
-      malachi:
-        condition: service_healthy
 
   prometheus:
     image: prom/prometheus:v2.54.1
@@ -159,7 +152,7 @@ services:
       - --storage.tsdb.path=/prometheus
     volumes:
       - ./deploy/prometheus/single-node.yml:/etc/prometheus/prometheus.yml:ro
-      # Read-only: this container consumes the token, the sidecar above is the only writer.
+      # Read-only: this container consumes the token, metrics-token above is the only writer.
       - malachi-metrics-token:/etc/prometheus/token:ro
       - malachi-prometheus:/prometheus
     depends_on:
@@ -171,7 +164,7 @@ services:
 volumes:
   # Persists the broker's log segments and ra state (credentials, ACLs, lockouts) across restarts.
   malachi-data:
-  # The scrape token, written by the sidecar and read by Prometheus. A volume rather than a bind mount
+  # The scrape token, written by create-token.sh and read by Prometheus. A volume rather than a bind mount
   # so it never lands in the working tree, where a credential has no business being.
   malachi-metrics-token:
   malachi-prometheus:

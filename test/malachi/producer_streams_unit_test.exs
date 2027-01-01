@@ -6,6 +6,7 @@ defmodule Malachi.ProducerStreamsUnitTest do
 
   alias Malachi.Log.Record
   alias Malachi.ProducerStreams
+  alias Malachi.Retention.BacklogQuota
   alias Malachi.Wire
   alias Malachi.Wire.Batch
 
@@ -116,6 +117,74 @@ defmodule Malachi.ProducerStreamsUnitTest do
     # answered, so the stream is gone
     refute ProducerStreams.busy?(streams)
     assert ProducerStreams.topic(streams, ctx.id) == nil
+  end
+
+  describe "a topic over its backlog quota" do
+    # The table is the application's worker's, so the verdict is written from inside it.
+    defp over_quota(topic, over?) do
+      :sys.replace_state(BacklogQuota, fn state ->
+        until = System.monotonic_time(:millisecond) + 60_000
+        if over?, do: :ets.insert(state.table, {topic, until}), else: :ets.delete(state.table, topic)
+        state
+      end)
+    end
+
+    setup ctx do
+      topic = "over_#{System.unique_integer([:positive])}"
+      granted = %{appends: 2, bytes: 1_000_000}
+
+      opened = %{
+        id: 1,
+        corr: 7,
+        broker: ctx.broker,
+        broker_pid: ctx.broker,
+        topic: topic,
+        range_id: {topic, 0},
+        token: make_ref(),
+        granted: granted
+      }
+
+      on_exit(fn -> over_quota(topic, false) end)
+      %{streams: ProducerStreams.open(ProducerStreams.new(), opened), topic: topic}
+    end
+
+    test "answers each append of a pipelined burst backlog_full, though the window is full by then", ctx do
+      {streams, []} = append(ctx.streams, 1, 0)
+      {streams, []} = append(streams, 1, 1)
+      over_quota(ctx.topic, true)
+
+      # two in flight fill the window of two: without the quota's own answer these would be window_exceeded
+      {streams, [{:append_ack, two}]} = append(streams, 1, 2)
+      {streams, [{:append_ack, three}]} = append(streams, 1, 3)
+      # the window is left alone while anything is in flight
+      assert %{acked_sequence: 0, errors: [], window_appends: 2} = two
+      assert %{acked_sequence: 0, errors: [], window_appends: 2} = three
+
+      :ok = HeldBroker.release(ctx.broker, ["0", "1"], {:ok, %{}})
+      {streams, acks} = pushes(streams, 2)
+      errors = Enum.flat_map(acks, fn {:append_ack, ack} -> ack.errors end)
+      assert errors == [%{sequence: 2, reason: "backlog_full"}, %{sequence: 3, reason: "backlog_full"}]
+
+      over_quota(ctx.topic, false)
+      assert {_streams, []} = append(streams, 1, 4)
+    end
+
+    test "leaves an idle stream open with a window of one append, and charges and decodes nothing", ctx do
+      over_quota(ctx.topic, true)
+      charge = fn _records, _bytes -> flunk("a refused append was charged") end
+
+      {streams, [frame]} = ProducerStreams.append(ctx.streams, 1, 0, "not a batch", 1_000_000, charge)
+      assert {:append_ack, %{acked_sequence: 1, window_appends: 1, errors: [error]}} = push(frame)
+      assert error == %{sequence: 0, reason: "backlog_full"}
+      assert ProducerStreams.room?(streams)
+      refute ProducerStreams.busy?(streams)
+
+      over_quota(ctx.topic, false)
+      assert {streams, []} = append(streams, 1, 1)
+      :ok = HeldBroker.release(ctx.broker, ["1"], {:ok, %{}})
+      # the first append taken gives the window back
+      assert {_streams, [{:append_ack, %{acked_sequence: 2, window_appends: 2}}]} = pushes(streams, 1)
+    end
   end
 
   test "a gap stops the stream, and the appends before it are still answered", ctx do

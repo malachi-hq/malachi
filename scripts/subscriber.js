@@ -59,7 +59,8 @@ async function run(topic, { group, member, window, max }) {
           const key = rec.key === null ? colors.gray('(no key)') : rec.key;
           console.log(colors.green(`[${++total}]`) + ` key=${key}  ${rec.value.toString('utf8')}`);
         }
-        if (groupMember && event.records.length > 0) {
+        // a push with no records moved the position past data that is not delivered: that is progress to commit too
+        if (groupMember) {
           const [, range] = readLanes.splitKey(event.key);
           groupMember.commit([{ range, position: event.next }]).catch(() => {});
         }

@@ -39,16 +39,19 @@ defmodule Malachi.Cluster.RingServer do
   @doc """
   Starts the ring's Raft cluster named `cluster_name` across `nodes`, returning a `server_id`
   addressing a real member. Resume-first, so a node that already hosted this cluster comes back with
-  its history rather than as an empty member.
+  its history rather than as an empty member; a node with peers that never ran it asks them first, and it is
+  formed only when none registers it, by one of them (`Malachi.Cluster.RaCluster.start/5` with `:probe`, which
+  takes `opts`).
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(RingMachine, cluster_name, nodes)
+  @spec start(cluster_name(), [node()], keyword()) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(cluster_name, nodes \\ [node()], opts \\ []) do
+    RaCluster.start(RingMachine, cluster_name, nodes, :probe, opts)
   end
 
   @doc """
-  Keeps this node joined to the ring cluster, so a staggered boot converges to a fully-replicated
-  ring. Idempotent and best-effort; meant to be called periodically until the node has joined.
+  Keeps this node in the ring cluster and the cluster at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`). Idempotent and best-effort; meant to be called periodically.
   """
   @spec reconcile(cluster_name(), [node()]) :: :ok
   def reconcile(cluster_name, nodes), do: RaCluster.reconcile(RingMachine, cluster_name, nodes)

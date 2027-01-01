@@ -115,6 +115,18 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
     assert ops.storage_failure_other == before.storage_failure_other + 1
   end
 
+  test "a seal that declared offsets lost counts the segment and its offsets, exact and ceiling apart" do
+    before = Metrics.get_system_metrics().operations
+
+    Telemetry.sealed_with_loss({{"events", 0}, 0}, 3, 0)
+    Telemetry.sealed_with_loss({{"events", 1}, 0}, 1, 500)
+
+    ops = Metrics.get_system_metrics().operations
+    assert ops.segments_sealed_with_loss == before.segments_sealed_with_loss + 2
+    assert ops.offsets_lost_exact == before.offsets_lost_exact + 4
+    assert ops.offsets_lost_upper == before.offsets_lost_upper + 500
+  end
+
   test "an orphaned fence and its reconciliation are counted as a pair" do
     # A fence whose control-plane seal failed closes a range to writes until something reconciles it.
     # The detection alone says a split hit an `ra` error, which is survivable; it is detections that
@@ -330,10 +342,10 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       topic = unique_topic()
       before = Metrics.retention_snapshot().failures
 
-      Telemetry.retention_expire(topic, "s0", 100, :ok)
-      Telemetry.retention_expire(topic, "s1", 50, :ok)
-      Telemetry.retention_expire(topic, "s2", 999, :migrating)
-      Telemetry.retention_expire(topic, "s3", 999, :no_such_segment)
+      Telemetry.retention_expire(topic, "s0", 100, :ok, :retention)
+      Telemetry.retention_expire(topic, "s1", 50, :ok, :retention)
+      Telemetry.retention_expire(topic, "s2", 999, :migrating, :retention)
+      Telemetry.retention_expire(topic, "s3", 999, :no_such_segment, :retention)
 
       snapshot = Metrics.retention_snapshot()
       assert Enum.filter(snapshot.expired, &(&1.topic == topic)) == [%{topic: topic, segments: 2, bytes: 150}]
@@ -341,9 +353,27 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert snapshot.failures.other == before.other
     end
 
+    test "a segment gone for its messages' TTL counts apart, and so do the offsets a page left out" do
+      topic = unique_topic()
+      of = fn rows -> Enum.filter(rows, &(&1.topic == topic)) end
+
+      Telemetry.retention_expire(topic, "s0", 100, :ok, :ttl)
+      Telemetry.retention_expire(topic, "s1", 50, :ok, :ttl)
+      Telemetry.retention_expire(topic, "s2", 50, :no_such_segment, :ttl)
+      before = Metrics.retention_snapshot().failures.last_segment
+      Telemetry.retention_expire(topic, "s3", 50, :last_segment, :ttl)
+      for offsets <- [3, 0, 4], do: Telemetry.ttl_filtered(topic, offsets)
+
+      snapshot = Metrics.retention_snapshot()
+      assert of.(snapshot.expired) == []
+      assert of.(snapshot.ttl_reclaimed) == [%{topic: topic, segments: 2, bytes: 150}]
+      assert of.(snapshot.ttl_filtered) == [%{topic: topic, offsets: 7}]
+      assert snapshot.failures.last_segment == before + 1
+    end
+
     test "a refusal for a legal hold counts under its own reply" do
       before = Metrics.retention_snapshot().failures
-      Telemetry.retention_expire(unique_topic(), "s0", 10, :legal_hold)
+      Telemetry.retention_expire(unique_topic(), "s0", 10, :legal_hold, :retention)
       assert Metrics.retention_snapshot().failures.legal_hold == before.legal_hold + 1
     end
 
@@ -417,6 +447,143 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
                ])
     end
 
+    test "a listed group's lag replaces the previous report, and groups past the cap are folded" do
+      topic = unique_topic()
+      rows = fn -> Enum.filter(Metrics.retention_snapshot().group_lags, &(&1.topic == topic)) end
+      lag = fn bytes, headroom -> %{unread_bytes: bytes, headroom_ms: headroom, near_expiry: false} end
+
+      original = Application.get_env(:malachi, :retention_metrics_max_groups)
+      on_exit(fn -> restore_env(:retention_metrics_max_groups, original) end)
+      Application.put_env(:malachi, :retention_metrics_max_groups, Metrics.retention_group_count() + 1)
+
+      Telemetry.retention_group_lag(%{
+        {"a", topic} => lag.(10, 500),
+        {"b", topic} => lag.(20, nil),
+        {"c", topic} => lag.(30, 900),
+        {"d", topic} => lag.(40, 700)
+      })
+
+      assert Enum.sort_by(rows.(), & &1.unread_bytes) == [
+               %{topic: topic, reader: :group, group: "a", unread_bytes: 10, headroom_ms: 500},
+               %{topic: topic, reader: :other, group: "", unread_bytes: 90, headroom_ms: 700}
+             ]
+
+      Telemetry.retention_group_lag(%{{"a", topic} => lag.(0, nil)})
+      assert rows.() == [%{topic: topic, reader: :group, group: "a", unread_bytes: 0, headroom_ms: nil}]
+
+      Telemetry.retention_group_lag(%{})
+      assert rows.() == []
+    end
+
+    test "the blocked ranges of every healer add up, and one with nothing to say leaves the count" do
+      forget_stopped_reporters()
+      before = Metrics.blocked_ranges() || 0
+      report = in_process(&Telemetry.blocked_ranges/1)
+      other = in_process(&Telemetry.blocked_ranges/1)
+
+      report.([[:a, :b]])
+      other.([[]])
+      assert Metrics.blocked_ranges() == before + 2
+
+      report.([[:a, :b, :c]])
+      other.([[:d]])
+      assert Metrics.blocked_ranges() == before + 4
+
+      assert Enum.sort(Metrics.blocked_segments() -- [:other]) |> Enum.filter(&(&1 in [:a, :b, :c, :d])) == [
+               :a,
+               :b,
+               :c,
+               :d
+             ]
+
+      report.([nil])
+      assert Metrics.blocked_ranges() == before + 1
+    end
+
+    test "what each group is behind replaces the previous report, and the unmeasured ones are counted" do
+      topic = unique_topic()
+      report = in_process(&Telemetry.consumer_group_lag/2)
+      forget_stopped_reporters()
+      unmeasured = Metrics.group_lag_snapshot().unmeasured
+
+      report.([%{{"a", topic} => 60, {"b", topic} => 0}, [{"c", topic}]])
+
+      assert behind(topic) == [
+               %{topic: topic, reader: :group, group: "a", records: 60},
+               %{topic: topic, reader: :group, group: "b", records: 0}
+             ]
+
+      assert Metrics.group_lag_snapshot().unmeasured == unmeasured + 1
+
+      report.([%{{"c", topic} => 5}, []])
+      assert behind(topic) == [%{topic: topic, reader: :group, group: "c", records: 5}]
+      assert Metrics.group_lag_snapshot().unmeasured == unmeasured
+
+      report.([%{}, []])
+      assert behind(topic) == []
+    end
+
+    test "a group gives its place under the cap back when its reporter no longer names it, or stops" do
+      [topic, other] = [unique_topic(), unique_topic()]
+      original = Application.get_env(:malachi, :group_metrics_max_groups)
+      on_exit(fn -> restore_env(:group_metrics_max_groups, original) end)
+      forget_stopped_reporters()
+      Application.put_env(:malachi, :group_metrics_max_groups, :ets.info(:malachi_lag_groups, :size) + 1)
+      {first, stop} = in_stoppable_process(&Telemetry.consumer_group_lag/2)
+      second = in_process(&Telemetry.consumer_group_lag/2)
+      labels = fn topic -> topic |> behind() |> Enum.map(&{&1.reader, &1.group, &1.records}) |> Enum.sort() end
+
+      first.([%{{"a", topic} => 1, {"b", topic} => 2, {"c", topic} => 3}, []])
+      assert labels.(topic) == [{:group, "a", 1}, {:other, "", 5}]
+
+      # unmeasured for a pass, it keeps its place
+      first.([%{{"b", topic} => 2}, [{"a", topic}]])
+      assert labels.(topic) == [{:other, "", 2}]
+      first.([%{{"a", topic} => 1, {"b", topic} => 2}, []])
+      assert labels.(topic) == [{:group, "a", 1}, {:other, "", 2}]
+
+      # gone, it does not
+      first.([%{{"b", topic} => 2}, []])
+      assert labels.(topic) == [{:group, "b", 2}]
+      second.([%{{"d", other} => 4}, []])
+      assert labels.(other) == [{:other, "", 4}]
+
+      # the vnode changed hands on this node: the place goes with whoever reports the group now
+      second.([%{{"b", topic} => 2}, []])
+      first.([%{}, []])
+      assert labels.(topic) == [{:group, "b", 2}]
+
+      second.([%{}, []])
+      first.([%{{"b", topic} => 2}, []])
+      _ = :sys.get_state(Malachi.Metrics)
+      stop.()
+      _ = :sys.get_state(Malachi.Metrics)
+      assert labels.(topic) == []
+      second.([%{{"d", other} => 4}, []])
+      assert labels.(other) == [{:group, "d", 4}]
+    end
+
+    test "names that are not valid text are exported as text, added up where they come out the same" do
+      topic = unique_topic()
+      report = in_process(&Telemetry.consumer_group_lag/2)
+      report.([%{{<<"g", 0xFE>>, topic} => 1, {<<"g", 0xFF>>, topic} => 2, {"g", topic <> <<0xFF>>} => 4}, []])
+      assert behind(topic) == [%{topic: topic, reader: :group, group: "g\uFFFD", records: 3}]
+      assert [%{group: "g", records: 4}] = behind(topic <> "\uFFFD")
+    end
+
+    # What the reporters of an earlier test left goes when the metrics process hears that they stopped.
+    defp forget_stopped_reporters, do: :sys.get_state(Malachi.Metrics)
+
+    defp behind(topic), do: Enum.filter(Metrics.group_lag_snapshot().records, &(&1.topic == topic))
+
+    # Runs `emit` in a process of its own, as each lag reporter does, one call at a time.
+    defp in_stoppable_process(emit) do
+      agent = start_supervised!({Agent, fn -> nil end}, id: make_ref(), restart: :temporary)
+      {&Agent.get(agent, fn nil -> apply(emit, &1) end), fn -> Agent.stop(agent) end}
+    end
+
+    defp in_process(emit), do: emit |> in_stoppable_process() |> elem(0)
+
     test "a sweep lands in the duration histogram" do
       before = Metrics.retention_snapshot().sweeps.count
 
@@ -466,6 +633,59 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
     defp restore_env(key, value), do: Application.put_env(:malachi, key, value)
   end
 
+  describe "a process suspended on a full distribution buffer" do
+    setup do
+      previous = Application.get_env(:malachi, :log_nodes)
+      Application.put_env(:malachi, :log_nodes, [node(), :dist_busy@b, :dist_busy@c])
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:malachi, :log_nodes, previous),
+          else: Application.delete_env(:malachi, :log_nodes)
+      end)
+    end
+
+    defp busy_counts do
+      for %{peer: peer, sender: sender, count: count} <- Metrics.get_system_metrics().distribution.busy,
+          into: %{},
+          do: {{peer, sender}, count}
+    end
+
+    test "is counted by peer and sender, every series present from zero" do
+      before = busy_counts()
+
+      assert Enum.sort(Map.keys(before)) ==
+               Enum.sort(
+                 for peer <- [:dist_busy@b, :dist_busy@c, :other],
+                     sender <- [:replication, :membership, :broker, :other],
+                     do: {peer, sender}
+               )
+
+      Telemetry.dist_busy(:dist_busy@b, :replication, self())
+      Telemetry.dist_busy(:dist_busy@b, :replication, self())
+
+      assert busy_counts() == Map.update!(before, {:dist_busy@b, :replication}, &(&1 + 2))
+    end
+
+    test "for an unknown node, a lost connection or an unknown sender is counted as other" do
+      before = busy_counts()
+
+      Telemetry.dist_busy(:"rpc-1a2b@host", :broker, self())
+      Telemetry.dist_busy(nil, :broker, self())
+      Telemetry.dist_busy(:dist_busy@c, :some_future_server, self())
+
+      assert busy_counts() ==
+               before
+               |> Map.update!({:other, :broker}, &(&1 + 2))
+               |> Map.update!({:dist_busy@c, :other}, &(&1 + 1))
+    end
+
+    test "the limit in force is reported beside them" do
+      assert Metrics.get_system_metrics().distribution.buffer_busy_limit_bytes ==
+               :erlang.system_info(:dist_buf_busy_limit)
+    end
+  end
+
   describe "a message a long-lived server had no clause for" do
     setup do
       # Emitted from this process on purpose, so the suite's guard must not count it.
@@ -510,7 +730,7 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert reported == expected
       # One entry per server label plus `other`, times the three kinds. The count is asserted so a new
       # label has to be a deliberate change here rather than a silent widening of the exported series.
-      assert length(reported) == 39
+      assert length(reported) == 48
     end
   end
 end

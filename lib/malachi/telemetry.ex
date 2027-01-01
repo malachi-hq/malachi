@@ -39,6 +39,12 @@ defmodule Malachi.Telemetry do
       so `Malachi.Cluster.ReplicationServer` stopped using that copy and the heal pass will seal the
       segment on its other replicas. A failed WRITE, unlike `:integrity`, which is damage found by
       reading. Alert on any: a volume that fills or a device that fails shows up here first.
+    * `[:malachi, :storage, :sealed_with_loss]`. `%{count: 1, exact, ceiling}` / `%{segment}` - the heal pass
+      sealed a single-copy segment whose tail rotted, and the control plane recorded the offsets it declared
+      lost: `exact` counted exactly, `ceiling` as an upper bound past a stretch that could not be read. Records
+      on both sides stay readable, and a reader that crosses the stretch is moved past it (a `:lost` skip).
+      Counted from what the control plane recorded, re-read after the pass, so a seal whose re-read failed is
+      not counted. Alert on any: it is acknowledged data that can no longer be read.
     * `[:malachi, :cluster, :orphaned_fence]`. `%{count: 1}` / `%{segment, reason}` - a segment's store
       was fenced but the control-plane seal that had to follow it FAILED, so the segment is closed to
       writes while the metadata still calls it active and its range accepts nothing until a heal pass
@@ -68,6 +74,11 @@ defmodule Malachi.Telemetry do
       background verification pass finished, with how many segments it covered. Steady progress
       with `damaged: 0` is what a healthy node looks like; no events at all means the scrub is not
       running.
+    * `[:malachi, :cluster, :dist_busy]`. `%{count: 1}` / `%{peer, sender, pid}` - the VM suspended the process
+      `pid` because the distribution buffer of the node `peer` was full (`nil` when that connection was already
+      gone). `sender` is `:replication`, `:membership`, `:broker` or `:other`. A total that grows on one peer
+      means that peer reads slower than this node sends to it, under load or because it stopped reading. See
+      `Malachi.Cluster.DistBuffer`.
     * `[:malachi, :process, :unexpected_message]`. `%{count: 1}` / `%{server, kind, shape, pid}` - a
       long-lived server received a message it has no clause for and dropped it (`kind` is `:cast` or
       `:info`) or answered it `{:error, :unknown_call}` (`kind` is `:call`) instead of crashing. See
@@ -80,13 +91,19 @@ defmodule Malachi.Telemetry do
       origin, span, cause}` - a consumer was moved past data that is no longer served, once per distinct
       skip (a re-read before the commit is not counted again). `cause` is `:expired` for data that
       retention expired or an operator removed, and `:purged` for a stretch below the range's logical
-      start, set by an operator's purge (#198), whose records may still be on disk. `group` is `nil` for
+      start, set by an operator's purge (#198), whose records may still be on disk, and `:lost` for a
+      stretch a segment's seal declared lost to a damaged tail, or the rest of an ancestor's segment that no copy that
+      answered could read, and `:ttl` for messages retention removed after their TTL. `group` is `nil` for
       a fetch outside a group. `origin` is `:start` for a reader that had
       no position (a new group, or a child range after a split) and `:cursor` for one that resumed from
       a position, which is the reader that fell behind retention. `span` says how far `offsets` can be
       trusted: `:exact`, `:upper_bound` (the data was an ancestor's, of which this range would only have
       received its key slice) or `:unknown` (the ancestor's end was not recovered after a restart;
       `offsets` is then 0). See `Malachi.Broker.Skip`.
+
+    * `[:malachi, :ttl, :filtered]`. `%{offsets}` / `%{topic}` - a page read for a consumer left out that many
+      offsets whose messages were past their TTL and still stored. A stretch read again counts again, and one of an
+      ancestor segment passed unread counts whole, whatever share of it was the reader's.
 
     * `[:malachi, :purge, :done]`. `%{count: 1, ranges, offsets}` / `%{topic, kind, result, reason,
       request}` - a manual purge (`Malachi.Purge`, #198, #308) answered. `result` is `:applied` (a logical
@@ -95,11 +112,12 @@ defmodule Malachi.Telemetry do
       `request` whether a data subject request came with it; its id and reason are in the audit trail, not
       here. `topic` is recorded by its size when the name was refused.
 
-    * `[:malachi, :retention, :expire]`. `%{count: 1, bytes}` / `%{topic, segment, result}` - the
+    * `[:malachi, :retention, :expire]`. `%{count: 1, bytes}` / `%{topic, segment, result, cause}` - the
       retention sweep tried to expire one sealed segment of `topic` (`bytes` is its size). `result` is
       `Malachi.Cluster.Retention.reply_label/1` of what the control plane answered: `:ok` (expired),
-      `:no_such_segment` (already gone), `:migrating`, `:segment_active` or `:other`. Only `:ok` freed
-      the bytes. The segment is metadata for a handler, not a label of the exported metric.
+      `:no_such_segment` (already gone), `:migrating`, `:segment_active`, `:legal_hold`, `:last_segment` or
+      `:other`. Only `:ok` freed the bytes. `cause` is `:ttl` for a segment whose messages were all past their TTL
+      and `:retention` for any other rule. The segment is metadata for a handler, not a label of the exported metric.
     * `[:malachi, :retention, :sweep]`. `%{duration_us, expired, failed}` / `%{}` - one retention sweep
       ran on this node (only the leader sweeps), with how many segments it expired and how many deletes
       were refused. No events at all means no sweep is running.
@@ -119,10 +137,39 @@ defmodule Malachi.Telemetry do
       leads) emits it after every sweep it completes, and empty on a tick where it does not lead, so it
       replaces that coordinator's previous report rather than adding to it. A tick that skips its sweep
       (the policies or the metadata could not be read) emits nothing, and the last report stands.
+    * `[:malachi, :retention, :group_lag]`. `%{groups}` / `%{lags}` - how far behind each consumer group
+      that a topic's policy lists is, at the latest sweep: `lags` maps `{group, topic}` to its
+      `unread_bytes` (sealed segments only, a segment read in part counted in proportion), its
+      `headroom_ms` before the age rule removes the first of them (`nil` when nothing unread can expire by
+      age, 0 in a sweep where `max_pin_bytes` releases one) and whether it is `near_expiry`. A listed group the topic does not know is left out. Emitted and
+      replaced as `:held` is.
+    * `[:malachi, :retention, :pinned]`. `%{groups}` / `%{pinned}` - what each listed consumer group kept
+      from the latest sweep because it has not read it: `pinned` maps `{group, topic}` to the `segments`
+      and `bytes` the other rules would have expired, and whether a range of it is `near_cap` of
+      `max_pin_bytes`. A segment two groups keep counts for both. Emitted and replaced as `:held` is.
+    * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep deleted segments a
+      listed group has not read, because the pin reached its `cap`: `:age` (`max_pin_age_ms`) or `:bytes`
+      (`max_pin_bytes`). A segment counts when its delete is confirmed: not while it is refused, and
+      not when the answer was lost, even if the delete landed. Nothing is emitted for a topic whose caps
+      released nothing unread.
+    * `[:malachi, :backlog, :measured]`. `%{topics}` / `%{backlogs}` - a pass of this node's backlog quota
+      worker: `backlogs` maps every topic under a quota to the sealed `bytes` its slowest counted group has
+      not read, the `limit`, and that `group`. Each pass replaces the one before. Every node emits its own,
+      of the same topics, so they are not to be added up.
+    * `[:malachi, :consumer, :group_lag]`. `%{groups, unmeasured}` / `%{lags, unmeasured}` - how many records
+      every consumer group that committed is behind, the active segments included
+      (`Malachi.Consumer.LagReporter`): `lags` maps `{group, topic}` to the count, and `unmeasured` lists the
+      pairs that have none in this pass, because the node that leads a range they read did not say where it ends
+      or the metadata could not be read. Each reporter (one per vnode a node leads) emits it every pass, and empty
+      on a tick where it does not lead, so it replaces that reporter's previous one.
+    * `[:malachi, :heal, :blocked_ranges]`. `%{ranges}` / `%{segments}` - a heal pass found that many ranges refusing writes
+      because too few replicas of their active segment are left to seal it; `ranges` is `nil` when the healer has
+      nothing to say (it stopped leading, skipped its pass, or read no segment), and `segments` the ids of those
+      segments. Drives the blocked ranges gauge, and the listing names the segments.
+    * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
 
-  Reserved for later retention work, not emitted yet, so that the names are chosen once:
+  Reserved for later retention work, not emitted yet, so that the name is chosen once:
 
-    * `[:malachi, :retention, :pinned]` - segments a consumer group keeps from expiring.
     * `[:malachi, :storage, :roll]` with `reason: :size | :time` - why a segment was rolled.
 
   Emitting is a no-op fast path when nothing is attached, so these are safe on the hot path.
@@ -141,6 +188,13 @@ defmodule Malachi.Telemetry do
   def consume(topic, count) do
     :telemetry.execute([:malachi, :consume], %{count: count}, %{topic: topic})
   end
+
+  @doc "A page read on `topic` left out `offsets` offsets whose messages are past their TTL. Silent for none."
+  @spec ttl_filtered(String.t(), non_neg_integer()) :: :ok
+  def ttl_filtered(_topic, 0), do: :ok
+
+  def ttl_filtered(topic, offsets),
+    do: :telemetry.execute([:malachi, :ttl, :filtered], %{offsets: offsets}, %{topic: topic})
 
   @doc "A producer stream on `topic` that `event` happened to: `:opened`, `:closed` or `:moved`."
   @spec producer_stream(:opened | :closed | :moved, String.t()) :: :ok
@@ -194,6 +248,17 @@ defmodule Malachi.Telemetry do
   @spec storage_failure(term(), term()) :: :ok
   def storage_failure(segment_id, reason) do
     :telemetry.execute([:malachi, :storage, :failure], %{count: 1}, %{segment: segment_id, reason: reason})
+  end
+
+  @doc """
+  The control plane recorded the seal of `segment_id`, a single-copy segment whose tail rotted, declaring
+  offsets lost (`Malachi.Cluster.RottedTail`): `exact` of them counted exactly and `ceiling` as an upper bound.
+  """
+  @spec sealed_with_loss(term(), non_neg_integer(), non_neg_integer()) :: :ok
+  def sealed_with_loss(segment_id, exact, ceiling) do
+    :telemetry.execute([:malachi, :storage, :sealed_with_loss], %{count: 1, exact: exact, ceiling: ceiling}, %{
+      segment: segment_id
+    })
   end
 
   @doc """
@@ -286,14 +351,15 @@ defmodule Malachi.Telemetry do
 
   @doc """
   The retention sweep tried to expire `segment_id` of `topic`, `bytes` long, and the control plane's answer
-  was labeled `result`.
+  was labeled `result`. `cause` is why it went (`t:Malachi.Cluster.Retention.cause/0`).
   """
-  @spec retention_expire(String.t(), term(), non_neg_integer(), atom()) :: :ok
-  def retention_expire(topic, segment_id, bytes, result) do
+  @spec retention_expire(String.t(), term(), non_neg_integer(), atom(), atom()) :: :ok
+  def retention_expire(topic, segment_id, bytes, result, cause) do
     :telemetry.execute([:malachi, :retention, :expire], %{count: 1, bytes: bytes}, %{
       topic: topic,
       segment: segment_id,
-      result: result
+      result: result,
+      cause: cause
     })
   end
 
@@ -324,6 +390,72 @@ defmodule Malachi.Telemetry do
     :telemetry.execute([:malachi, :retention, :held], %{topics: map_size(held)}, %{held: held})
   end
 
+  @doc """
+  How far behind each listed consumer group is, by `{group, topic}` (`Malachi.Cluster.Retention.plan/5`); an
+  empty map when no policy lists one or this node did not sweep.
+  """
+  @spec retention_group_lag(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.lag()}) :: :ok
+  def retention_group_lag(lags) when is_map(lags) do
+    :telemetry.execute([:malachi, :retention, :group_lag], %{groups: map_size(lags)}, %{lags: lags})
+  end
+
+  @doc """
+  How many records every consumer group that committed is behind, by `{group, topic}`
+  (`Malachi.Consumer.Lag.of_views/2`), and the pairs that could not be measured; both empty when this node did
+  not measure.
+  """
+  @spec consumer_group_lag(
+          %{Malachi.Metadata.group_topic() => non_neg_integer()},
+          [Malachi.Metadata.group_topic()]
+        ) :: :ok
+  def consumer_group_lag(lags, unmeasured) when is_map(lags) and is_list(unmeasured) do
+    :telemetry.execute(
+      [:malachi, :consumer, :group_lag],
+      %{groups: map_size(lags), unmeasured: length(unmeasured)},
+      %{lags: lags, unmeasured: unmeasured}
+    )
+  end
+
+  @doc """
+  What each listed consumer group kept from the latest retention sweep, by `{group, topic}`
+  (`Malachi.Cluster.Retention.plan/5`); an empty map when none kept anything or this node did not sweep.
+  """
+  @spec retention_pinned(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.pin()}) :: :ok
+  def retention_pinned(pinned) when is_map(pinned) do
+    :telemetry.execute([:malachi, :retention, :pinned], %{groups: map_size(pinned)}, %{pinned: pinned})
+  end
+
+  @doc "A sweep released `segments` of `topic` that a listed group has not read, because the pin reached `cap`."
+  @spec retention_pin_override(String.t(), Malachi.Cluster.Retention.pin_cap(), pos_integer()) :: :ok
+  def retention_pin_override(topic, cap, segments) do
+    :telemetry.execute([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap})
+  end
+
+  @doc """
+  The backlog of every topic under a quota (`Malachi.Retention.BacklogQuota.run_now/1`), over it or not; an
+  empty map when no policy sets one.
+  """
+  @spec backlog(%{Malachi.Metadata.topic_name() => Malachi.Retention.BacklogQuota.backlog()}) :: :ok
+  def backlog(backlogs) when is_map(backlogs) do
+    :telemetry.execute([:malachi, :backlog, :measured], %{topics: map_size(backlogs)}, %{backlogs: backlogs})
+  end
+
+  @doc """
+  The active `segments` a heal pass found blocked for lack of replicas (`Malachi.Cluster.BlockedRange`), or `nil` when the
+  healer has nothing to say, which takes its row off the gauge.
+  """
+  @spec blocked_ranges([Malachi.Metadata.segment_id()] | nil) :: :ok
+  def blocked_ranges(nil), do: :telemetry.execute([:malachi, :heal, :blocked_ranges], %{ranges: nil}, %{segments: []})
+
+  def blocked_ranges(segments) when is_list(segments),
+    do: :telemetry.execute([:malachi, :heal, :blocked_ranges], %{ranges: length(segments)}, %{segments: segments})
+
+  @doc "An append to `topic` was refused because the topic is over its backlog quota."
+  @spec backlog_refused(String.t()) :: :ok
+  def backlog_refused(topic) do
+    :telemetry.execute([:malachi, :backlog, :refused], %{count: 1}, %{topic: topic})
+  end
+
   @doc "The orphan sweeper reclaimed `count` replica directories in one pass."
   @spec retention_orphan_removed(non_neg_integer()) :: :ok
   def retention_orphan_removed(count) do
@@ -351,6 +483,16 @@ defmodule Malachi.Telemetry do
       %{count: 1},
       %{server: server, kind: kind, shape: shape, pid: self()}
     )
+  end
+
+  @doc """
+  The VM suspended `pid`, the server labeled `sender`, because the distribution buffer of the node `peer` was full.
+  `peer` is `nil` when the connection was gone by the time the event was read. Emitted by
+  `Malachi.Cluster.StallMonitor`, not by the suspended process.
+  """
+  @spec dist_busy(node() | nil, atom(), pid()) :: :ok
+  def dist_busy(peer, sender, pid) do
+    :telemetry.execute([:malachi, :cluster, :dist_busy], %{count: 1}, %{peer: peer, sender: sender, pid: pid})
   end
 
   @doc """

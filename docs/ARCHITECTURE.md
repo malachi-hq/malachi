@@ -80,6 +80,10 @@ never mixed inside it (`Malachi.Log.Frames`):
   without computing the checksum again, and every scan checks that each batch starts where the previous one
   ended, which is what catches a flipped bit there.
 
+Which one a new segment gets is the cluster flag `batch_format` (see the
+[operations guide](guides/operations.md#the-batch-storage-format)), read once when the segment is registered. A change of
+the flag reaches a range when its next segment opens.
+
 The format travels with every write: the frontend that registers a segment records its format in the control
 plane, passes it to the primary, and the primary's push carries it to the followers, so every replica writes
 the frames the control plane named. A reader takes the format from the magic of a file's first frame.
@@ -106,8 +110,8 @@ from a replica that still verifies, moving itself out of the read path first whe
 copy that will not decode is a lost replica, so the same re-replication clock applies to it. The one
 rule the repair never breaks: the local copy is not deleted until a peer has confirmed a copy that is
 both intact and *complete* against what the control plane recorded at seal time, because a partially
-readable copy beats no copy, and beats a shorter one. A rebuilt copy is written back record by record, so
-it comes back without a seal marker, as any replica copy whose own log never rolled does. The repair then
+readable copy beats no copy, and beats a shorter one. A rebuilt copy is written back piece by piece (as
+records, or as the source's own frames, see [Records or frames](#records-or-frames)), so it comes back without a seal marker, as any replica copy whose own log never rolled does. The repair then
 seals it again at the length the control plane recorded, so the copy is fenced like the copies it was rebuilt
 from; if that seal cannot be made, the copy is latched as failed and healing replaces it. A failed catch-up or
 verify after the delete latches it the same way. If the latch itself does not answer in time, the copy is removed instead. If that removal does not answer
@@ -155,6 +159,13 @@ Metadata (topics, ranges, segments) lives in a **directory of sharded replicated
   (`Malachi.Cluster.DSRSM`, and `Malachi.Metadata.segment_routing_topic/1`, the one function that decides
   a segment's owner). A vnode's position on the ring is stable even as its Raft replicas join and leave,
   and a vnode can **split**, breaking its state into two Raft groups.
+- A topic's name is a label, not its identity. A topic created under the name of a deleted one is another
+  topic: the delete takes the old topic's ranges, segments and consumer group positions, and the vnode
+  remembers the highest range number and group epoch any deleted topic used, two numbers that only go up and
+  travel with a split. The new topic is numbered above them, so a segment file, a read position or a
+  checkpoint of the old one names nothing in the new one. This holds for a topic deleted at machine version 14
+  or later; one deleted by an earlier build left its groups' positions, and its range numbers are used again.
+  ACLs are granted by name and apply to both.
 
 ```mermaid
 flowchart TB
@@ -243,6 +254,47 @@ flowchart LR
 > only needs a majority of the shelves to confirm they stored it before signing off. Different jobs, so
 > different rules.
 
+### Records or frames
+
+The primary encodes a batch once, for its own disk. What it then sends each follower has two shapes. A batch segment
+always goes as frames. For a record segment the cluster flag `verbatim_replication` chooses (see the
+[operations guide](guides/operations.md#cluster-flags)):
+
+- **Flag off: records.** The push carries the records, uncompressed, and every follower encodes them again.
+  This is the shape every release knows.
+- **Flag on: frames.** The push carries a *run* (`Malachi.Log.FrameRun`): one or more whole, contiguous frames
+  of the segment's format, as one binary, with their first and last offsets and record count. A follower
+  encodes nothing. It checks the run and writes the bytes it was sent. The one
+  case that decompresses is counting the expiry stamps of a compressed batch, when the primary did not say the run
+  has none; batches are stored uncompressed today.
+
+Catch-up, healing's backfill and the scrub's repair follow the same rule through `Malachi.Cluster.Catchup`: for
+frames they read the source's committed frames (`Malachi.Cluster.ReplicationServer.read_frames/5`, at most 256 KiB and always at
+least one frame) and write those bytes on the target. What a consumer is sent does not depend on the flag
+([serving consumers](#serving-consumers)).
+
+What makes it safe to write bytes another node encoded:
+
+- **The receiver checks before it writes.** Every frame's CRC32, that the frames follow one another from the
+  offset the run claims (which also covers a batch's base offset, outside its CRC), that the last offset and the
+  count match, and that nothing is left over. A run that fails any of it is answered `:bad_frames`: nothing is
+  written, the copy stays in service, a warning is logged, and catch-up fetches the range again.
+- **The source checks what it reads from disk**, so damage there is reported, not copied. It does not take the
+  source's copy out of service: a follower that lags behind a damaged primary on a segment still active recovers
+  once that segment is sealed and the scrub repairs it, as it does with records.
+- **A push is never cut to fit.** One the follower already holds in full is acknowledged and writes nothing; one it
+  holds only in part writes nothing and goes through catch-up.
+  A copy whose end falls inside one of the source's batches (one made from records can) takes the rest of that
+  batch as records and continues with frames.
+
+With the flag on from a segment's first record, its committed frames are the same bytes on every replica. Files
+can still differ: each node preallocates and rolls its own. A repair bounded by a sealed end that falls inside a
+batch encodes that last batch again, and then the records are the same on every copy while the compressed bytes
+are only as equal as the zstd of the two nodes.
+
+Every node accepts both shapes always, whatever the flag says, so a node that sees the flag earlier than another
+and the pushes already in flight when it is switched on need no coordination.
+
 ### What an acknowledgement covers
 
 A produce is acknowledged once a strict majority of the segment's replicas has fsynced the batch:
@@ -299,11 +351,49 @@ flowchart LR
 - **Data operations are streaming** (produce, consume, replication) with pipelining and windowing for flow
   control: a producer stream per range with a window in appends and inflated bytes that the broker
   grants and adjusts on every ack, a consume stream per range with a credit window in records, and group
-  membership on unary keys beside them (`join_group`, `group_heartbeat`, `commit_offsets`). A zero-copy consume via `:file.sendfile` is a **future optimization, not implemented**:
-  today the wire ships records in a compact offset-less encoding distinct from the on-disk frame (see
-  `Malachi.Wire`), so consumes read, decode, and re-encode through the BEAM, and sendfile would first
-  require aligning the fetch encoding with the on-disk frame. Every published throughput number
-  reflects the current path; produce is unaffected, read-side numbers have headroom.
+  membership on unary keys beside them (`join_group`, `group_heartbeat`, `commit_offsets`).
+
+### Serving consumers
+
+The connection process of a consumer builds its pages; the server that takes a node's writes
+(`Malachi.Cluster.ReplicationServer`) only hands it stored bytes, and for sealed history often not even that. How a
+page is served is this project's own design, with what it guarantees, and not something taken from a description of
+NorthGuard.
+
+**What goes out.** Where every record of a stored batch is the reader's to read, the page carries the batch as it is on
+disk, unopened, with the offset of its first record beside it and, for a reader that starts inside the first batch, how
+many of its records to skip. Nothing is decoded per record, so the cost of a page does not grow with the records in
+it. A batch never leaves whole when part of it must not be read. `Malachi.Broker.ServePath` decides, and answers "build
+it" for anything it does not know:
+
+| What it looks at | Leaves as stored |
+|---|---|
+| the history the batch is from | the range itself, or an ancestor whose keys are all the range's (a merge's halves, never a split's parent) |
+| the segment's format | `batch`: a record segment has an offset in each frame |
+| lost offsets | none declared in the segment |
+| expiry | the segment holds no record with a TTL, by its seal or by the count its primary keeps |
+| a purge, the durable end, the sealed end | none of them falls inside the batch |
+| the batch's codec | one the reader accepts |
+| its size | within the bytes the reader asked for |
+
+Otherwise the connection opens the batches it needs, leaves out what is not the reader's, and sends one batch in which
+every record carries its position. `malachi_consume_pages_total` counts pages by which of the two they were and why.
+
+**Where it is read.** A sealed segment never changes, so the connection reads it from this node's own files when they
+can be vouched for: the copy is in the segment's replica set, it carries the seal marker, and its manifests add up to
+exactly the records and bytes the control plane recorded at the seal (`Malachi.Log.SealedReader`). Offsets are looked up
+in the index at every read and no place in a file is kept between two pages. Anything that does not add up sends that
+stream back to the server for that segment, which asks each copy in turn; a failure is never taken for the end of the
+data. An active segment is always read through its primary's server.
+
+The frames are followed by their headers when they are read, and their CRCs are checked once, by the connection, before
+anything of them is used or sent.
+
+**What bounds it.** A node keeps a limited number of files open for consumers and reserves memory for batches above
+1 MiB (`Malachi.ConsumeLimits`); past the first limit reads go through the server, past the second they wait. The
+memory is reserved while a batch is read and opened, not while its page is written to the socket. A stream
+keeps one file open, for up to 30 seconds. The bytes still pass through the BEAM: sending a file's pages straight to a
+socket (`:file.sendfile`) is not implemented.
 
 ## Placement and policies
 
@@ -324,6 +414,41 @@ and nothing else replaces them. A setting of its own adds an optional age backst
 because that bound is a retention decision, and a metric of its own names the topic on every sweep. The
 operations guide covers both.
 
+A policy can also list **consumer groups**. Retention then works out, from the positions those groups
+committed and the ranges each one descends from (`Malachi.RangeHistory`, `Malachi.Retention.ConsumerMarks`),
+which sealed segments they have not read, reports how far behind they are, and, when the policy sets both of
+the pin's caps, keeps those segments past the age, size and record count rules until a cap releases them.
+The pin only ever takes away from what the rules picked, so a sweep with it expires a subset of what it would
+without it. A quota on the same backlog refuses appends: each node measures the topics under one from its own
+view of the control plane (`Malachi.Retention.BacklogQuota`) and the append path makes one table lookup, so
+no append asks the control plane anything. Both are off until a policy sets them. They rest on checkpoints
+held inside the cluster; the NorthGuard talk describes retention by the administrator's policies alone and
+keeps consumer checkpoints outside the cluster, so this is Malachi's own.
+
+A **message TTL** is the one rule that looks at a record. The broker that takes an append stamps each message
+with the time it expires (`Malachi.Log.Expiry`), from a reserved header or the topic's policy, and the stamp
+is stored as a header, so the record and batch formats do not change. A consumer read drops what has expired
+beside the filter by key slice, and walks a bounded number of records per page. Stores count the stamps as
+they write, the fence reports them, and the seal records the segment's expiry in the control plane: `:none`,
+`:some`, or `{:all, latest}` when every record has one. Only the last lets retention remove the segment,
+whole, and whatever could not be measured is `:some`. A restart counts the segment it goes on writing only up
+to the first record without a stamp, so a topic without TTL does not pay for a search of its records; that
+segment then seals `:some` and not `:none`. Retention loses nothing by it, since one such record already keeps
+the segment from expiring whole; its reads keep going through the filter. The policy is read in a task beside
+the broker's loop, and an append waits for it only when the value held is missing or 30 seconds old. A policy
+the local replica does not hold is confirmed with the leader of the policy group, one Raft group for the whole
+cluster and not the topic's vnode: a replica that is behind would otherwise pass for a policy that sets no TTL,
+and a record stored without its lifetime never gets one. While that group has no leader, a broker that holds no
+value for such a policy refuses the appends of the topics bound to it, however healthy their vnode is. A topic
+without TTL pays a check of its records' headers. The TTL a producer asks for can so remove a segment before
+the topic's `max_age_ms`, and past the pin of consumer groups: no reader could be given its messages any more.
+A legal hold still keeps it. **Rule for a read path that serves stored
+bytes as they are**: it may do so for a sealed segment only when its seal says `:none`, and for an active one only
+when the copy that supplied those bytes reports, with that same read, that it holds no record with a TTL. Anything
+else goes through the filter: `:some`, `{:all, _}`, a seal with no expiry in it, and a read that came with no count.
+The public NorthGuard material describes retention by policy over whole segments and says nothing of a TTL, so the
+headers, the filter and this removal are Malachi's own.
+
 Placement is **deterministic** (raft-safe: every replica computes the same result, with no randomized
 tie-break). It honors a maximum skew across domains, a minimum number of distinct domains, and a hard
 versus soft distinction for unsatisfiable constraints. Healing prefers surviving replicas, which keeps
@@ -340,7 +465,7 @@ the replacement replica themselves, under the placement policies. Malachi does t
 replicas**, and does it differently for the **members of a vnode's own Raft group**. Everything below describes a sharded control plane
 (`MALACHI_LOG_VNODES` above 1, in a cluster); with a single metadata group there is no lease and no
 rebalancing, and one healing and one retention coordinator run for the whole cluster on the membership
-leader.
+leader. The worker that measures consumer group lag runs on the leader of the metadata's Raft group in both.
 
 Segment replicas are replenished where NorthGuard replenishes them. The leader of the vnode that owns a
 segment re-replicates it when a replica is lost (`Malachi.Cluster.HealCoordinator`, one per vnode this node
@@ -470,6 +595,24 @@ fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 v
 These bounds are design choices, written down so the measurement has something to be compared against.
 Nothing measures any of them today.
 
+### One node forms the static stores
+
+The stores whose membership is the configured nodes (the users, the lockouts, the ACLs, the storage policies, the
+cluster flags, the ring, and the unsharded metadata or the lease) are formed by one node, the lowest name of
+`MALACHI_LOG_NODES` (`Malachi.Cluster.ControlPlaneGrowth.former/1`), and only when every configured node answers,
+none registers the store and all list the same nodes. `:ra.start_cluster/4` creates a member on every node and
+deletes them when no leader comes, so two nodes forming at once undid each other's members, and one that went
+down in between could leave a single member with no quorum while the others waited for it to add them.
+
+A formation cut short is completed by the same node (`Malachi.Cluster.GroupRecovery`): it reads the log of every
+member and, only when no command was ever accepted by any of them, creates the missing members as voters and calls
+the election. That is the one place where an empty voter is created in a group that exists, and what allows it is
+that the group has nothing to forget. Nothing is deleted. The process that watches for it ends once every store
+has a leader and something committed, so a formed cluster does not carry it.
+
+The transcript describes each vnode as a Raft group and says nothing of how the first groups are formed, so this
+is a choice of this project. Vnodes are formed by the lease holder and follow the rules below instead.
+
 ### The ring's placements are a seed
 
 The ring records, for each vnode, the nodes it was first formed on (`Malachi.Cluster.RingTopology`, field
@@ -569,8 +712,8 @@ Four choices shape everything above. Each is stated with its reason and the code
    is `{source_index, offset}` inside the server, and an opaque token to a client, as NorthGuard hands its
    applications: a page's `next`, the start of a read and a group's checkpoint (`commit_offsets`, one per
    range) carry a token, which a client compares and hands back but never computes (`Malachi.Position`).
-   The raw pair travels beside every record a consume stream or `fetch_range` serves, and in
-   `consume_ack` (`Malachi.Wire`).
+   The raw pair names every record a consume stream or `fetch_range` serves, beside the record or as its place in a
+   stored batch whose first offset the page gives, and travels in `consume_ack` (`Malachi.Wire`).
    What keeps resharding safe is the order of a range's
    history, oldest source first, which a split only extends: a child's history starts with its parent's,
    so a position read before the split means the same record after it. A merge lists both buddies, so it

@@ -1,6 +1,8 @@
 # Operator interfaces: web console, terminal UI, and workspace
 
-Status: specification, not yet implemented. Written against `main` at `edbba90` (v0.13.1).
+Status: the read API, the mutations and the web console of sections 6 and 10 exist, except where a section says
+otherwise, and so does the terminal UI of section 8; the keyspace map and the workspace do not. Section 14 records what
+the console decided differently, and section 15 what the terminal UI did. Written against `main` at `edbba90` (v0.13.1), and the passages about "today" describe that commit.
 
 This document specifies three operator interfaces for Malachi and the contract that keeps them one
 product: a **web console**, a **terminal UI**, and a **workspace layout** of the web console that
@@ -14,9 +16,9 @@ this document assumes data the server does not have or cannot cheaply produce.
 
 ## 1. Context and audience
 
-### 1.1 What exists today
+### 1.1 What existed
 
-Malachi serves one hand written HTML page from `lib/malachi/dashboard.ex`, a 1469 line module of
+This is the page the web console replaced. Malachi served one hand written HTML page from `lib/malachi/dashboard.ex`, a 1469 line module of
 which 420 lines are HTML, CSS and JavaScript inside Elixir string literals. There is no Phoenix, no
 Plug, no `package.json` and no asset pipeline. HTTP is parsed by hand on `:gen_tcp` with
 `packet: :http`.
@@ -48,7 +50,7 @@ enabled, and what retention is in force for a topic (#194).
 
 | Interface | Reached from | Serves | Wins at |
 |---|---|---|---|
-| Web console | A browser, on the dashboard port | The operator investigating, and the developer exploring | Charts, dense tables, record inspection, sharing a link |
+| Web console | A browser, on the HTTP port | The operator investigating, and the developer exploring | Charts, dense tables, record inspection, sharing a link |
 | Terminal UI | A shell on the host or a jump box | The operator on call, and anyone already in a terminal | No install, works over ssh, fast keyboard loop, no browser |
 | Workspace | The same browser, or a desktop window | The operator working a long incident across several clusters | Persistent tree, tabs per object, always visible health log |
 
@@ -136,17 +138,18 @@ This section is the vocabulary. Every interface uses these nouns, in these words
 | `name` | string | Matches `~r/\A[A-Za-z0-9._-]+\z/`; becomes a directory path segment |
 | `keyspace_size` | positive integer | `2^bits`, bits in 1..32. Today always 256, because `LogApi` forces 8 bits whatever a `create_topic` asks for (`log_api.ex:15,20`) |
 | `state` | `active` or `sealed` | |
-| `next_range_seq` | integer | The per topic range id counter |
+| `next_range_seq` | integer | The number the topic's next range takes. The first range takes 0, or the first number above every one a deleted topic of the vnode used, so it is not always 0, and this is one past it from the create on |
 | `policy` | policy name or nil | Storage policy. Nil means the global policy applies |
 
 SOURCE: `GET /api/v1/topics` (#230), paged by name, carries per topic `name`, `state`, `keyspace_size`,
 `policy`, ranges and segments as active of total, `bytes` and `groups`, from the answering node's sampled
-metadata. The legacy `GET /metrics` (JSON) and `GET /stream` also carry `domain_violations`, which the
-read API does not yet.
+metadata, and `domain_violations`, `null` where nobody could count. `GET /metrics` (JSON) carries the same count.
 
-GAP: there is no way to delete a topic from a surface. `Malachi.Topics.delete/2` (#307) audits a delete and
-is refused for a topic under a legal hold, but no wire key, CLI or route calls it yet, and
-`{:seal_topic, name}` still has no caller in `lib/`.
+A topic is deleted by `POST /api/v1/topics/:t/delete` (10.4), which `Malachi.Topics.delete/4` audits. It is refused
+for a topic under a legal hold, and a topic created later under the same name is another topic that shares no range id
+with the deleted one.
+
+GAP: no wire key or CLI deletes a topic, and `{:seal_topic, name}` has no caller in `lib/`.
 
 ### 3.2 Range
 
@@ -195,6 +198,7 @@ not conflate them.
 | `length` | Record count; **nil while active** |
 | `byte_size` | **nil while active**; set from the seal command |
 | `sealed_at` | Epoch ms; nil while active |
+| `lost` | Stretches a single-copy seal declared lost, `{from, count, exact or upper_bound}`; empty otherwise |
 
 **On disk**, `Malachi.Log.Segment` (`log/segment.ex:23-45`): `byte_size` and `record_count` count
 **flushed** bytes and records only. Files are `<base_offset>.log`, `.idx`, `.sealed`, with a
@@ -211,6 +215,7 @@ whole log `SEALED` marker written with fsync of the directory (`log.ex:186-199`)
 | Failed | The storage failure latch; reported by `failed_segments/3` |
 | Short copy | Stored bytes below the sealed `byte_size` (`SelfHealing`) |
 | Ahead of sealed end | #175, a copy holding a record past the sealed length |
+| Declared hole | The readable stretches in the `.manifest` (version 2) beside a file with damaged frames, trusted on open |
 
 SOURCE: `GET /api/v1/topics/:topic/segments` (#230) reports, per copy, `failed` (the failure latch) and
 `damaged` (`Scrubber.damaged/1`), each node answering for its own copies, and per segment whether it is
@@ -250,10 +255,15 @@ makes members re-join). Committed positions are the part that is replicated, sto
 Assignment is by range, via rendezvous hashing with replication factor 1
 (`assignment.ex:28-41`). Generation increments only when the computed assignment actually changed.
 
-**Lag cannot be computed.** No function anywhere subtracts a committed position from a range end.
-The committed position is stored as a `{source_index, source_offset}` pair (and handed to clients as a
-token) against a sources list whose shape changes on every split, and the range's end offset lives in
-`Malachi.Broker.offsets`, read by the private `next_offset/2`. Section 6.5 specifies what the interface shows instead.
+**Lag is not a subtraction of two numbers.** The committed position is a `{source_index, source_offset}`
+pair (handed to clients as a token) against a sources list whose shape changes on every split, so what is
+left is counted source by source: `Malachi.Retention.ConsumerMarks.unread_records/3` adds the sealed
+segments past the position, from the control plane, and the active segment up to its durable end, which only
+the broker that leads it knows. `Malachi.Consumer.Lag` asks those brokers. This computation is Malachi's
+own design: the NorthGuard talk describes the vnode leader coordinating its metadata, and says nothing of how a
+consumer's lag is measured. The gauge is measured on that leader, or on the leader of the one group of a
+control plane that is not sharded; the API measures on the node that serves the request, from its copy of the metadata.
+Section 6.5 says what is served.
 
 ### 3.6 Cluster, ring and control plane
 
@@ -320,13 +330,14 @@ consumer from it (`Malachi.UI.TokenGen`). Nothing hand mirrors a palette.
 docs/design/design-tokens.json
         |
         +--> assets/src/styles/tokens.css      :root, .dark, .density-*, reduced motion, @theme inline
-        +--> tui/src/theme/generated.rs        Palette with TRUECOLOR / ANSI256 / ANSI16, painted Surface
+        +--> tui/crates/malachi-tui-core/src/theme/generated.rs
+        |                                      Palette with TRUECOLOR / ANSI256 / ANSI16 / NONE, painted Surface
         +--> lib/malachi/ui/tokens.ex          Malachi.UI.Tokens, for any server rendered fallback
         +--> docs/design/tokens.snapshot.json  flat name -> {web, value, srgb8, alpha, ansi256, platforms}
 ```
 
-The four outputs are generated and committed before their consumers exist: the web console (#231)
-and the terminal interface (#233) start from them rather than inventing a palette first. The Claude
+The four outputs were generated and committed before their consumers existed, so the web console and the terminal
+interface started from them rather than inventing a palette first. The Claude
 Design design system is the visual reference; a value it shows that the token file lacks is added to
 the token file, never hard coded in a component.
 
@@ -349,7 +360,7 @@ that look similar. All four run in `mix malachi.tokens --check`, its own step in
 
 1. Generated files are committed, and the check fails on any output that differs from what the token
    file generates.
-2. A scan of `assets/src` and `tui/src` for raw color literals (a hex color where a color is written,
+2. A scan of `assets/src` and `tui/crates` for raw color literals (a hex color where a color is written,
    `oklch(`, `rgb(`, `rgba(`, `hsl(`, `hsla(`, `Color::Rgb`, `Color::Indexed`, any named `Color::`)
    outside the generated files fails on any hit, on a scanned directory that does not exist, on a
    symbolic link it would not follow, and on a Sass or Less stylesheet, which it does not read.
@@ -359,9 +370,8 @@ that look similar. All four run in `mix malachi.tokens --check`, its own step in
    renderers here and a drifted color is a broken contract rather than a style lapse.
 3. A cross language contract: `tokens.css`, `generated.rs` and `tokens.ex` are each read the way their
    own language reads them and compared with `tokens.snapshot.json` field by field in both
-   directions, so a missing token and an extra token both fail. It runs in ExUnit and in the check
-   today; the web console and the terminal interface add their own native test against the same
-   snapshot when their projects land (#231, #233).
+   directions, so a missing token and an extra token both fail. It runs in ExUnit and in the check,
+   and the terminal interface holds its resolver to the same snapshot in a test of its own.
 4. The generator fails below threshold on every pair in `$contrast`, in both themes, WCAG 2.2 on the
    bytes the screen shows. A pair names its role and the generator fixes the floor, so no pair can be
    given a weaker one: 4.5 for text (1.4.3), including muted foreground on muted and the sidebar
@@ -432,9 +442,9 @@ way door and it is recorded here deliberately: Base UI uses `render={<Button/>}`
 
 | Need | Component |
 |---|---|
-| Shell | `Sidebar` with `variant="sidebar" collapsible="icon"` |
-| Tables | TanStack Table v9 through the DiceUI faceted data table registry item |
-| Charts | The shadcn chart primitive over Recharts |
+| Shell | A sidebar of its own that collapses to icons (section 14) |
+| Tables | TanStack Table v9, with a table of its own over it (section 14) |
+| Charts | Recharts, without the shadcn chart primitive, whose colors come in a `<style>` element the CSP refuses |
 | Key visualizer | **Canvas, not Recharts.** See 6.4 |
 | Any code editor | **CodeMirror, not Monaco.** Monaco needs `worker-src blob:`, which fights the CSP in section 11. Redpanda Console uses Monaco throughout and reached for CodeMirror on the one screen it added most recently |
 | Command palette | `Command` over cmdk, bound to Cmd+K or Ctrl+K |
@@ -442,10 +452,11 @@ way door and it is recorded here deliberately: Base UI uses `render={<Button/>}`
 | Ordinary create and edit | `Dialog` |
 | Anything irreversible | `AlertDialog`, which has no outside click dismiss |
 | Panels | `Resizable`, whose `autoSaveId` persists geometry |
-| Notifications | `sonner` |
+| Notifications | The Base UI `Toast`, since `sonner` injects a `<style>` element |
 
-`components/ui/*` is vendored code that is never edited, so `shadcn add --overwrite` stays safe.
-Every Malachi specific change lives in `components/malachi/*` or in `tokens.css`.
+`components/ui/*` is vendored code. It is edited only where the CSP, the contrast check of the tokens or the motion
+limit require it, and each edited file says what changed in its second line, to be made again after a
+`shadcn add --overwrite`. Every other Malachi specific change lives in `components/malachi/*` or in `tokens.css`.
 
 ---
 
@@ -492,6 +503,9 @@ workspace tab strip. Both Conduktor and KafkIO ship this, and KafkIO's release n
 that a strip of tabs across prod, staging and sandbox becomes parseable by color alone. It is a
 two minute feature that prevents a whole class of incident.
 
+The console shows it once someone signed in, not on the login page, so that a visitor without an account does not
+learn which cluster the address belongs to.
+
 SOURCE for identity: `GET /api/v1/me` (#228), returning username, console role, the capabilities it
 implies, wire permissions, locale, and the cluster's display name, color and icon
 (`MALACHI_CLUSTER_DISPLAY_NAME`, `MALACHI_CLUSTER_COLOR`, `MALACHI_CLUSTER_ICON`). It needs a session but
@@ -520,7 +534,9 @@ summary, and the flush panel's maximum.
 ### 6.3 Topics
 
 List: the standard three layer screen. Columns are name, state, ranges active of total, segments
-sealed of total, bytes, groups, domain violations, and activity.
+sealed of total, bytes, groups, domain violations, and activity. The last column holds what can be done with
+the topic, as icons named after it: send a record, see its records, bind a policy, delete it. The sheet has the
+same four. One the account may not use stays in place, inert, and its tooltip says what is missing.
 
 **There is no message count column.** KafkIO's `# Msgs` and Kafbat's "Number of messages" are both
 `offsetMax - offsetMin`, arithmetic that requires dense integer offsets. Malachi has no cheap count.
@@ -598,10 +614,42 @@ SOURCE (#230): `GET /api/v1/groups` lists every group its coordinator or the con
 the coordinator's node, the generation, the member count, the committed range count and the fence epoch;
 `GET /api/v1/groups/:group?topic=` adds each member with how long it has been silent and its ranges, and
 each range's committed position (`GroupCoordinator.describe/2` and the metadata's committed offsets). The
-position is served decomposed, as `start` or a source index and offset, not as the cursor token of 3.4,
-which a broker mints for its range (#232 settles the token on the read API). GAP: the four numbers above:
-time lag, records and bytes behind, and headroom, which the API returns as `null` because nothing records
-when a position was committed or measures how far behind it is.
+position is served decomposed, as `start` or a source index and offset, and beside it as the cursor token of
+3.4 (`cursor`, null at `start`), which the record routes of 6.7 open and a record search starts at. The same answer carries how long
+ago the group last committed (`last_commit_age_ms`), and for each committed range how far its reader
+is behind (`behind`) and its `headroom`: `reserved` while no retention rule reaches
+what it has not read, `extended` while a rule does and the pin or a legal hold keeps it (`reason`),
+`unreserved` when the next sweep removes some of it, and `lost`, with whether retention or a purge took it.
+`behind` is two numbers, each with whether it is an estimate:
+`{"records": {"count": 60, "estimate": false}, "sealed_bytes": {"count": 4096, "estimate": true}}`.
+
+- **Records** count offsets, the active segment included, less what a seal declared lost, a purge removed or
+  retention expired (`headroom` is what speaks of that). It is an upper bound, with `estimate` true, where
+  the range split and some of what is left is in the range that split, whose other child reads a part of it,
+  or where a lost stretch is itself an upper bound. What is left in ranges that merged is all the merged
+  range's, so it is exact. A produce that failed can have used offsets up without
+  leaving a record, which no count sees. It is null when the node that leads the range did not
+  answer, has yet to learn where the range ends after a restart, or no longer leads it; only a node that did not
+  answer is named, in `unanswered_nodes`, or in `unsupported_nodes` when its release cannot say.
+- **A range with no commit has no row.** A group that has not committed since a split still has the row of
+  the range that split, with what it left there.
+
+`?time_lag=true` adds `time_lag_ms`: how long ago the first record the reader has not read was produced, by
+the producer's clock, floored at 0. It is asked for and not always served because it reads stored records:
+a read per range in the budget of the record searches, behind any search that waits for its turn, at most four per
+node within two seconds, and at most once in ten seconds per group and topic on each node that serves the API. Null with `records.count` at 0 is caught
+up; null otherwise is not known. In a range that split, the record can be one its other child reads, so the
+time is then an upper bound.
+
+**Every `viewer` sees `time_lag_ms`**, which is an exception to the rule of 6.7 that what is read from stored
+records takes the editor role and leaves an audit event. What it shows is the timestamp of one record, never a
+key, a header or a value, and the caller chooses neither the record nor the range.
+
+A range whose segments all expired reads as `reserved` with nothing behind, whether the group had finished it
+or not: the control plane keeps nothing that tells the two apart. The reader's own range reads as `lost` once
+another segment opens in it; a range that split or merged gets no other, so it stays `reserved`. A purge is
+told from the range's logical start, and reads as `lost` with no segment left too.
+GAP: the bytes left before the state changes.
 
 ### 6.6 Segments and copies
 
@@ -639,7 +687,7 @@ consecutive values answers "how long was this copy in this state", and a status 
 merges answers "how did each scrub pass turn out". Both exist, on different screens.
 
 SOURCE (#230): `GET /api/v1/topics/:topic/segments`, paged, with `range`, `segment`, `state`,
-`start_offset`, `length`, `byte_size`, `opened_at`, `sealed_at`, `primary` and `replica_set` **as node
+`start_offset`, `length`, `byte_size`, `lost`, `opened_at`, `sealed_at`, `primary` and `replica_set` **as node
 names** (a single node's pid replicas included, which used to arrive as `"#PID<0.807.0>"`), each copy with
 its conditions from the vocabulary above that the cluster can tell today (`active`, `sealed`, `failed`,
 `damaged`, `unknown`), `under_replicated`, and a resolved `health` label and severity. GAP: `fenced`,
@@ -648,7 +696,8 @@ the lifecycle timeline.
 
 ### 6.7 Records
 
-The screen every reference product is built around, and the one Malachi cannot do at all today.
+The screen every reference product is built around. The console has it with the five seek modes, the result strip, the
+seams and gaps, and a page for each record; live tail, decoders, saved views and Reproduce, below, do not exist yet.
 
 The form: topic or topics, a seek mode from the five option group in 6.5, a limit, a key or key
 prefix, and a filter. The result strip is always visible and always shows four numbers, following
@@ -743,9 +792,36 @@ globals allow list, and no per record VM reset**, so state one record's script s
 next. Any Malachi equivalent declares its resource limits explicitly and resets between records, or
 it uses a language that cannot carry state at all, which is what Kafbat UI chose with CEL.
 
-GAP: all of it. The wire reads one range from a cursor (`fetch_range`, 31), but nothing filters or
-searches records, and there is no HTTP route. This is the single largest
-feature gap between Malachi and every product studied.
+SOURCE: the read API is served; the screen comes with the React console.
+
+- `GET /api/v1/records?topic=` searches a topic and streams what it finds (10.5). It seeks by `earliest`,
+  `latest` (the default; with a `limit`, the newest records, newest first), `timestamp` with `at` in
+  RFC 3339, `at_cursor` or `after_cursor` with `cursor`; filters by an exact `key` or a `key_prefix`
+  (`key_encoding=base64` for binary keys) and by one `range`; and takes a `limit` from 1 to 500 (100 by
+  default) and `max_inline_bytes` up to 1 MiB (64 KiB by default). `next` resumes it, and `Last-Event-ID`
+  wins over the URL, so a reconnect with the URL it started from still resumes. No field takes a number for
+  an offset. An unknown, repeated, malformed or conflicting parameter is `400`.
+- A record arrives with its range, its cursor, its timestamp (RFC 3339, or null with the milliseconds kept
+  when no date holds them), its key, headers and value as `{encoding: utf8 | base64, data}`, and its size. A
+  value above the inline limit, or past the 32 MiB a response carries inline, is `too_large` with a
+  `value_url`.
+- `GET /api/v1/topics/:topic/records/:cursor` answers one record as JSON, and `/value` its whole value as an
+  attachment (`application/octet-stream`, `nosniff`, `no-store`). Only the record at that very offset is
+  answered: one retention or a purge removed, or one in a stretch declared lost when its segment sealed, is
+  `410` with the cause, a position where no record was ever
+  written is `404`. A cursor still opens its record after the range split or merged.
+- A range's history is what its consumers read: its slice of each ancestor, then its own records. A
+  `range` search reads that, and a search from a cursor follows the history of the range that issued it,
+  so a group's committed position on a child never reads the sibling's keys; resumed, its `next` carries
+  that range. An exact key reads only the lineage of the range that owns it (`Malachi.Keyspace`). A search
+  over more than 32 active ranges needs a `range` or a `key`, and one over more than 128 ranges is refused,
+  since that many may be open at once and a `next` names each. A timestamp search
+  picks its segments by the server's clock (`opened_at`, `sealed_at`) and refines by the records'
+  timestamps, and says `approximate: true`.
+- Who may read, what it costs and what is audited: `docs/guides/operations.md`, "Reading records back".
+
+GAP: the screen itself, views, per topic decoders, a filter language and reproduce, all with the React
+console. Live tail is specified in 10.5 and comes once its cost on the produce path is measured.
 
 ### 6.8 Cluster
 
@@ -776,11 +852,14 @@ format marker and the effective and supported machine version of every member it
 (version, fence, vnode count, pending split) and the lease (holder, fence, renewal) on a sharded control
 plane, each with the time it was sampled. `GET /api/v1/ring/vnodes` pages the vnodes with the seed of
 each (`seed_nodes`: the nodes it was first formed on, which `ra` membership changes leave behind) and
-whether the ring marks it as formed (`formed`). `nodes` repeats `seed_nodes` and is deprecated. A node that does not answer, or runs a release without the read, is named rather than left
-out. GAP: segments held and disk per node (vnodes per node the client counts from `/ring/vnodes`), the
+whether the ring marks it as formed (`formed`). A node that does not answer, or runs a release without
+the read, is named rather than left out. `GET /api/v1/flags` gives each cluster
+flag its state (off, on, paused), the nodes that lack its capability and the nodes that act on it already, each node's
+format marker, the segments of each storage format, and the rollback floor: the newest release that a finalized machine
+version or a format marker requires, enabled flags not counted. GAP: segments held and disk per node (vnodes per node the client
+counts from the `machine_versions` of `/api/v1/cluster` whose `member` is a vnode `/ring/vnodes` lists), the
 leader, term, commit index and unreachable members of each state machine (the API serves only its
-versions), the compatibility page's feature flag states, the upgrade status and failure tolerance, and
-the rollback floor sentence, which needs the oldest binary the format markers still allow.
+versions), the compatibility page's stability column, and the upgrade status and failure tolerance.
 
 ### 6.8.1 Producers
 
@@ -812,9 +891,9 @@ permanently and meaninglessly here.
 
 | Signal | Severity | Derived from |
 |---|---|---|
-| Range blocked, no replica set majority | Error | #91. No read exists |
+| Range blocked, no replica set majority | Error | `malachi_blocked_ranges`, `GET /api/v1/ranges/blocked` |
 | Segment under replicated | Error | `Placement.under_replicated/3` |
-| Orphaned fence, seal did not land | Error | `malachi_cluster_orphaned_fences_total` versus `fences_reconciled` |
+| Orphaned fence, seal did not land | Error | `malachi_cluster_orphaned_fences_total` growing in the last five minutes, reconciled since or not |
 | Copy damaged, rot or torn tail on a sealed segment | Error | `malachi_storage_integrity_failures_total{reason}` |
 | Scrub found something unrepairable | Error | `malachi_storage_scrub_segments_total{result="unrepairable"}` |
 | Storage failure | Error | `malachi_storage_failures_total{reason}` |
@@ -822,10 +901,15 @@ permanently and meaninglessly here.
 | Consumer lost data to retention | Warning | `malachi_retention_skips_total{origin="cursor",cause="expired"}` |
 | Retention sweep not running | Warning | `malachi_retention_sweep_duration_seconds_count` flat on every node |
 | Control plane version stuck | Warning | `malachi_ra_machine_version_stuck{machine}` (#230) |
-| Rollback floor above this binary | Warning | `malachi.format` |
+| Rollback floor above this binary | Warning | `rollback_floor` of `GET /api/v1/flags` |
 | Vnode without coordinators | Warning | #217 |
 | Unexpected messages rising | Info | `malachi_unexpected_messages_total{server,kind}` |
 | Split not keeping up | Info | GAP, needs the per range load signal |
+
+On a sharded control plane the leader of each vnode heals and sweeps for its own vnode, and no report says which
+vnodes it covers. So a blocked range fires, and so does a sweep that ran nowhere, but neither signal is `ok` there:
+it is `not_measured` until each vnode reports for itself. The two signals read from the answering node's metadata
+(under replicated, one failure domain) are `ok` only once that node has read every vnode at least once.
 
 Two rules from Kpow's Signals screen carry over. Each issue row's **first column is Actions**, a short
 list of next best investigative steps specific to that check and that resource, so the row says what
@@ -840,6 +924,13 @@ counter with the liveness of `result="verified"`.
 
 Users with their permissions and ACL grants; ACLs with pattern scoping; sessions with the ability to
 revoke one; lockouts with the ability to clear one; and the audit log.
+
+The **Audit** tab, at `admin`, lists what `GET /api/v1/audit` answers: every preview and apply of a console
+change, with when, which change, who, its outcome (and "may have been applied" when it may) and the reason in the
+reader's language. Its filters (kind, outcome, change, who) are in the address, so the link a notice gives opens
+the entry itself, in a sheet with the request, its details without credentials, and every outcome linked to it
+from every node, the answer the client got told apart from what the change recorded. It refreshes every 15
+seconds while it is open, and less often once more pages are loaded, since a refresh reads each of them again.
 
 One screen answers a question the guides currently make an operator answer by hand, one user at a
 time: **who would lose access if strict ACL mode were enabled now**. `per-topic-acls.md` describes
@@ -875,14 +966,16 @@ default. Its console roles are exactly three, cluster wide, and strictly nested:
 Malachi adopts the same separation. The console gets its own three roles with the same nesting, the
 existing atoms stay what they are, and being able to produce to a topic stops implying being able to
 read the cluster's operational state. This landed with #228: `Malachi.Auth.ConsoleRole` holds the three
-roles, `Malachi.Console.Access` holds the one route table both endpoints read, and `GET /api/v1/me`
+roles, `Malachi.Console.Access` holds the one route table, and `GET /api/v1/me`
 reports the role and its capabilities.
 
 SOURCE: `GET /users` (with each user's console role), `PUT /users/:u/role`, `GET /users/:u/acls`, the
 counters, and, at the `admin` role (#230), `GET /api/v1/sessions` (every node's active sessions, each
 named by its digest and never by any part of its token) and `GET /api/v1/lockouts` (the cluster's locked
-accounts). GAP: `AclStore.list_all/0` has no surface, revoking a session and clearing a lockout are
-mutations (#234), a lockout serves when it ends but not when it began, a user's MFA state and last seen
+accounts, each with when it ends and when it began, `locked_at`, which is `null` once the failed attempts behind it
+have been idle for an hour and are forgotten). Three mutations act on them at the same role, under the contract of
+10.4: revoking a session, revoking every session of a user, and clearing an account's lockouts. GAP:
+a user's MFA state and last seen
 time are not recorded, and a user's `created_at` and `updated_at` are never returned by any of the three
 existing surfaces.
 
@@ -960,8 +1053,10 @@ open the children. Merge is mirrored. This is VS Code's `closeOnFileDelete: fals
 to an object that genuinely ceased to be writable.
 
 Silently re-anchoring a cached cursor after a split would show an operator the wrong records during
-an incident, which is the worst possible moment. A child restarts at zero, so a cursor from the
-parent is not merely stale, it is meaningless.
+an incident, which is the worst possible moment. After a split the children take the parent's cursor and it
+names the same record there (section 3.4), but only in the child whose keys hold it, which is for the operator to
+choose; after a merge the merged range refuses it. An offset is another matter: a child restarts at zero, so an
+offset of the parent means nothing in it.
 
 The tree is keyed by range id and expansion state is an id set, so a split or merge storm cannot
 destroy expansion and scroll position. Auto reveal is defeatable, for the same reason VS Code makes
@@ -1038,8 +1133,9 @@ reason to avoid it, but it is a scheduled deliverable rather than a discovery:
 view router, modal stack, keymap registry, help generator, token resolver.
 
 The decisive argument for Rust is not the library. It is that **Tauri's backend is Rust**, so a
-shared `malachi-client` crate (API client, domain types, token resolver, translation catalog, command
-registry) pays for two of the three surfaces.
+shared `malachi-client` crate (API client, domain types, login, live stream, search, translation catalog, shared keys)
+pays for two of the three surfaces. The workspace is `tui/`: `malachi-client` knows nothing of a terminal,
+`malachi-tui-core` holds what ratatui does not give, and `malachi-tui` the screens.
 
 The highest value pattern to port from elsewhere is Bubble Tea's `key` plus `help` pairing: key
 bindings are declared as data and the help footer is **derived** from that data, so help cannot drift
@@ -1069,17 +1165,23 @@ line footer carrying the derived help and the status chip.
 | Key | Action |
 |---|---|
 | `1` to `9`, `0` | Jump to the section of that number in section 5 |
-| `n` / `p` | Next and previous sub view |
+| `[` / `]` | Previous and next sub view |
 | `/` | Filter, on every list |
 | `Enter` | Open detail |
 | `Esc` | Dismiss, one level |
 | `g` / `G` | Top and bottom |
-| `space` | Pause and resume a live view |
+| `p` / `r` | Pause and resume a live view, and read again, as in the web console |
 | `:` | Command palette, same grammar as the web |
 | `?` | Full help, generated from the keymap |
 | `q` | Quit |
 
-Section numbers match the web sidebar order exactly, so the two surfaces teach each other.
+Section numbers match the web sidebar order exactly, so the two surfaces teach each other. The keys both have come from
+`assets/src/keymap.json`, compiled in, and that file rules: a key it takes is given up by the terminal's own, and a test
+fails so that the command gets another.
+
+From 120 columns on, the ten sections are listed in a column of 14 at the left. The mouse is a shortcut and never the
+only way: a click runs the command a key runs. The screens are drawn in [terminal-ui.md](terminal-ui.md), and the
+[guide](../guides/terminal-ui.md) has every key.
 
 ### 8.4 Color, and the degradation that must be written by hand
 
@@ -1135,21 +1237,23 @@ for the state timeline, `Tabs` for sub views, and `Clear` for the pinned tooltip
 not cover the event loop, key handling or terminal setup and teardown, and **asserting with colour is
 not supported**. Since colour token fidelity is the whole point of section 4, token tests are unit
 tests over the palette resolution function, not snapshots over rendered frames. A real PTY harness
-covers the integration layer.
+covers the integration layer: the binary runs against a node that is told what to answer, and a terminal emulator reads
+what it drew. The image's own binary is then run against a real node, its login approved by the browser suite.
 
 ---
 
 ## 9. The consistency contract
 
-Four generated artifacts, each with exactly one source of truth, each with a CI gate. This is what
+Five artifacts, each with exactly one source of truth, each with a CI gate. This is what
 makes three interfaces one product rather than three that resemble each other.
 
 | Artifact | Source | Consumers | Gate |
 |---|---|---|---|
 | `docs/design/design-tokens.json` | Hand authored in OKLCH | `tokens.css`, `generated.rs`, `tokens.ex`, `tokens.snapshot.json` | `mix malachi.tokens --check`: stale output; no raw colour literals; cross language contract; contrast, deuteranopia, colors kept apart, gamut and terminal distinctness |
-| `docs/design/keymap.json` | Hand authored | Web registry, kbd hints, cmdk entries, `?` overlay, ratatui dispatcher, native menu | Collision lint per surface |
+| `assets/src/keymap.json` | Hand authored | Web registry, kbd hints, cmdk entries, `?` overlay, ratatui dispatcher, native menu | Collision test per surface |
 | `docs/design/commands.json` | Hand authored | Web palette, TUI palette, workspace context menus, native menu | Every command has both locales and a destructiveness flag |
-| Translation catalog | `lib/malachi/i18n.ex` | Web, TUI, desktop | Freshness check in CI |
+| Translation catalog | `lib/malachi/i18n.ex` | Web (`assets/src/generated/i18n/`), TUI, desktop | `mix malachi.console.export --check` |
+| `docs/api/openapi.json` | Hand authored | The web console's types and the terminal's (`malachi-client`), by one generator | `Malachi.Console.ApiContractTest`, and every answer the console's tests get: routes, roles, error types, bodies and stream events are the documented ones |
 
 `commands.json` carries, per command: id, parameters, a **destructiveness flag**, and both locales.
 That flag is not decoration: it picks `Dialog` versus `AlertDialog` on the web, the confirmation
@@ -1170,28 +1274,40 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 
 | Route | Auth | Shape |
 |---|---|---|
-| `POST /login` | Public, rate limited | The browser's login: JSON with the login page's `csrf_token`, refused cross-site (`Malachi.Dashboard.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
+| `GET /csrf` | Public | The login's `csrf_token`, and the cookie it is checked against |
+| `POST /login` | Public, rate limited | The browser's login: JSON with that `csrf_token`, refused cross-site (`Malachi.HTTP.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
 | `POST /token` | Public, rate limited | The scripts' login: JSON in, `{"s":"ok","token":"<43 chars>"}` out, no cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
-| `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives the dashboard JSON |
-| `GET /stream` | Viewer | SSE, the identical JSON payload, once a second, **no `event:`, no `id:`, no `retry:`, no heartbeat** |
+| `POST /logout` | Public | Ends the session the request carries and clears the cookie |
+| `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives JSON |
 | `GET /topic?name=` | Viewer | Ranges and segments, unpaged |
 | `GET /rate_limits` | Viewer | |
 | `GET /policies`, `GET /topics/:t/policy` | Viewer | |
-| `PUT`/`DELETE /policies/:name`, `/topics/:t/policy` | Editor | |
 | `GET /users`, `/users/:u/acls`, `PUT /users/:u/role` | Admin | Full CRUD |
+| `GET /api/v1/users` | Admin | The accounts with their permissions, role and grants, paged (6.10) |
+| `GET /api/v1/policies`, `/topics/:t/policy` | Viewer | Storage policies and the one a topic is bound to |
+| `GET /api/v1/signals` | Viewer | What needs attention across the nodes, with next steps (6.9) |
+| `GET /api/v1/records`, `/topics/:t/records/:c`, `/topics/:t/records/:c/value` | Editor, with `consume` on the topic | The record search (SSE), one record, its value as a file (6.7) |
 | `GET /api/v1/me` | Any session | Role, capabilities, permissions, locale, cluster identity |
 | `GET /api/v1/producers` | Viewer | The cluster's open producer streams, paged (6.8.1) |
 | `GET /api/v1/cluster`, `/api/v1/ring/vnodes` | Viewer | Nodes, ring, lease, machine versions, format markers; the vnodes, paged (6.8) |
+| `GET /api/v1/flags` | Viewer | Cluster flags, the rollback floor, segments per storage format (6.8) |
+| `POST /api/v1/flags/:f/enable`, `/flags/:f/pause`, each also `.../dry_run` | Admin | The flag mutations, under the contract of 10.4; an API token is refused them all |
 | `GET /api/v1/topics`, `/topics/:t/ranges`, `/topics/:t/segments` | Viewer | Topics, ranges and segments with per copy health, paged (6.3, 6.6) |
 | `GET /api/v1/groups`, `/groups/:g?topic=` | Viewer | Consumer groups, members, assignment, committed positions (6.5) |
 | `GET /api/v1/metrics/history` | Viewer | Per node per second series, as columns (6.2) |
 | `GET /api/v1/stream` | Viewer | SSE: overview deltas with resumable ids (10.5) |
 | `GET /api/v1/sessions`, `/api/v1/lockouts` | Admin | Active sessions by digest, locked accounts (6.10) |
+| `POST /api/v1/sessions/:digest/revoke`, `/users/:u/sessions/revoke`, `/lockouts/:u/clear`, each also `.../dry_run` | Admin | End one session or all of a user's, lift an account's lockouts (6.10, 10.4) |
+| `POST /api/v1/policies/:p/define`, `/policies/:p/delete`, `/topics/:t/policy/bind`, each also `.../dry_run` | Editor | The storage policy mutations, under the contract of 10.4; an API token is refused them all |
+| `POST /api/v1/topics/:t/delete`, also `.../dry_run` | Admin | Delete a topic with its ranges, segments and committed positions (10.4) |
 | `GET /health`, `/ready` | Public | |
 
-### 10.2 The rate limiter, which blocks everything else
+Every Viewer route, and `GET /api/v1/me`, also takes an API token in `Authorization: Bearer`: a long lived, read
+only credential for a machine, never above `viewer` whatever its owner's role (`Malachi.Auth.ApiToken`).
 
-The `:dashboard_auth` token bucket is consumed by **every authenticated request**, not only by
+### 10.2 The rate limiter, which blocked everything else
+
+This is what the split below fixed. The `:dashboard_auth` token bucket was consumed by **every authenticated request**, not only by
 logins (`dashboard.ex:268-271`). Configured at 10 per 60 seconds with continuous refill, that is ten
 requests then one every six seconds, **per IP**. Today's page survives only because it makes one long
 lived SSE connection. Two operators behind one NAT already interfere.
@@ -1202,9 +1318,14 @@ The split is the first item of work in this whole document:
 |---|---|
 | `POST /login`, `POST /token` | `:dashboard_auth`, unchanged, because brute force is real |
 | `/api/v1/*` | `:dashboard_api`, keyed by session rather than IP |
-| `/stream` | No bucket. One long lived connection |
+| Any route, with an API token | `:api_token`, keyed by the token's digest |
+| `/api/v1/stream` | One token when it opens. A user may have 8 open and a node 256; past that, 429 |
 
 ### 10.3 The API, and the gaps in priority order
+
+`docs/api/openapi.json` (OpenAPI 3.1) describes every `/api/v1` route and the login's, with the role each one
+takes (`x-required-role`), the events of each stream (`x-events`) and an example of every read. A test fails when a
+route, a role, an error type or a member of an answer is not in it.
 
 All new routes live under `/api/v1`. Errors are **RFC 9457 `application/problem+json`** with `type`
 as a **translation key** and the data in extension members, because `Malachi.I18n.locale/0` is node
@@ -1228,54 +1349,251 @@ Two more members recur, and the client renders both (#230):
   server's failure latch, the group coordinators and the lockout store are read at most once per
   `MALACHI_CONSOLE_SAMPLE_MS` (1000 by default) per node, however many operators look, and not at all
   while nobody does. A response from a sample carries `sampled_at`, and `stale: true` when a newer read
-  failed and an older sample is all there is.
+  failed and an older sample is all there is. The storage policy of one topic and the view a record search
+  opens with are asked of the broker each time.
+  One route is apart: the record a cursor names is found in the metadata read from the vnode that owns the topic, as
+  a send finds its route, because the record may be younger than any sample. It is one read per record someone opens,
+  and the sample answers when the vnode does not.
 
 | # | Endpoint | Unblocks | Note |
 |---|---|---|---|
 | 1 | Split the rate limit buckets | Everything | Not an endpoint, a precondition |
 | 2 | `GET /api/v1/me` | The whole shell | Role, permissions, locale, cluster identity. **Delivered (#228)** |
-| 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. Nothing exists |
-| 4 | `GET /api/v1/ranges/blocked`, `POST .../seal` | 6.4, #91 | #91 already carries the plan, including sealing at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
-| 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes` |
-| 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**; the four position numbers are a gap |
+| 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. **Delivered**, with the single record routes; live tail is a gap |
+| 4 | `GET /api/v1/ranges/blocked`, `POST /api/v1/topics/:t/ranges/:r/seal` | 6.4, #91 | **Delivered**, both at `admin`: the listing, and the seal as a mutation of 10.4 at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
+| 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes`; the flags and the rollback floor by `GET /api/v1/flags` |
+| 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**, with the records and bytes behind, the time lag and the headroom; the bytes left before the headroom changes are a gap |
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
 | 8 | `POST /api/v1/ranges/:id/split` | #30 | Plus the range map with sizes |
 | 9 | `GET /api/v1/topics/:t/segments` | 6.6 | Damaged and failed copies, under replication. **Delivered (#230)** under the topic; `ReplicaTracker` state is a gap |
-| 10 | `GET /api/v1/sessions`, `/lockouts` | 6.10 | **Listing delivered (#230)**; revoking is #234 |
+| 10 | `GET /api/v1/sessions`, `/lockouts` | 6.10 | **Delivered**: the listing (#230), and revoking and clearing as mutations (10.4) |
 | 11 | `GET /api/v1/metrics/history` | Sparklines without waiting | **Delivered (#230)**: columns per node, a closed list of series |
 | 12 | `GET /api/v1/i18n?locale=` | 12.2 | |
 | 13 | Per range load signal | 6.4's heatmap | #29. The hardest one: the measurement does not exist |
 | 14 | `GET /api/v1/producers` | 6.8.1 | The open producer streams. **Delivered (#275)**, across the cluster since #230 |
+| 15 | `GET /api/v1/signals` | 6.9 | **Delivered**: every check, `firing`, `ok` or `not_measured`. Vnodes without coordinators and a split behind the load are never measured yet, nor is the absence of blocked ranges or of a stopped sweep on a sharded control plane |
+| 16 | `GET /api/v1/users` | 6.10 | **Delivered**, with every ACL grant, at `admin` |
+| 17 | `GET /api/v1/policies`, `GET /api/v1/topics/:t/policy` | 6.3 | **Delivered**: the policies, and what one topic resolves to field by field |
 
 #### The design system's screens against the read API
 
 Every field the console prototype in the design system shows (page Malachi Console Prototype) was checked
-against the routes above for #230. The screens of other issues are left out: Records (#232), the mutation
-dialogs (#234), Settings and the shell's controls (#231), and Users, ACLs and Audit, which have their own
-routes. A field the client derives from what a route returns counts as served.
+against the routes above. Left out are Records, the mutation dialogs, Settings and
+the shell's controls, and Users, ACLs and Audit, which have their own routes. The console shows a GAP as
+not measured or not at all, never as a value it made up. A field the client derives from what a route returns counts as served.
 
 | Screen | Served | GAP |
 |---|---|---|
-| Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/stream`) | |
-| Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, signal summary, flush maximum |
-| Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace | Domain violations, the activity sparkline, retention in force, its source and last sweep (#194) |
-| Ranges | Key slice, state, lineage | Blocked ranges (#91), split and merge history, the keyspace map (#29) |
+| Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/api/v1/stream`) | |
+| Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, flush maximum |
+| Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace, domain violations | The activity sparkline, retention in force, its source and last sweep (#194) |
+| Ranges | Key slice, state, lineage; blocked ranges with where each copy ends, for an admin (`GET /api/v1/ranges/blocked`) | Split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
-| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range | The cursor token the cursor chip shows (#232), time lag, records behind, headroom |
+| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, records and sealed bytes behind, the time lag and the headroom state | The bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
-| Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (from `/ring/vnodes`), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
-| Signals | | The whole screen: no signal route yet |
-| Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), expiry | When a lockout began; MFA and last seen; strict ACL impact |
+| Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version; flag states, rollback floor and segments per storage format (`/flags`) | Failure tolerance, leader, term and commit per state machine, segments and disk per node, stability of each flag, upgrade status |
+| Signals | Every check with its severity, count, resources and next steps (`/signals`) | Vnodes without coordinators, a split behind the load |
+| Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), when it began, expiry | MFA and last seen; strict ACL impact |
 
 ### 10.4 Mutations
 
-Every control plane mutation has a **dry run**: `POST .../:dry_run` returns the exact plan (state
-machines touched, segments sealed, copies fenced, cursors moved, records affected) rendered as a
-diff, carrying the `raft_index` at which it was computed. The apply is a compare and set against that
-index and fails with "the cluster changed since the preview".
+Every state changing route of `/api/v1` is a mutation, served by one executor
+(`Malachi.Console.Mutation`) under one contract. A mutation is declared once in the route table
+(`Malachi.Console.Access.mutations/0`), and that declaration adds both of its routes, so no mutation exists
+without its dry run, and no other `/api/v1` row takes a method other than `GET`:
 
-Every mutating request is audited through `Malachi.AuditLog`, **including the dry run**, and the
-success toast carries a copyable audit id.
+| Route | Body | Does |
+|---|---|---|
+| `POST <object>/<action>/dry_run` | The change, without `expected` | Answers the exact plan, changes nothing |
+| `POST <object>/<action>` | The change, and the `expected` the dry run returned | Applies it, only against that state |
+
+The storage policy mutations are the first: `POST /api/v1/policies/:p/define` (`{"fields": {...}}`),
+`POST /api/v1/policies/:p/delete` (`{"force": bool}`) and `POST /api/v1/topics/:t/policy/bind`
+(`{"policy": name | null}`), all at `editor`. The dashboard's `PUT` and `DELETE` writes on `/policies/:p`
+and `/topics/:t/policy` are gone; its two reads stay. The CLI and the wire frames are unchanged.
+`POST /api/v1/topics/:t/ranges/:r/seal` (`{"offset": N}`) seals a blocked range, at `admin`: it gives data up for good.
+
+**The plan.** Every dry run answers the same members, whatever the mutation: `mutation`, `target`,
+`expected`, `plan` (`state_machines`, `changes` field by field, `segments_sealed`, `copies_fenced`,
+`cursors_moved`, `topics` as `{count, names}` with at most 100 names, `records` as `{count, relation}`)
+and `audit_id`. `records` is a floor (`relation: "gte"`) when the copies that would say exactly are out of
+reach, which is what the manual seal of a blocked range answers when a majority is gone. The policy
+mutations add `records_kept` and `segments_expiring`, an estimate from this node's sampled metadata at
+`sampled_at`; with no fresh sample they are `null` and the plan says `"estimate": "unavailable"`.
+
+**Compare and set on the objects, not on an index.** `expected` is the state of the objects the change
+depends on, in JSON the client sends back unchanged: a policy's definition, the topics bound to a policy a
+deletion would leave without one (as a count and a SHA-256 digest), a topic's binding (its root range, which
+tells a topic apart from one deleted and created again under its name, and its policy). Defining a policy
+expects its definition alone: it touches the policy store only, so the vnodes holding the topics bound to it
+are read to describe its effect and, when they do not answer, the plan says so instead of refusing. The apply plans again from fresh state, read
+linearizably from the state machine that owns each object, never from a cache:
+
+* no `expected`: `428 errors.mutations.expected_required`;
+* a different one: `409 errors.mutations.state_changed`, with `changes: [{path, expected, actual}]` and
+  no new `expected`, so a client previews again rather than applying blindly;
+* the same: the change is submitted with the server's own expectation, which the owning state machine
+  checks in the same command that changes it (machine version 17). A refusal there means the state moved
+  between the check and the commit, answered with the same `409`, or with `changes: []` and
+  `reason: "changed_and_restored"` when it has moved back since. It may also be the request's own command:
+  `ra` sends it again to the next member of a vnode when the one it asked goes down, and the first may have
+  committed it. So for a delete or a bind, whose commands go to a vnode, the answer is
+  `503 errors.cluster.control_plane_unavailable` with `reason: "outcome_unknown"` instead when planning again finds
+  what the request asked for (the topic it deleted gone, or another topic created under its name since; the topic
+  bound to the policy asked for under the same root), and equally when planning again fails or crashes, since it
+  then cannot tell;
+* a refusal that may follow a commit (a timeout, a broker or a leader lost mid-call, its node down or shut down,
+  directly or behind a vnode) keeps its own problem type and carries `reason: "outcome_unknown"` beside it. So does a
+  member that was not running (`noproc`, `system_not_started`): that answer is only the last server tried, after the
+  members before it, a leader that took the command and went down among them, were passed over;
+* a crash of the apply itself (a raise, an exit or a throw) is `503 errors.cluster.control_plane_unavailable`
+  with `reason: "outcome_unknown"` and the `audit_id`, since the change may have been made before it; the crash is
+  logged with its trace;
+* a raise while planning again after a refusal of any other change is `500 errors.http.internal` with the
+  `audit_id`: its command is never sent again, so the refusal proves nothing was applied.
+
+An index would refuse an apply for any change anywhere in the cluster; the object's own state refuses it
+only for a change that matters to it, and a value that moved and came back leaves the plan exact. A
+change that spans two state machines (binding a topic to a policy defined elsewhere) checks the second
+before it submits to the first; the window between them is documented in `Malachi.Policies`.
+
+**The seal of a blocked range** is the one mutation that acts outside the state machine, so three things differ.
+What it depends on is on the replicas' disks as well as in the vnode: `expected` holds the topic's root, the
+segment, the offset, where the next segment starts and what every replica answered, silent ones included, and
+each fence compares its copy with that in the call that closes it. It runs on the node that leads the topic's
+vnode, in a task a disconnected client does not stop. And a fence has no inverse: a seal that fails after its first
+one answers `409 errors.ranges.seal_interrupted` with its `cause`, or `errors.cluster.control_plane_unavailable` when
+the vnode did not answer, never `state_changed`, which says that nothing was applied. It leaves the range blocked with
+fenced copies, which a new dry run shows and a new apply finishes. Its plan adds `acknowledged_loss` (`none` or
+`unknown`), `offsets_declared_lost`, `silent_replicas`, `groups_ahead` and `groups_beyond`; an unknown loss and
+each group of `groups_beyond` must be accepted in the body (`accept_unknown_loss`, `accept_groups_beyond`), or the
+apply is `409 errors.ranges.loss_not_accepted` with nothing fenced.
+
+**Deleting a topic** (`POST /api/v1/topics/:t/delete`, body `{}`, at `admin`) is one command to the topic's vnode, whose
+plan is read on the node that leads it:
+
+* `expected` is `{"root", "ranges", "segments", "sealed": {"records", "bytes"}, "groups": {"count", "digest"}}`. The
+  root range is checked by the command itself (machine version 20), so a topic created again under the name survives
+  with `409 state_changed`; the rest is compared before the command is submitted. What the active segments hold is
+  left out, since every write changes it, but a segment that rolls or expires does change `expected`.
+* The plan adds `ranges` and `segments` as `{active, total}`, `bytes` as `{count, relation}`, `groups` as
+  `{count, names}` with at most 100 names, `silent_replicas`, and `acls_kept`, how many grants cover the name and stay
+  (`null` when they could not be read). `records` is `eq` when every replica of every active segment said where its
+  copy ends, and `gte` otherwise. `bytes` counts the sealed segments of one copy, so it is `gte` while one is active.
+* `views_refresh_ms`, beside the plan and in the result, is how often a node renews its view: until it does it may
+  acknowledge a write for the deleted topic, which goes with it. Nothing is sealed first.
+* A held topic is `409 errors.topics.legal_hold` on both routes, a missing one `404 errors.topics.not_found`, one a
+  split is moving `503 errors.cluster.control_plane_unavailable` with `migrating` or `split_in_progress`. A commit
+  that failed without a refusal of the vnode's is the same `503` with `outcome_unknown`.
+
+**Sending a record** (`POST /api/v1/topics/:t/records/send`, at `editor`) stores one record in the topic, for trying a
+topic out or repairing it by hand. It is no producer: it has no stream, no sequence and no deduplication.
+
+* The body is `key` (`null` or left out for none), `value` and `headers`, each a `{encoding, data}` as the record reads
+  answer them. A `null` value is refused, and so is a `malachi-expires-at-ms` header, which the broker sets itself.
+* It takes the topic's `produce` permission besides the role. That is asked right after the body is read and before
+  anything else, so the refusal is the same whether or not the topic exists. With authentication disabled there is
+  nobody to hold a permission, and it is refused.
+* `expected` is `{"topic": {"root"}}`: a topic created again under the name is another one, while a range that split
+  since the preview only moves the record to the child that owns its key. The plan's `record` says the range it goes to, the
+  sizes and the time to live the broker will stamp.
+* The append goes to the broker that leads the range. A refusal that proves nothing was stored (another leader, a
+  sealed segment) is tried again at most twice, a second apart; anything else ends as
+  `503 errors.records.send_unknown` with `reason: "outcome_unknown"`, and is never tried again: a second append could
+  store the record twice.
+* Only the apply spends the sender's publish quota, the one the wire protocol charges on the same node.
+* The result is the record's range, offset, cursor and time. The audit entries and the logs hold sizes and counts,
+  never the key, the value or a header.
+
+**Sessions and lockouts**, all at `admin`:
+
+| Route | Body | `expected` |
+|---|---|---|
+| `POST /api/v1/sessions/:digest/revoke` | `{}` | `{"session": {username, node, created_at}}`, or `null` when there is none |
+| `POST /api/v1/users/:u/sessions/revoke` | `{}` | `{"has_sessions": bool, "unreached_nodes": [...]}` |
+| `POST /api/v1/lockouts/:u/clear` | `{}`, or `{"ip": "10.0.0.7"}` for one address | `{"count", "digest", "addresses": {ip: {attempts, locked_until}}}`, the first 100 addresses |
+
+A target that is not there is a state, not an error: the dry run is `200` with an empty plan, and an apply that expected
+it is `409`. The digest in the path is only compared with the digests of the sessions each node holds; it is not a
+credential anywhere.
+
+A session lives on one node, so these two ask every node, and "no such session" needs every answer. A member of the
+cluster that did not give one, suspect and dead members included, makes it `503 errors.http.unavailable` with
+`unanswered_nodes` and `unsupported_nodes`; a session that was found is revoked whoever else is missing. Revoking all
+of a user's sessions acts on the nodes that answer and names the rest, in the plan (which `expected` then accepts)
+and in the result (`complete: false`). Its `expected` leaves the sessions themselves out: an account that logs in
+all the time could otherwise never be revoked. A node lost while it revokes is `503 errors.sessions.node_unavailable`
+with `reason: "outcome_unknown"`. Revoking closes the session's wire connection (`connections_closed`) and ends its
+event streams within ten seconds, and `own_session` says the caller is about to sign themselves out.
+
+Lockouts are replicated: the plan is a linearizable read and the change one command that already existed, with no
+expectation of its own, so a lockout applied between the two is cleared with the others. `attempts_reset` counts the
+addresses not locked out yet whose failed attempts are forgotten too.
+
+**Audit.** An entry is written durably before anything is acted on, `:mutation_dry_run` or
+`:mutation_requested`, refusals from the plan on included; when it cannot be written, the answer is `503
+errors.mutations.audit_unavailable` and nothing happens. Its id is the response's `audit_id` (the success
+toast's copyable id), and the outcome entry of the change (such as `:policy_defined`) carries the same
+id. Refusals before any work (origin, body, malformed request) are recorded without the wait. What an
+entry records is the server's: names checked as audit text, the server's values, and of what a client
+sent only sizes and counts.
+
+Every error answer after the request entry also writes a `:mutation_failed` outcome on the node that served
+it, with the problem the client got and `outcome_unknown` exactly when that answer carries
+`reason: "outcome_unknown"`: a crash, a refusal that may follow a commit, or a stale refusal of a delete or a bind
+whose new plan finds what the request asked for or cannot say. Any other stale refusal proves nothing of the request
+was committed. Most
+changes write their own failure outcome as well; the two are told apart, the answer the client got and what the
+change recorded. A stale refusal found before the apply (`409` at the check) writes none: its request entry is
+already the failure.
+
+**Reading the audit.** `GET /api/v1/audit` (at `admin`) lists the dry runs and applies, newest first, gathered
+from every node and merged on `{timestamp, node, audit_id}`. It filters by `mutation`, `kind` (`dry_run`,
+`apply`), `outcome` (`success`, `failure`) and `actor`; any other value, or a parameter given twice, is `400`. A
+page is at most 200 rows (the console asks 50), and each node walks at most 10,000 entries of its index for it,
+so a page can come back empty with a `next_page_token`: the console continues it only when asked. `total` is
+`eq` only for a first page every node finished. A row's `outcome` is `failure` when its request was refused or an
+outcome linked to it on the same node failed, `success` otherwise, so the two filters split the list.
+`outcomes_elsewhere` marks the mutations whose outcomes are written on other nodes (a session's holding node,
+a seal's vnode leader), which only `GET /api/v1/audit/{audit_id}` gathers: the filter cannot see a failure
+written only there, the one blind spot of `outcome=failure`. A revoke of every session whose nodes were already
+unreached at plan time is a `success`, with `unreached_nodes` in its details. With authentication disabled the
+anonymous subject is admin, so the audit is open, as the sessions listing is.
+
+**The console's side.** No dry run is sent until Preview, and the dialog confirms as the plan's blast radius
+asks, never as a fixed list of dangerous verbs:
+
+| Rung | Mutations | Confirmation |
+|---|---|---|
+| Light | `flags.pause`, `lockouts.clear`, `flags.enable` with no rollback floor | Apply, then 5 seconds to undo before it is sent |
+| Credential | `sessions.revoke`, `users.revoke_sessions` | Apply, sent at once: a closed tab must never leave a session alive |
+| Consequence | `policies.define`, `policies.delete`, `topics.policy.bind` | What it does, from the plan, and 5 seconds to undo; the name typed when it discards records, when the count is a floor or unavailable, or when a delete leaves bound topics |
+| Irreversible | `topics.delete`, `flags.enable` with a rollback floor | An alert dialog, the name typed exactly, no undo |
+| Send | `topics.records.send` | Send, at once and with no undo; an outcome nobody knows leads to Records, never to a second send |
+
+A change waiting out its undo window is the browser's only: leaving the page asks first, and a logout, a `401` or
+another account signing in drops it, unsent, saying so. Before it is sent, `/api/v1/me` is read and it goes only
+while the same account answers; the milliseconds between that answer and the apply are the one gap left. The
+server plans again and compares `expected` when it arrives, so nothing stale applies, but an estimate outside
+`expected` (`records_kept`, `segments_expiring`) may have moved: the notice shows the apply's own result. An apply
+once sent is never aborted, not by a logout either; its outcome is said by a notice that carries the `audit_id`,
+copyable and linked to its entry in Access > Audit, even when the dialog is gone. A `409` names what moved, by the
+path of `expected`, and offers Preview again; an answer that may have applied says to look again and offers a
+reload, never a retry. An API token is offered no change at all (`/api/v1/me` says `read_only`), and the top bar
+says the credential is read only.
+
+**Who.** An API token is read only: every mutation refuses it before its role is looked at,
+`403 errors.auth.read_only_token`, whoever owns it. A mutation takes `application/json` only and refuses
+`Sec-Fetch-Site: cross-site` and `same-site` (section 11), both before its body is read. With
+authentication disabled, a mutation is served only to a request addressed to `localhost` or an IP literal
+(`403 errors.auth.host_rejected` otherwise), which keeps a page reached through DNS rebinding from changing
+anything; it is not access control.
+
+**Cost.** A body is at most 64 KiB with its length stated, read against one deadline for the whole of it
+(`413`, `408`, and `411` for a chunked body, whose pieces would each restart the server's wait, all closing
+the connection). A dry run spends the session's request budget like any request (there is no
+separate bucket); a policy dry run reads every vnode once for the bound topics and judges retention over
+the sample restricted to those topics, in one pass.
 
 ### 10.5 The stream
 
@@ -1309,34 +1627,62 @@ Required corrections to the current stream:
   `dropped` the exact count lost, and one the server does not recognise a `gap` with reason `unknown` and
   `dropped: null`; both are followed by a `snapshot` to resynchronise from. A client without an id starts
   from a `snapshot` whose id is the sequence it is current as of. One id is enough for the overview, and a
-  record tail (#232) puts its position in the events the ring keeps, so the same id resumes it. While no
+  record tail does **not** ride this stream: the hub sends every event to every subscriber, and this stream is
+open to a `viewer`, who may not read records. A tail is a record search (`GET /api/v1/records`), with its own
+ids. While no
   stream is open the node samples nothing, so a client that returns after a quiet period receives what
   changed during it as one delta.
+- **Whether the node serves travels with the overview.** `serving` says whether this node takes reads and writes, and
+  names the checks that fail: `broker`, `metadata_read`, `control_plane`, `replica_floor` and `active_segments`
+  (`Malachi.Console.Serving` says when each fails). A `snapshot` has it, null until the node first found out, and an
+  `overview` or an `error` only when it changed. The stream being open says nothing of this, which is why the live
+  indicator reads both. It is not readiness: `/ready` answers a load balancer and stays as it was. The checks are made
+  every 15 seconds, once for every tab, and beside the hub, which never waits for them. What follows from that:
+  - a control plane without a quorum is told up to 25 seconds after it lost it, the other failures up to 15, and a
+    recovery up to 15. A broker that stopped is told after two missed reads, about two seconds;
+  - one range that cannot take a write is enough for the node to say it does not take writes, and so is one metadata
+    vnode without a quorum, although the topics of the others still work;
+  - a disk that broke and that nothing has written to yet still looks well;
+  - with more than one data plane shard, only the first one's active segments are looked at.
 - A single sampler broadcasting through `:pg` or a `Registry`, replacing today's per connection
   `GenServer.call` into `Malachi.LogBroker` on every tick. **Delivered (#230)** as
   `Malachi.Console.StreamHub`, one per node, sending each event to its subscribers directly; a subscriber
-  that falls 100 events behind drops what is queued and resumes from the ring. The legacy dashboard
-  `/stream` keeps its per connection call until #231 retires the dashboard. That call is on the hot produce and
-  consume path, so today every open tab taxes the data plane once a second, and it does so hardest
-  during an incident, when the most people are watching.
+  that falls 100 events behind drops what is queued and resumes from the ring. The page before the
+  console made that call for each connection, on the hot produce and consume path, so every open tab taxed the
+  data plane once a second.
+- The metadata a sample needs is not copied out of the broker each time: `Malachi.Console.MetadataMirror` keeps a
+  copy for the console and asks only for what changed since its last read. What a screen shows of it (the topics'
+  summaries, the structure without segments, one topic's segments) is worked out once for every tab, and again only
+  when the metadata changed.
 
 **Gap events are reported by the server**, because the client cannot subtract cursors:
 `{type: "gap", from, to, dropped | null, reason}`, rendered as a full width seam in the record list.
 `dropped: null` renders as "unknown", never zero.
 
-A scan stream carries five frame kinds, following Redpanda Console's `oneof`, so progress, phase and
-completion share one channel with the rows:
+A scan stream (`GET /api/v1/records`) carries seven frame kinds, following the frame kinds of Redpanda
+Console's search stream, so progress, phase and completion share one channel with the rows:
 
 | Frame | Carries |
 |---|---|
 | `data` | The records |
-| `phase` | A human name for what the scan is doing now |
-| `progress` | Records scanned, bytes scanned |
-| `done` | Elapsed, **cancelled or exhausted**, scanned totals, next cursor |
-| `error` | The reason |
+| `phase` | The ranges the scan waits on, and whether it still seeks the start of a timestamp search |
+| `progress` | `matching`, `scanned`, `consumed_bytes`, `elapsed_ms`, `next` |
+| `gap` | A stretch retention or a purge removed, or one declared lost when its segment sealed: `from` and `to` as record cursors, `dropped` (null when unknown), `exact` (false when `dropped` is a ceiling), `reason` |
+| `seam` | A range read to its end, and the ranges it split or merged into, which the scan goes on with |
+| `done` | Why it ended, the totals, `next` |
+| `error` | A translation key, `next` |
 
-`done` carrying an explicit cancelled flag is what makes the distinction in 6.7 real rather than
-inferred, and the next cursor on the same frame is what makes Stop resumable.
+`done` says why the scan ended, and only `exhausted` means the end of the data. The others are stops:
+`limit`, `scan_budget` and `time_limit` (one request read 256 MiB or for 60 s), `revoked` (the user may no
+longer read the topic), `node_unavailable` (a node that reads a range did not answer), `lineage_changed`
+(a range split or merged after the search was planned: resuming plans again and reads on into the ranges
+that continue it). That is what makes the distinction in 6.7 real rather than inferred, and the `next` on
+the same frame is what makes Stop resumable. A scan stops for its budget only once it moved, so resuming always goes further; an empty page
+never ends one. `data`, `gap`, `seam`, `phase` and `progress` carry as `id:` the `next` of that point and
+how many records the `limit` still owes, so a reconnect does not start the count again. `done` and `error`
+carry the id `end`, and a reconnect with it is answered `204`: the client stops instead of paging on its own.
+The stream opens with `retry: 5000`. A client that goes away gets nothing more, and resumes from the last
+`next` it saw.
 
 **Progress frames double as the keep alive, and tick faster when the query is slower.** Redpanda
 sends one every 30 seconds normally and **every second while a filter is active**, with the reason
@@ -1357,19 +1703,20 @@ and a 6.4 MB generated blob respectively, and in a repository that works through
 committed bundle guarantees a binary merge conflict on every front end branch.
 
 Malachi's equivalent: `priv/static/console/` exists in git holding only a `.gitignore` with `*`,
-`mix release` copies whatever is there, and CI builds and injects the bundle. `mix test`,
+`mix release` copies whatever is there, and the image build puts the bundle there in a stage of its own (`make
+console` does the same for a checkout). `mix test`,
 `mix release` and a source build all keep working with no Node on the machine.
 
 **A missing bundle is not fatal.** Redpanda has a `serveFrontend: false` switch so the same binary
 runs headless against a dev server, and it hard fails at boot when serving is on and `index.html` is
-absent. Malachi takes the switch and not the hard failure: with no bundle present the route answers
+absent. Malachi takes the switch (`MALACHI_CONSOLE_ENABLED`) and not the hard failure: with no bundle present the route answers
 honestly and says the console was not built, which is the same rule as P1 applied to the server.
+
+Redpanda also replaces markers in `index.html`, one of them so that a reverse proxy prefix works without a rebuild.
+Malachi serves the file as it was built, with one ETag on every node; the console lives at the root of a host name.
 
 Three smaller mechanisms are adopted with it:
 
-- **The SPA is bootstrapped by byte replacing markers in `index.html`**, not by a configuration fetch
-  before first render. Redpanda substitutes a features marker once at boot and a base path marker per
-  request, the latter so a reverse proxy prefix works without rebuilding.
 - **Every asset is hashed once at startup and the SHA-256 of its content is its ETag**, so a 304
   costs nothing and every node of a cluster answers with the same validator. Redpanda serves
   everything with `public, max-age=900, must-revalidate`; Malachi departs from that because a Vite
@@ -1401,16 +1748,17 @@ different ranges are not comparable.
 
 | Concern | Decision |
 |---|---|
-| CSP script | `script-src 'self'`, no `unsafe-inline`, no `unsafe-eval`. Achievable because a Vite build emits no inline script, provided `@vitejs/plugin-legacy` stays out. #38 made this the default for the dashboard and the console, which share one policy (`Malachi.Dashboard.SecurityHeaders`) |
-| CSP style | `style-src 'self'`, the default since #38. Styles a component sets through the DOM (`element.style`, as React does) are not affected by the directive; a `<style>` element or a `style` attribute in markup is. If a bundle ever needs one, that is decided with evidence from the real bundle (the violations a browser reports), and the path is a per request nonce with an `index.html` placeholder, decided **before** components are written, because retrofitting means touching every use site |
-| Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self' data:`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
-| Transport | The console gets TLS. Today it is plain HTTP (#70), which also caps the browser at HTTP/1.1 and its six connections per origin |
+| CSP script | `script-src 'self'`, no `unsafe-inline`, no `unsafe-eval`. Achievable because a Vite build emits no inline script, provided `@vitejs/plugin-legacy` stays out. The policy is one for the whole HTTP port (`Malachi.HTTP.SecurityHeaders`) |
+| CSP style | `style-src 'self'`, with no nonce. Styles a component sets through the DOM (`element.style`, as React does) are not affected by the directive; a `<style>` element or a `style` attribute in markup is. The components that need one were replaced (section 14), and the browser suite fails on any violation the browser reports |
+| Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self'`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
+| Transport | HTTPS with the node's certificate wherever the node has TLS, and never a client certificate. HTTP/2 stays off, so a browser keeps to HTTP/1.1 and its six connections per origin |
 | Auth | `Authorization: Bearer` as the single primary mechanism for all three clients, with SSE consumed through `fetch` rather than the native `EventSource`, which cannot set a header. The cookie remains a browser login convenience |
-| CSRF | A required custom header on every state changing method, since a cross site form cannot send one. `SameSite=Strict` alone is not the only brake wanted |
+| Terminal login | The authorization code flow with PKCE: approved in the console by whoever is signed in there, returned on a loopback port or pasted. No password, token or code is ever a process argument. The session is one of its own, with the role of whoever approved it ([authentication](../guides/authentication.md#signing-in-from-a-terminal)) |
+| CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.HTTP.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
 | Static serving | Only from the manifest built at startup, looked up by exact path, never a catch all over `priv/`. `Plug.Static` was measured against this contract and rejected: it serves brotli to `br;q=0`, matches `If-None-Match` only byte for byte, sets one `Cache-Control` for every file, and follows symlinks below its `:only` prefix |
 | Sobelow | Adding Plug wakes `Config.CSP`, `Config.HTTPS`, `XSS.SendResp` and `Traversal.SendDownload`, and `.sobelow-conf` sets `exit: "high"`. The first pull request will break CI for reasons unrelated to the feature unless this is handled first |
 
-Two pre existing defects must be fixed before the console lands, in their own commits:
+Two defects of the page before the console had to be fixed first, and both are gone with it:
 
 1. **The one byte `Content-Length` overrun** in 14 of 17 senders in `dashboard.ex`, caused by the
    heredoc's trailing newline after the interpolated body. It is latent only because the socket
@@ -1500,11 +1848,11 @@ Each phase ends with something an operator can use, and each is a separate pull 
 | Phase | Content | Ends when |
 |---|---|---|
 | **0. Preconditions** | Split the rate limit buckets; fix the `Content-Length` overrun; bound header parsing; `COPY priv priv` in the Dockerfile; pin CI Node to 22.12 or later | The existing dashboard still passes its 120 security tests |
-| **1. Transport** | `Malachi.Console.Endpoint` on Bandit with Plug, on a second port, leaving `dashboard.ex` untouched | Static assets, keep alive, ETag, precompressed `.br` and `.gz`, and the SPA fallback all serve correctly |
+| **1. Transport** | `Malachi.Console.Endpoint` on Bandit with Plug, on a second port, leaving `dashboard.ex` untouched. **Delivered** | Static assets, keep alive, ETag, precompressed `.br` and `.gz`, and the SPA fallback all serve correctly |
 | **2. Read API** | `/api/v1/me`, `/cluster`, `/topics` with its ranges and segments, `/groups`, `/metrics/history`, and the corrected stream. **Delivered by #228 and #230** | The terminal UI could be written against it |
-| **3. Web console** | Sections 6.1 to 6.3, 6.6, 6.8 to 6.11 | It replaces `/` and the legacy page is deleted |
-| **4. Records** | The read by cursor API and section 6.7 | An operator can find a record without writing a consumer |
-| **5. Terminal UI** | `malachi-tui-core`, then the sections in number order | A single static musl binary ships in the release tarball |
+| **3. Web console** | Sections 6.1 to 6.3, 6.6, 6.8 to 6.11 | It replaces `/` and the legacy page is deleted. **Delivered**, except the keyspace map |
+| **4. Records** | The read by cursor API and section 6.7. **Delivered**, with what 6.7 leaves out | An operator can find a record without writing a consumer |
+| **5. Terminal UI** | `malachi-tui-core`, then the sections in number order. **Delivered**, as section 15 says | A single static musl binary ships in the release tarball |
 | **6. Mutations** | Dry run, apply with compare and set, audit, and #91, #30, #194 | A blocked range can be resolved from the interface |
 | **7. Keyspace map** | The per range load signal (#29), then section 6.4 | Split activity is visible |
 | **8. Workspace** | Section 7.1 to 7.6, in the browser | Tabs, tree and layout persist |
@@ -1512,6 +1860,38 @@ Each phase ends with something an operator can use, and each is a separate pull 
 
 Phases 1 through 4 are the minimum that makes Malachi demonstrable to a paying customer, and they
 are what row 11 of #183 is actually asking for.
+
+---
+
+## 14. What the console decided
+
+What was open in this document, or was decided against it, when the web console was built.
+
+| Decision | Why |
+|---|---|
+| One HTTP port, 4041, for the console, its API, health and metrics | Two ports split one origin's cookie and one operator's firewall rule for nothing, and TLS has one listener to reach. The names of the settings stay `MALACHI_DASHBOARD_*`, which operators already set |
+| `style-src 'self'` with no nonce | A nonce makes `index.html` differ on every request, which costs its ETag. The price is the components that inject a `<style>`: `sonner` gave way to the Base UI toast, the shadcn chart primitive to Recharts alone, and `CSPProvider` tells Base UI to insert none |
+| A table and a sidebar of our own | The DiceUI item is written against TanStack Table 8, and the shadcn sidebar brings a cookie and a sheet for phones of its own. What the screens need of either is small, and writing it was shorter than taking the rest out |
+| Native selects in forms and filters | One control that every assistive technology and phone already knows. The command palette covers searching a long list |
+| Controls that change the cluster are shown disabled, with the reason | The role that is missing, or that the console does not do it yet. The control stays reachable by keyboard (`aria-disabled`), so the reason can be read |
+| The API described by hand in `docs/api/openapi.json`, checked against real answers | A test compares its routes and roles with `Malachi.Console.Access.routes/0` and validates what the API answers. The console's types come from it through a small script of the repository (`assets/scripts/generate-types.mjs`): the console needs the types and no generated client |
+| Signals are a query, not a state the cluster keeps | Every node says what it measured when somebody asks. What no node measured is "not measured", never well |
+| Initial load at most 250 KiB compressed, screens loaded when opened | The build fails past it |
+| Not served under a path prefix | See 10.6 |
+
+---
+
+## 15. What the terminal UI decided
+
+| Decision | Why |
+|---|---|
+| The login is approved in the browser | An operator's host then holds no password and no API token, and whatever the console's login learns, the terminal has |
+| The terminal's session has the role of whoever approved it, and approves no other terminal | Whoever is on call over SSH has to act there and not only look. A code given away by mistake then costs all the approver may do: the page that asks says so, the audit entry of each request, of each account or permission it changed and of each record it sent names the session and that it is a terminal's, and an administrator can end it |
+| `p` pauses and `[` `]` change the view | `p` already pauses in the web console, and one key with two meanings across the surfaces teaches the wrong thing |
+| No `commands.json` | The commands are one table in `malachi-tui-core`, which the dispatcher, the help, the hints, the palette and the clicks read. The names come from the catalog both surfaces share. A file for both waits for the workspace, which needs it |
+| A static binary in the image and in each release | `docker exec` is how a container is reached, and a host outside one needs no runtime |
+| No provenance attestation | Its permission (`id-token`) is held by two workflows alone. The archives carry digests |
+| Plain HTTP to another machine is refused by default | The session would cross the network in the clear |
 
 ---
 

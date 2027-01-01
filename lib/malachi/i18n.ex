@@ -129,13 +129,9 @@ defmodule Malachi.I18n do
       "pt_BR" => "✅ Sistema de métricas iniciado",
       "en_US" => "✅ Metrics system started"
     },
-    dashboard_started: %{
-      "pt_BR" => "🌐 Malachi Dashboard rodando em http://localhost:%{port}",
-      "en_US" => "🌐 Malachi Dashboard running at http://localhost:%{port}"
-    },
     console_started: %{
-      "pt_BR" => "Console do Malachi servindo em http://localhost:%{port}",
-      "en_US" => "Malachi console serving at http://localhost:%{port}"
+      "pt_BR" => "Console do Malachi servindo em %{scheme}://localhost:%{port}",
+      "en_US" => "Malachi console serving at %{scheme}://localhost:%{port}"
     },
     console_bundle_absent: %{
       "pt_BR" =>
@@ -151,38 +147,62 @@ defmodule Malachi.I18n do
     },
     console_listen_failed: %{
       "pt_BR" =>
-        "Console não abriu a porta %{port} (%{reason}). O broker segue sem console; libere a porta ou " <>
-          "defina MALACHI_CONSOLE_PORT e reinicie",
+        "O endpoint HTTP não abriu a porta %{port} (%{reason}). Sem ele o nó não tem /health, /ready nem " <>
+          "/metrics, então o boot para aqui; libere a porta ou defina MALACHI_DASHBOARD_PORT e reinicie",
       "en_US" =>
-        "Console could not listen on port %{port} (%{reason}). The broker carries on without a console; " <>
-          "free the port or set MALACHI_CONSOLE_PORT and restart"
+        "The HTTP endpoint could not listen on port %{port} (%{reason}). Without it the node has no /health, " <>
+          "/ready or /metrics, so the boot stops here; free the port or set MALACHI_DASHBOARD_PORT and restart"
+    },
+    console_tls_off: %{
+      "pt_BR" =>
+        "O console serve HTTP puro porque MALACHI_DASHBOARD_TLS=false, embora este nó atenda os clientes por TLS: " <>
+          "senhas e sessões passam em texto claro nessa porta. Remova a variável quando sondas, coletores e proxies " <>
+          "usarem HTTPS",
+      "en_US" =>
+        "The console serves plain HTTP because of MALACHI_DASHBOARD_TLS=false, although this node serves its clients " <>
+          "over TLS: passwords and sessions cross that port in the clear. Unset it once probes, scrapers and proxies " <>
+          "use HTTPS"
+    },
+    console_plain_http_refused: %{
+      "pt_BR" =>
+        "Uma requisição HTTP pura de %{address} foi recusada na porta do console, que serve HTTPS. Mude a URL dessa " <>
+          "sonda, coletor ou proxy para https://, ou defina MALACHI_DASHBOARD_TLS=false enquanto isso. Este aviso sai " <>
+          "no máximo uma vez por minuto",
+      "en_US" =>
+        "A plain HTTP request from %{address} was refused on the console's port, which serves HTTPS. Change the URL " <>
+          "of that probe, scraper or proxy to https://, or set MALACHI_DASHBOARD_TLS=false meanwhile. This warning is " <>
+          "logged at most once a minute"
     },
     dashboard_cookie_plain: %{
       "pt_BR" =>
-        "Cookie de sessão do dashboard sem Secure. O listener serve HTTP puro; defina " <>
+        "Cookie de sessão do console sem Secure. O listener serve HTTP puro; defina " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true se um proxy terminar TLS na frente dele",
       "en_US" =>
-        "Dashboard session cookie is not marked Secure. This listener serves plain HTTP; set " <>
+        "Console session cookie is not marked Secure. This listener serves plain HTTP; set " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true when a TLS-terminating proxy sits in front of it"
+    },
+    dashboard_cookie_secure_https: %{
+      "pt_BR" => "Cookie de sessão do console marcado como Secure, e HSTS conforme configurado: esta porta serve HTTPS",
+      "en_US" => "Console session cookie is marked Secure, and HSTS is sent as configured: this port serves HTTPS"
     },
     dashboard_cookie_secure: %{
       "pt_BR" =>
-        "Cookie de sessão do dashboard marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
+        "Cookie de sessão do console marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
           "frente: alcançado direto por HTTP, o navegador descarta os cookies e todo login é recusado como " <>
           "se a página tivesse expirado",
       "en_US" =>
-        "Dashboard session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
+        "Console session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
           "reached directly over HTTP, the browser drops the cookies and every login is refused as if the " <>
           "page had expired"
     },
     dashboard_cookie_secure_over_plain: %{
       "pt_BR" =>
         "Cookie Secure emitido, mas a requisição chegou com X-Forwarded-Proto: %{proto}. Se o navegador " <>
-          "alcança o dashboard por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
+          "alcança o console por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
           "página tivesse expirado",
       "en_US" =>
         "Issued a Secure cookie, but the request arrived with X-Forwarded-Proto: %{proto}. If the browser " <>
-          "reaches the dashboard over plain HTTP it drops the cookies and every login is refused as if the " <>
+          "reaches the console over plain HTTP it drops the cookies and every login is refused as if the " <>
           "page had expired"
     },
     dashboard_cookie_plain_over_https: %{
@@ -195,11 +215,11 @@ defmodule Malachi.I18n do
     },
     dashboard_csp_weak_override: %{
       "pt_BR" =>
-        "MALACHI_DASHBOARD_CSP permite código inline ou eval (%{csp}). Isso reabre o dashboard a script " <>
+        "MALACHI_DASHBOARD_CSP permite código inline ou eval (%{csp}). Isso abre o console a script " <>
           "injetado; remova 'unsafe-inline', 'unsafe-eval' e 'unsafe-hashes' ou deixe a variável sem valor " <>
           "para usar a política padrão",
       "en_US" =>
-        "MALACHI_DASHBOARD_CSP allows inline code or eval (%{csp}). That reopens the dashboard to injected " <>
+        "MALACHI_DASHBOARD_CSP allows inline code or eval (%{csp}). That opens the console to injected " <>
           "script; drop 'unsafe-inline', 'unsafe-eval' and 'unsafe-hashes', or leave the variable unset for the " <>
           "default policy"
     },
@@ -251,6 +271,14 @@ defmodule Malachi.I18n do
       "pt_BR" => "Papel de console do usuário '%{username}' alterado para %{role}",
       "en_US" => "Console role of user '%{username}' set to %{role}"
     },
+    api_token_created: %{
+      "pt_BR" => "Token de API somente leitura '%{name}' criado para o usuário '%{username}'",
+      "en_US" => "Read-only API token '%{name}' created for user '%{username}'"
+    },
+    api_token_revoked: %{
+      "pt_BR" => "Token de API '%{name}' do usuário '%{username}' revogado",
+      "en_US" => "API token '%{name}' of user '%{username}' revoked"
+    },
     default_user_role_pending: %{
       "pt_BR" => "Usuário padrão '%{username}' não criado: ele tem papel de console e %{reason}",
       "en_US" => "Default user '%{username}' not created: it carries a console role and %{reason}"
@@ -275,6 +303,12 @@ defmodule Malachi.I18n do
     policy_deleted: %{
       "pt_BR" => "🗑️ Política de armazenamento %{policy} removida por %{actor}",
       "en_US" => "🗑️ Storage policy %{policy} deleted by %{actor}"
+    },
+    blocked_range_sealed: %{
+      "pt_BR" =>
+        "🔒 Range %{range} do tópico %{topic} selado por %{actor} no offset %{offset}; %{lost} offsets declarados perdidos",
+      "en_US" =>
+        "🔒 Range %{range} of topic %{topic} sealed by %{actor} at offset %{offset}; %{lost} offsets declared lost"
     },
     topic_policy_bound: %{
       "pt_BR" => "🔗 Tópico %{topic} vinculado à política %{policy} por %{actor}",
@@ -454,19 +488,184 @@ defmodule Malachi.I18n do
           "the sweep then removes them; on a cluster member whose peers still hold the control plane, " <>
           "adopting is the normal way back and the sweep removes only what no owner lists"
     },
-    data_dir_grow_unsupported: %{
+    data_dir_shrink_unsupported: %{
       "pt_BR" =>
-        "o control plane %{cluster} foi iniciado neste nó (%{node}) como cluster de um membro, e a " <>
-          "configuração agora lista também %{others}. Crescer um nó único em cluster no lugar não é " <>
-          "suportado: este nó voltaria sozinho enquanto os outros formariam outro cluster com o mesmo nome. " <>
-          "Remova os outros nós de MALACHI_LOG_NODES, ou forme o cluster novo com outro MALACHI_LOG_CLUSTER " <>
-          "e outro MALACHI_LOG_DATA_DIR e mova os dados com um cliente",
+        "o control plane %{cluster} deste nó (%{node}) registra também %{others}, e a configuração agora lista " <>
+          "este nó sozinho. Encolher um cluster para um nó no lugar não é suportado: este nó voltaria com um " <>
+          "grupo que não alcança quorum sem os outros. Devolva os outros nós a MALACHI_LOG_NODES; para um nó " <>
+          "único, forme um control plane novo com outro MALACHI_LOG_CLUSTER, outro MALACHI_LOG_DATA_DIR e outro " <>
+          "MALACHI_RA_DATA_DIR e mova os dados com um cliente",
       "en_US" =>
-        "the control plane %{cluster} was started on this node (%{node}) as a one-member cluster, and the " <>
-          "configuration now also lists %{others}. Growing a single node into a cluster in place is not " <>
-          "supported: this node would come back alone while the others formed another cluster under the " <>
-          "same name. Remove the other nodes from MALACHI_LOG_NODES, or form the new cluster under another " <>
-          "MALACHI_LOG_CLUSTER with another MALACHI_LOG_DATA_DIR and move the data with a client"
+        "the control plane %{cluster} of this node (%{node}) also records %{others}, and the configuration now " <>
+          "lists this node alone. Shrinking a cluster to one node in place is not supported: this node would " <>
+          "come back with a group that reaches no quorum without the others. Put the other nodes back into " <>
+          "MALACHI_LOG_NODES; for a single node, form a new control plane under another MALACHI_LOG_CLUSTER with " <>
+          "another MALACHI_LOG_DATA_DIR and another MALACHI_RA_DATA_DIR and move the data with a client"
+    },
+    data_dir_foreign_cluster: %{
+      "pt_BR" =>
+        "o control plane %{cluster} deste nó (%{node}) registra só este nó, e %{peers} rodam um control plane " <>
+          "com os mesmos nomes que não conta este nó: são dois control planes formados separados. Crescer um " <>
+          "deles sobre o outro apagaria as réplicas de um dos dois, então nenhum dos dois inicia. Apague os " <>
+          "diretórios (MALACHI_LOG_DATA_DIR e MALACHI_RA_DATA_DIR) dos nós que devem entrar no cluster do outro, " <>
+          "e inicie-os de novo",
+      "en_US" =>
+        "the control plane %{cluster} of this node (%{node}) records this node alone, and %{peers} run a " <>
+          "control plane under the same names that does not count this node: two control planes formed apart. " <>
+          "Growing one over the other would delete one side's replicas, so neither starts. Wipe the directories " <>
+          "(MALACHI_LOG_DATA_DIR and MALACHI_RA_DATA_DIR) of the nodes that should join the other's cluster, " <>
+          "and start them again"
+    },
+    control_plane_awaiting_admission: %{
+      "pt_BR" =>
+        "este nó aguarda ser admitido no store %{store} do control plane por %{member}; ele não serve até ser " <>
+          "membro de todos os stores",
+      "en_US" =>
+        "this node waits to be admitted into the control-plane store %{store} by %{member}; it does not serve " <>
+          "until it is a member of every store"
+    },
+    control_plane_awaiting_formation: %{
+      "pt_BR" =>
+        "este nó não forma o store %{store} do control plane enquanto algum nó configurado não responde " <>
+          "(o silêncio nunca forma); ele não serve até lá",
+      "en_US" =>
+        "this node does not form the control-plane store %{store} while some configured node does not answer " <>
+          "(silence never forms); it does not serve until then"
+    },
+    control_plane_awaiting_leader: %{
+      "pt_BR" =>
+        "o membro deste nó no store %{store} do control plane nunca recebeu nada de um líder: o grupo ainda não " <>
+          "elegeu nenhum; ele não serve até lá",
+      "en_US" =>
+        "this node's member of the control-plane store %{store} never received anything from a leader: the group has " <>
+          "not elected one yet; it does not serve until then"
+    },
+    boot_metadata_unavailable: %{
+      "pt_BR" =>
+        "o store de metadados %{store} não respondeu em %{timeout}ms (%{reason}): o broker não inicia sem ele. Suba os " <>
+          "demais nós configurados, ou veja a primeira formação de um cluster em docs/guides/operations.md",
+      "en_US" =>
+        "the metadata store %{store} did not answer within %{timeout}ms (%{reason}): the broker does not start " <>
+          "without it. Start the other configured nodes, or see the first formation of a cluster in " <>
+          "docs/guides/operations.md"
+    },
+    control_plane_awaiting_former: %{
+      "pt_BR" =>
+        "este nó aguarda que %{former}, o primeiro nó da lista configurada, forme o store %{store} do control plane; " <>
+          "ele não serve até lá",
+      "en_US" =>
+        "this node waits for %{former}, the first node of the configured list, to form the control-plane store " <>
+          "%{store}; it does not serve until then"
+    },
+    control_plane_lists_differ: %{
+      "pt_BR" =>
+        "o store %{store} do control plane não é formado: o nó %{node} está configurado com os nós %{nodes}, e este " <>
+          "(%{self}) com %{configured}; use a mesma MALACHI_LOG_NODES em todos os nós",
+      "en_US" =>
+        "the control-plane store %{store} is not formed: node %{node} is configured with the nodes %{nodes}, and " <>
+          "this one (%{self}) with %{configured}; use the same MALACHI_LOG_NODES on every node"
+    },
+    control_plane_list_unknown: %{
+      "pt_BR" =>
+        "o store %{store} do control plane não é formado: o nó %{node} não informou a lista de nós com que está " <>
+          "configurado (inacessível, ou numa versão que não a informa)",
+      "en_US" =>
+        "the control-plane store %{store} is not formed: node %{node} did not answer the list of nodes it is " <>
+          "configured with (unreachable, or on a release that does not answer it)"
+    },
+    control_plane_group_completed: %{
+      "pt_BR" =>
+        "o store %{store} do control plane estava com a primeira formação parada e sem nenhum dado: ela foi " <>
+          "completada (membros criados em %{nodes})",
+      "en_US" =>
+        "the first formation of the control-plane store %{store} had stopped halfway, with nothing written to it: " <>
+          "it was completed (members created on %{nodes})"
+    },
+    control_plane_group_held: %{
+      "pt_BR" =>
+        "o store %{store} do control plane não tem quórum e tem dados em %{nodes}; o grupo precisa dos membros de " <>
+          "%{missing} de volta. " <>
+          "Nada é alterado: veja a primeira formação de um cluster em docs/guides/operations.md",
+      "en_US" =>
+        "the control-plane store %{store} has no quorum and holds data on %{nodes}; it needs the members of " <>
+          "%{missing} back. Nothing is changed: see the first formation of a cluster in docs/guides/operations.md"
+    },
+    control_plane_group_segments: %{
+      "pt_BR" =>
+        "o store %{store} do control plane nunca elegeu um líder (membros em %{nodes}, nenhum em %{missing}), mas há " <>
+          "diretórios de segmento em %{segments}, então ele não é completado. Não apague esses diretórios: veja a " <>
+          "primeira formação de um cluster em docs/guides/operations.md",
+      "en_US" =>
+        "the control-plane store %{store} never elected a leader (members on %{nodes}, none on %{missing}), but " <>
+          "%{segments} hold segment directories, so it is not completed. Do not delete those directories: see the " <>
+          "first formation of a cluster in " <>
+          "docs/guides/operations.md"
+    },
+    control_plane_group_silent: %{
+      "pt_BR" =>
+        "o store %{store} do control plane está sem líder e não é completado, porque estes nós não respondem: " <>
+          "%{nodes}",
+      "en_US" =>
+        "the control-plane store %{store} has no leader and is not completed, because these nodes do not answer: " <>
+          "%{nodes}"
+    },
+    control_plane_group_not_voter: %{
+      "pt_BR" =>
+        "o store %{store} do control plane está sem líder e não é completado, porque os membros de %{nodes} ainda " <>
+          "não votam: o grupo que os adicionava não tem líder entre os nós configurados",
+      "en_US" =>
+        "the control-plane store %{store} has no leader and is not completed, because the members on %{nodes} do " <>
+          "not vote yet: the group that was adding them has no leader among the configured nodes"
+    },
+    control_plane_group_unread: %{
+      "pt_BR" =>
+        "o store %{store} do control plane está sem líder e não é completado, porque um membro ou um diretório de " <>
+          "dados não pôde ser lido: %{reason}",
+      "en_US" =>
+        "the control-plane store %{store} has no leader and is not completed, because a member or a data directory " <>
+          "could not be read: %{reason}"
+    },
+    control_plane_group_differs: %{
+      "pt_BR" =>
+        "o store %{store} do control plane está sem líder e não é completado, porque seus membros contam outros nós " <>
+          "que não os configurados: %{nodes}",
+      "en_US" =>
+        "the control-plane store %{store} has no leader and is not completed, because its members count other nodes " <>
+          "than the configured ones: %{nodes}"
+    },
+    control_plane_group_not_completed: %{
+      "pt_BR" => "a formação do store %{store} do control plane não pôde ser completada: %{reason}",
+      "en_US" => "the formation of the control-plane store %{store} could not be completed: %{reason}"
+    },
+    control_plane_formation_silent: %{
+      "pt_BR" => "o nó %{node} não respondeu à sonda do control plane: %{reason}",
+      "en_US" => "node %{node} did not answer the control-plane probe: %{reason}"
+    },
+    control_plane_admitted: %{
+      "pt_BR" => "nó %{node} admitido no store %{store} do control plane",
+      "en_US" => "node %{node} admitted into the control-plane store %{store}"
+    },
+    control_plane_admission_refused: %{
+      "pt_BR" => "nó %{node} não admitido no store %{store} do control plane: %{reason}",
+      "en_US" => "node %{node} not admitted into the control-plane store %{store}: %{reason}"
+    },
+    control_plane_serving: %{
+      "pt_BR" => "este nó é membro de todos os stores do control plane e passa a servir",
+      "en_US" => "this node is a member of every control-plane store and starts serving"
+    },
+    control_plane_stage: %{
+      "pt_BR" => "Este nó agora é anunciado como %{stage} (target: recebe réplicas; serving: atende clientes)",
+      "en_US" => "This node is now advertised as %{stage} (target: takes replicas; serving: takes clients)"
+    },
+    single_replica_cluster: %{
+      "pt_BR" =>
+        "MALACHI_LOG_REPLICATION_FACTOR=1 com %{count} nós configurados: cada segmento tem uma réplica só, e " <>
+          "perder o seu nó perde os registros dele. Para crescer um nó único em cluster, reinicie cada nó com " <>
+          "MALACHI_LOG_REPLICATION_FACTOR=3 (e MALACHI_GROUP_COMMIT=false, ou MALACHI_REPLICATION_GROUP_COMMIT=true)",
+      "en_US" =>
+        "MALACHI_LOG_REPLICATION_FACTOR=1 with %{count} configured nodes: every segment has one replica, and " <>
+          "losing its node loses its records. To grow a single node into a cluster, restart every node with " <>
+          "MALACHI_LOG_REPLICATION_FACTOR=3 (and MALACHI_GROUP_COMMIT=false, or MALACHI_REPLICATION_GROUP_COMMIT=true)"
     },
     data_dir_reshard_unsupported: %{
       "pt_BR" =>
@@ -505,15 +704,14 @@ defmodule Malachi.I18n do
     },
     data_dir_membership_unknown: %{
       "pt_BR" =>
-        "o control plane %{cluster} foi iniciado neste nó (%{node}) e a configuração lista outros nós, mas o " <>
+        "o control plane %{cluster} foi iniciado neste nó (%{node}), mas o " <>
           "membro do ring store não informou a sua membership dentro de MALACHI_LOG_RING_BOOT_TIMEOUT_MS. Sem ela não dá " <>
-          "para saber se é um cluster de um membro que cresceria no lugar, o que não é suportado. Veja o log " <>
+          "para saber se este nó cresce, encolhe ou encontra um control plane formado separado. Veja o log " <>
           "do ra deste nó, ou aumente o timeout se o replay do log for longo",
       "en_US" =>
-        "the control plane %{cluster} was started on this node (%{node}) and the configuration lists other " <>
-          "nodes, but the ring store member did not report its membership within MALACHI_LOG_RING_BOOT_TIMEOUT_MS. " <>
-          "Without it there is no telling whether this is a one-member cluster about to grow in place, which " <>
-          "is not supported. Check this node's ra log, or raise the timeout if the log replay is long"
+        "the control plane %{cluster} was started on this node (%{node}), but the ring store member did not report its membership within MALACHI_LOG_RING_BOOT_TIMEOUT_MS. " <>
+          "Without it there is no telling whether this node grows, shrinks or meets a control plane formed " <>
+          "apart. Check this node's ra log, or raise the timeout if the log replay is long"
     },
     data_dir_adopted: %{
       "pt_BR" =>
@@ -547,6 +745,36 @@ defmodule Malachi.I18n do
       "pt_BR" => "flag de cluster %{flag} ligado por um operador",
       "en_US" => "cluster flag %{flag} enabled by an operator"
     },
+    cluster_flag_paused: %{
+      "pt_BR" => "flag de cluster %{flag} pausado por um operador",
+      "en_US" => "cluster flag %{flag} paused by an operator"
+    },
+    cluster_flag_batch_format_warning: %{
+      "pt_BR" =>
+        "Ligar batch_format faz da release %{floor} o piso de rollback deste cluster, para sempre.\n" <>
+          "Finalizar a versão de máquina desta release já encerrou o rollback abaixo dela. Ligar a flag\n" <>
+          "também grava o piso no disco, em cada nó quando ele adota a flag (em até cerca de 30 segundos\n" <>
+          "num nó em execução). A partir daí, as releases da 0.12.0 em diante que são anteriores à %{floor}\n" <>
+          "recusam esse diretório de dados no boot. Releases anteriores à 0.12.0 não o conferem e não podem\n" <>
+          "ser iniciadas sobre ele.\n" <>
+          "Pausar a flag só interrompe novos segmentos em lote. Não baixa o piso, e a retenção apagar os\n" <>
+          "segmentos em lote já escritos também não.\n" <>
+          "Segmentos existentes mantêm o formato; cada range muda quando o próximo segmento dele abre.\n" <>
+          "Os lotes são gravados sem compressão. Um lote com um único registro ocupa cerca de 45 bytes a\n" <>
+          "mais em disco que um frame de registro (cerca de 15% para um valor de 256 bytes).",
+      "en_US" =>
+        "Switching batch_format on makes release %{floor} this cluster's rollback floor, for good.\n" <>
+          "Finalizing the machine version of this release already ended rollback below it. Switching the\n" <>
+          "flag on also records the floor on disk, on each node as it adopts the flag (within about 30\n" <>
+          "seconds on a running node). From then on, releases 0.12.0 and later that are older than %{floor}\n" <>
+          "refuse that data directory at boot. Releases before 0.12.0 do not check it and must not be\n" <>
+          "started on it.\n" <>
+          "Pausing the flag only stops new batch segments. It does not lower the floor, and neither does\n" <>
+          "retention removing the batch segments already written.\n" <>
+          "Existing segments keep their format; each range changes when its next segment opens.\n" <>
+          "Batches are stored uncompressed. A batch holding a single record takes about 45 more bytes on\n" <>
+          "disk than a record frame (about 15% for a 256 byte value)."
+    },
     cluster_flag_enable_refused: %{
       "pt_BR" => "recusando ligar o flag de cluster %{flag}: %{nodes} não anunciam essa capability",
       "en_US" => "refusing to enable the cluster flag %{flag}: %{nodes} do not advertise that capability"
@@ -554,6 +782,11 @@ defmodule Malachi.I18n do
     cluster_flag_adopted: %{
       "pt_BR" => "flag de cluster %{flag} adotado neste nó",
       "en_US" => "cluster flag %{flag} adopted on this node"
+    },
+    cluster_flag_adoption_failed: %{
+      "pt_BR" =>
+        "não foi possível adotar o flag de cluster %{flag} neste nó: %{reason}. Nova tentativa no próximo ciclo",
+      "en_US" => "could not adopt the cluster flag %{flag} on this node: %{reason}. The next pass tries again"
     },
     member_incarnation_unusable: %{
       "pt_BR" =>
@@ -777,6 +1010,18 @@ defmodule Malachi.I18n do
       "pt_BR" => "⚠️ scrub pulou a passada: o plano de controle não respondeu (%{reason}); a próxima tenta de novo",
       "en_US" => "⚠️ the scrub skipped the pass: the control plane did not answer (%{reason}); the next one tries again"
     },
+    sealed_read_failed: %{
+      "pt_BR" =>
+        "a leitura direta do segmento selado %{segment_id} para um consumidor falhou (%{reason}); ele segue pelo servidor de replicação",
+      "en_US" =>
+        "the direct read of sealed segment %{segment_id} for a consumer failed (%{reason}); it goes on through the replication server"
+    },
+    scrub_copy_not_sealed: %{
+      "pt_BR" =>
+        "scrub não conseguiu selar em disco a cópia íntegra de %{segment_id} (%{reason}); ela segue servida pelo servidor de replicação",
+      "en_US" =>
+        "the scrub could not seal the intact copy of %{segment_id} on disk (%{reason}); the replication server goes on serving it"
+    },
     scrub_segment_damaged: %{
       "pt_BR" => "scrub encontrou %{segment_id} danificado (%{reason} no byte %{position})%{outcome}",
       "en_US" => "scrub found %{segment_id} damaged (%{reason} at byte %{position})%{outcome}"
@@ -797,6 +1042,12 @@ defmodule Malachi.I18n do
     replication_catchup_failed: %{
       "pt_BR" => "catch-up de %{segment_id} (%{from}..%{to}) falhou: %{reason}",
       "en_US" => "catch-up for %{segment_id} (%{from}..%{to}) failed: %{reason}"
+    },
+    replication_frames_refused: %{
+      "pt_BR" =>
+        "frames %{first}..%{last} de %{segment_id} recusados (%{reason}): nada foi gravado e esta cópia segue em serviço",
+      "en_US" =>
+        "frames %{first}..%{last} of %{segment_id} refused (%{reason}): nothing was written and this copy stays in service"
     },
     replication_sealed_segment_damaged: %{
       "pt_BR" =>
@@ -827,6 +1078,49 @@ defmodule Malachi.I18n do
         "segment %{segment_id}'s copy on this node failed in storage (%{reason}): it will not be written " <>
           "again, requests for it are refused until a restart or delete, and the healing pass seals the " <>
           "segment on the remaining replicas and replaces this copy on another broker"
+    },
+    damaged_copy_measure_failed: %{
+      "pt_BR" =>
+        "a medição da cópia do segmento %{segment_id}, cuja cauda está danificada, falhou (%{reason}): " <>
+          "a próxima passagem de cura mede de novo",
+      "en_US" =>
+        "measuring segment %{segment_id}'s copy, whose tail is damaged, failed (%{reason}): " <>
+          "the next healing pass measures it again"
+    },
+    damaged_copy_work_crashed: %{
+      "pt_BR" =>
+        "o trabalho %{kind} sobre a cópia danificada do segmento %{segment_id} caiu (%{reason}): " <>
+          "nada foi guardado, e a próxima passagem de cura pede de novo",
+      "en_US" =>
+        "the %{kind} work on segment %{segment_id}'s damaged copy crashed (%{reason}): " <>
+          "nothing was kept, and the next healing pass asks again"
+    },
+    damaged_copy_release_refused: %{
+      "pt_BR" =>
+        "a cópia do segmento %{segment_id} não foi liberada (%{reason}): os arquivos não batem com o que o selo " <>
+          "declarou perdido, e ela continua recusando leituras além do dano até mudar ou ser apagada",
+      "en_US" =>
+        "segment %{segment_id}'s copy was not released (%{reason}): its files do not match what its seal " <>
+          "declared lost, and it keeps refusing reads past the damage until it changes or is deleted"
+    },
+    rotted_tail_not_sealed: %{
+      "pt_BR" =>
+        "o segmento de cópia única %{segment_id}, cuja cauda está danificada, não foi selado (%{reason}): " <>
+          "o range continua sem aceitar escritas",
+      "en_US" =>
+        "single-copy segment %{segment_id}, whose tail is damaged, was not sealed (%{reason}): " <>
+          "its range still takes no writes"
+    },
+    rotted_tail_sealing: %{
+      "pt_BR" =>
+        "selando o segmento de cópia única %{segment_id} em %{end_offset}, além da cauda danificada: " <>
+          "%{exact} offsets perdidos com número exato e até %{ceiling} por teto, em %{stretches} trecho(s), dos " <>
+          "quais %{hidden} eram legíveis e ficaram dentro de trechos juntados; os produtores passam para um " <>
+          "segmento novo",
+      "en_US" =>
+        "sealing single-copy segment %{segment_id} at %{end_offset}, past its damaged tail: " <>
+          "%{exact} offsets lost exactly and up to %{ceiling} as a ceiling, in %{stretches} stretch(es), " <>
+          "%{hidden} of them readable and inside joined stretches; producers move to a new segment"
     },
     heal_repair_failed: %{
       "pt_BR" => "passagem de cura não conseguiu reparar %{count}: %{failures}",
@@ -1101,6 +1395,10 @@ defmodule Malachi.I18n do
       "en_US" =>
         "heal pass: no answer to a heal command (%{reason}); the ones not applied wait for the next pass, and a failover seal among them may not be planned again (#269)"
     },
+    group_lag_metadata_unavailable: %{
+      "pt_BR" => "lag dos consumer groups não medido: não foi possível ler a metadata (%{reason})",
+      "en_US" => "consumer group lag not measured: the metadata could not be read (%{reason})"
+    },
     retention_metadata_unavailable: %{
       "pt_BR" => "varredura de retenção pulada: não foi possível ler a metadata (%{reason})",
       "en_US" => "retention sweep skipped: the metadata could not be read (%{reason})"
@@ -1332,6 +1630,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "Saída de auditoria em stdout habilitada",
       "en_US" => "Audit log stdout output enabled"
     },
+    console_mutation_crashed: %{
+      "pt_BR" => "A mutação %{mutation} do console falhou em %{step} (audit_id %{audit_id}): %{error}",
+      "en_US" => "Console mutation %{mutation} crashed in %{step} (audit_id %{audit_id}): %{error}"
+    },
     audit_log_cleanup: %{
       "pt_BR" => "Limpeza de auditoria: %{count} eventos antigos removidos",
       "en_US" => "Audit log cleanup: removed %{count} old events"
@@ -1341,6 +1643,29 @@ defmodule Malachi.I18n do
       "en_US" => "Failed to reopen audit log file after rotation: %{reason}"
     },
     # Lockout manager translations
+    node_isolated: %{
+      "pt_BR" =>
+        "🔒 Nó sem contato com a maioria há mais de %{cutoff_ms}ms: logins recusados até ela voltar; conexões encerradas: %{connections}",
+      "en_US" =>
+        "🔒 Node without the majority for over %{cutoff_ms}ms: logins refused until it is back; connections closed: %{connections}"
+    },
+    node_isolation_ended: %{
+      "pt_BR" => "🔓 Maioria alcançada de novo: logins aceitos",
+      "en_US" => "🔓 Majority reached again: logins accepted"
+    },
+    removed_user_sessions_ended: %{
+      "pt_BR" =>
+        "🔒 Usuário removido '%{username}': sessões encerradas: %{sessions}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Removed user '%{username}': sessions ended: %{sessions}; connections closed: %{connections}"
+    },
+    session_revoked_by_operator: %{
+      "pt_BR" => "🔒 Sessão %{session} de '%{username}' revogada por %{actor}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Session %{session} of '%{username}' revoked by %{actor}; connections closed: %{connections}"
+    },
+    user_sessions_revoked_by_operator: %{
+      "pt_BR" => "🔒 Sessões de '%{username}' revogadas por %{actor}: %{sessions}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Sessions of '%{username}' revoked by %{actor}: %{sessions}; connections closed: %{connections}"
+    },
     account_unlocked_all_ips: %{
       "pt_BR" => "🔓 Conta desbloqueada para todos os IPs: '%{username}'",
       "en_US" => "🔓 Account unlocked for all IPs: '%{username}'"
@@ -1444,6 +1769,46 @@ defmodule Malachi.I18n do
         "⚠️ retention sweep skipped: the policy store did not answer (%{reason}); expiring under the " <>
           "global limit would delete exactly what the policy keeps"
     },
+    retention_group_near_expiry: %{
+      "pt_BR" =>
+        "⚠️ o grupo %{group} do tópico %{topic} tem %{bytes} bytes não lidos e %{seconds} s até a retenção por " <>
+          "idade apagar os primeiros",
+      "en_US" =>
+        "⚠️ group %{group} of topic %{topic} has %{bytes} unread bytes and %{seconds} s before age retention " <>
+          "deletes the first of them"
+    },
+    retention_group_near_pin_cap: %{
+      "pt_BR" =>
+        "⚠️ o grupo %{group} segura %{bytes} bytes não lidos do tópico %{topic} e uma range passou de 80% de " <>
+          "retention.max_pin_bytes; acima do teto, os mais antigos são apagados",
+      "en_US" =>
+        "⚠️ group %{group} keeps %{bytes} unread bytes of topic %{topic} and a range is over 80% of " <>
+          "retention.max_pin_bytes; past the cap, the oldest are deleted"
+    },
+    retention_pin_overridden: %{
+      "pt_BR" =>
+        "⚠️ %{cap} liberou %{segments} segmentos do tópico %{topic} que um grupo da política ainda não leu; " <>
+          "as próximas varreduras seguem apagando sem novo aviso",
+      "en_US" =>
+        "⚠️ %{cap} released %{segments} segments of topic %{topic} that a group of its policy has not read; " <>
+          "later sweeps go on deleting without another warning"
+    },
+    backlog_full: %{
+      "pt_BR" =>
+        "⚠️ o tópico %{topic} recusa produce (backlog_full): o grupo %{group} tem %{bytes} bytes não lidos, acima " <>
+          "de backlog_max_bytes (%{limit}); volta a aceitar quando ele ler, ou quando a política deixar de listá-lo",
+      "en_US" =>
+        "⚠️ topic %{topic} refuses produces (backlog_full): group %{group} has %{bytes} unread bytes, over " <>
+          "backlog_max_bytes (%{limit}); it takes them again once the group reads, or its policy stops listing it"
+    },
+    backlog_policies_unreadable: %{
+      "pt_BR" => "medição de backlog pulada: o store de políticas não respondeu (%{reason})",
+      "en_US" => "backlog measurement skipped: the policy store did not answer (%{reason})"
+    },
+    backlog_views_unavailable: %{
+      "pt_BR" => "medição de backlog pulada: o broker não respondeu (%{reason})",
+      "en_US" => "backlog measurement skipped: the broker did not answer (%{reason})"
+    },
     retention_orphan_removed: %{
       "pt_BR" => "🧹 varredura de órfãos recuperou %{count} diretórios de réplica: %{directories}",
       "en_US" => "🧹 the orphan sweep reclaimed %{count} replica directories: %{directories}"
@@ -1495,6 +1860,28 @@ defmodule Malachi.I18n do
         "✂️ Group %{group} on topic %{topic} was moved past %{offsets} offsets an operator purged " <>
           "(range %{range}, source range %{source_range}, origin %{origin}, span %{span}); " <>
           "%{held} more skips of this reader were counted without a line since the last one"
+    },
+    ttl_consumer_skipped: %{
+      "pt_BR" =>
+        "⌛ O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets cujas mensagens passaram do " <>
+          "TTL e foram removidas (range %{range}, range de origem %{source_range}, origem %{origin}, extensão " <>
+          "%{span}); %{held} outros pulos deste leitor foram contados sem linha desde a última",
+      "en_US" =>
+        "⌛ Group %{group} on topic %{topic} was moved past %{offsets} offsets whose messages were past their TTL " <>
+          "and were removed (range %{range}, source range %{source_range}, origin %{origin}, span %{span}); " <>
+          "%{held} more skips of this reader were counted without a line since the last one"
+    },
+    lost_consumer_skipped: %{
+      "pt_BR" =>
+        "🩹 O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets perdidos para " <>
+          "dados danificados, declarados ao selar o segmento ou ilegíveis em toda cópia que respondeu (range %{range}, range de origem " <>
+          "%{source_range}, origem %{origin}, extensão %{span}); %{held} outros pulos deste leitor foram " <>
+          "contados sem linha desde a última",
+      "en_US" =>
+        "🩹 Group %{group} on topic %{topic} was moved past %{offsets} offsets lost to damaged data, " <>
+          "declared when their segment was sealed or unreadable in every copy that answered (range %{range}, source range %{source_range}, origin " <>
+          "%{origin}, span %{span}); %{held} more skips of this reader were counted without a line since the " <>
+          "last one"
     }
   }
 
@@ -1502,7 +1889,7 @@ defmodule Malachi.I18n do
   # words of the payloads), translated for the console, the terminal UI and the desktop build. The server
   # never translates these itself, since its locale is the node's and not the operator's; a client resolves
   # the key with `ui_t/3` or from the exported catalog. The values interpolate the problem's members.
-  @ui_translations %{
+  @api_texts %{
     "errors.auth.unauthenticated" => %{
       "pt_BR" => "Entre para continuar.",
       "en_US" => "Sign in to continue."
@@ -1523,6 +1910,14 @@ defmodule Malachi.I18n do
       "pt_BR" => "Esta sessão não é mais válida. Entre novamente.",
       "en_US" => "This session is no longer valid. Sign in again."
     },
+    "errors.auth.token_invalid" => %{
+      "pt_BR" => "Este token de API não é válido, ou foi revogado.",
+      "en_US" => "This API token is not valid, or was revoked."
+    },
+    "errors.auth.token_expired" => %{
+      "pt_BR" => "Este token de API expirou. Crie outro.",
+      "en_US" => "This API token has expired. Create another one."
+    },
     "errors.auth.missing_role" => %{
       "pt_BR" => "Isto exige o papel %{required_role}.",
       "en_US" => "This needs the %{required_role} role."
@@ -1531,9 +1926,19 @@ defmodule Malachi.I18n do
       "pt_BR" => "Não foi possível ler sua conta agora. Tente de novo em instantes.",
       "en_US" => "Your account could not be read right now. Try again shortly."
     },
+    "errors.auth.cli_code_invalid" => %{
+      "pt_BR" =>
+        "Este código não vale mais, foi usado ou é de outro nó. Comece o login de novo no terminal, com o navegador e o terminal no mesmo nó.",
+      "en_US" =>
+        "This code has expired, was used, or belongs to another node. Start the login again in the terminal, with the browser and the terminal on the same node."
+    },
+    "errors.auth.terminal_cannot_approve" => %{
+      "pt_BR" => "Um terminal não pode aprovar o login de outro. Aprove em um navegador.",
+      "en_US" => "A terminal cannot approve another one's login. Approve it in a browser."
+    },
     "errors.auth.csrf_rejected" => %{
-      "pt_BR" => "Este login não veio da página de login do painel. Recarregue a página e entre de novo.",
-      "en_US" => "This login did not come from the dashboard's login page. Reload the page and sign in again."
+      "pt_BR" => "Este login não veio da página de login do console. Recarregue a página e entre de novo.",
+      "en_US" => "This login did not come from the console's login page. Reload the page and sign in again."
     },
     "errors.http.unsupported_media_type" => %{
       "pt_BR" => "Este endereço só aceita um corpo application/json.",
@@ -1558,6 +1963,10 @@ defmodule Malachi.I18n do
     "errors.http.rate_limited" => %{
       "pt_BR" => "Requisições demais. Tente de novo em %{retry_after_ms} ms.",
       "en_US" => "Too many requests. Try again in %{retry_after_ms} ms."
+    },
+    "errors.streams.limit_reached" => %{
+      "pt_BR" => "Já há %{limit} streams abertos, o máximo permitido. Feche outra aba do console e tente de novo.",
+      "en_US" => "%{limit} streams are open already, the most allowed. Close another console tab and try again."
     },
     "errors.users.exists" => %{
       "pt_BR" => "Esse usuário já existe.",
@@ -1639,6 +2048,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "O campo de política %{field} foi informado duas vezes.",
       "en_US" => "The policy field %{field} is given twice."
     },
+    "errors.policies.missing_policy_field" => %{
+      "pt_BR" => "O campo de política %{field} exige que %{required} também seja definido na mesma política.",
+      "en_US" => "The policy field %{field} needs %{required} set in the same policy."
+    },
     "errors.policies.timeout" => %{
       "pt_BR" => "O cluster não respondeu a tempo. Tente de novo em instantes.",
       "en_US" => "The cluster did not answer in time. Try again shortly."
@@ -1646,11 +2059,221 @@ defmodule Malachi.I18n do
     "errors.http.unavailable" => %{
       "pt_BR" => "O cluster não pôde responder agora. Tente de novo em instantes.",
       "en_US" => "The cluster could not answer right now. Try again shortly."
+    },
+    "errors.records.forbidden" => %{
+      "pt_BR" => "Você precisa do papel editor e da permissão de consumir este tópico para ler os registros dele.",
+      "en_US" => "You need the editor role and the consume permission on this topic to read its records."
+    },
+    "errors.records.invalid_parameter" => %{
+      "pt_BR" => "O parâmetro %{parameter} não é válido: %{reason}.",
+      "en_US" => "The parameter %{parameter} is not valid: %{reason}."
+    },
+    "errors.records.invalid_cursor" => %{
+      "pt_BR" => "Esse cursor não aponta para um registro deste tópico.",
+      "en_US" => "That cursor does not point to a record of this topic."
+    },
+    "errors.records.invalid_next" => %{
+      "pt_BR" => "Esse ponto de retomada não pertence a esta busca.",
+      "en_US" => "That resume point does not belong to this search."
+    },
+    "errors.records.unknown_range" => %{
+      "pt_BR" => "Esse range não existe neste tópico.",
+      "en_US" => "That range does not exist in this topic."
+    },
+    "errors.records.too_many_ranges" => %{
+      "pt_BR" => "A busca cobre ranges demais (%{reason}). Restrinja com range ou key.",
+      "en_US" => "The search covers too many ranges (%{reason}). Narrow it with range or key."
+    },
+    "errors.records.not_found" => %{
+      "pt_BR" => "Nenhum registro foi gravado nessa posição.",
+      "en_US" => "No record was written at that position."
+    },
+    "errors.records.gone" => %{
+      "pt_BR" => "Esse registro não pode mais ser lido (%{reason}).",
+      "en_US" => "That record can no longer be read (%{reason})."
+    },
+    "errors.records.busy" => %{
+      "pt_BR" => "Buscas demais em andamento (%{reason}). Tente de novo em instantes.",
+      "en_US" => "Too many searches are running (%{reason}). Try again shortly."
+    },
+    "errors.records.unsupported_node" => %{
+      "pt_BR" => "Um nó que serve este tópico roda uma versão que não lê registros.",
+      "en_US" => "A node that serves this topic runs a release that cannot read records."
+    },
+    "errors.records.node_unavailable" => %{
+      "pt_BR" => "Um nó que serve este tópico não respondeu.",
+      "en_US" => "A node that serves this topic did not answer."
+    },
+    "errors.records.audit_unavailable" => %{
+      "pt_BR" => "A leitura não pôde ser auditada, então nada foi lido.",
+      "en_US" => "The read could not be audited, so nothing was read."
+    },
+    "errors.records.unavailable" => %{
+      "pt_BR" => "Os registros deste tópico não puderam ser lidos agora. Tente de novo em instantes.",
+      "en_US" => "The records of this topic could not be read right now. Try again shortly."
+    },
+    "errors.records.produce_forbidden" => %{
+      "pt_BR" => "Você não tem permissão para produzir neste tópico.",
+      "en_US" => "You are not allowed to produce to this topic."
+    },
+    "errors.records.backlog_full" => %{
+      "pt_BR" => "O tópico passou da cota de backlog e não aceita registros até os consumidores avançarem.",
+      "en_US" => "The topic is over its backlog quota and takes no records until its consumers catch up."
+    },
+    "errors.records.quota_too_small" => %{
+      "pt_BR" => "O registro é maior do que a sua cota de publicação aceita.",
+      "en_US" => "The record is larger than your publish quota ever takes."
+    },
+    "errors.records.publish_rate_limited" => %{
+      "pt_BR" => "Sua cota de publicação acabou por enquanto; o registro não foi gravado.",
+      "en_US" => "Your publish quota is spent for now; the record was not stored."
+    },
+    "errors.records.not_stored" => %{
+      "pt_BR" =>
+        "O registro não foi gravado: o tópico não pôde recebê-lo agora (%{reason}). Tente de novo em instantes.",
+      "en_US" => "The record was not stored: the topic could not take it now (%{reason}). Try again shortly."
+    },
+    "errors.records.send_unknown" => %{
+      "pt_BR" => "O registro pode ter sido gravado: procure por ele em Records antes de enviar de novo.",
+      "en_US" => "The record may have been stored: look for it in Records before sending it again."
+    },
+    "errors.records.read_failed" => %{
+      "pt_BR" => "A leitura do armazenamento falhou.",
+      "en_US" => "The read from storage failed."
+    },
+    # The console's mutation contract (`Malachi.Console.Mutation`).
+    "errors.auth.read_only_token" => %{
+      "pt_BR" => "Um token de API só lê: ele não pode mudar nada.",
+      "en_US" => "An API token only reads: it cannot change anything."
+    },
+    "errors.auth.host_rejected" => %{
+      "pt_BR" => "Com a autenticação desligada, mudanças só são aceitas por localhost ou por um endereço IP.",
+      "en_US" => "With authentication disabled, changes are accepted only through localhost or an IP address."
+    },
+    "errors.http.payload_too_large" => %{
+      "pt_BR" => "O corpo da requisição é grande demais.",
+      "en_US" => "The request body is too large."
+    },
+    "errors.http.request_timeout" => %{
+      "pt_BR" => "O corpo da requisição não chegou a tempo.",
+      "en_US" => "The request body did not arrive in time."
+    },
+    "errors.http.length_required" => %{
+      "pt_BR" => "Uma alteração precisa informar o tamanho do corpo (Content-Length); corpo em partes não é aceito.",
+      "en_US" => "A change must state its body's length (Content-Length); a chunked body is not accepted."
+    },
+    "errors.mutations.expected_required" => %{
+      "pt_BR" => "Aplicar exige o estado esperado que a prévia devolveu. Faça a prévia primeiro.",
+      "en_US" => "Applying needs the expected state the preview returned. Preview first."
+    },
+    "errors.mutations.state_changed" => %{
+      "pt_BR" => "O estado mudou desde a prévia, então nada foi aplicado. Revise as mudanças e faça a prévia de novo.",
+      "en_US" => "The state changed since the preview, so nothing was applied. Review the changes and preview again."
+    },
+    "errors.mutations.audit_unavailable" => %{
+      "pt_BR" => "A mudança não pôde ser auditada, então nada foi feito.",
+      "en_US" => "The change could not be audited, so nothing was done."
+    },
+    "errors.http.internal" => %{
+      "pt_BR" => "O servidor falhou ao conferir o que mudou, e nada foi aplicado. O log do nó traz o erro.",
+      "en_US" => "The server failed while checking what changed, and nothing was applied. The node's log has the error."
+    },
+    "errors.policies.bindings_unavailable" => %{
+      "pt_BR" => "Nem todos os vnodes responderam quais tópicos usam esta política. Tente de novo em instantes.",
+      "en_US" => "Not every vnode answered which topics use this policy. Try again shortly."
+    },
+    "errors.policies.unavailable" => %{
+      "pt_BR" => "As políticas não puderam ser lidas agora. Tente de novo em instantes.",
+      "en_US" => "The policies could not be read right now. Try again shortly."
+    },
+    "errors.ranges.not_found" => %{
+      "pt_BR" => "O tópico não tem esse range.",
+      "en_US" => "The topic has no such range."
+    },
+    "errors.ranges.not_blocked" => %{
+      "pt_BR" =>
+        "O range não está bloqueado: há réplicas suficientes contadas como vivas para o cluster selá-lo, ou ele já " <>
+          "foi selado. Se uma delas não responde, pare o nó dela e leia de novo.",
+      "en_US" =>
+        "The range is not blocked: enough of its replicas count as alive for the cluster to seal it, or it is sealed " <>
+          "already. If one of them does not answer, stop its node and look again."
+    },
+    "errors.ranges.no_survivor" => %{
+      "pt_BR" => "Nenhuma réplica respondeu com uma cópia íntegra, então não há offset onde selar.",
+      "en_US" => "No replica answered with an intact copy, so there is no offset to seal at."
+    },
+    "errors.ranges.offset_not_accepted" => %{
+      "pt_BR" =>
+        "O range não pode ser selado nesse offset. O aceito é o maior fim entre as cópias que responderam, ou, com o " <>
+          "primário vivo, um menor que não corte nada confirmado.",
+      "en_US" =>
+        "The range cannot be sealed at that offset. The accepted one is the furthest end among the copies that " <>
+          "answered, or, with the primary alive, a lower one that cuts nothing acknowledged."
+    },
+    "errors.ranges.loss_not_accepted" => %{
+      "pt_BR" => "O selo pode descartar registros confirmados, e isso não foi aceito.",
+      "en_US" => "The seal may discard acknowledged records, and that was not accepted."
+    },
+    "errors.ranges.insufficient_replicas" => %{
+      "pt_BR" => "Não há nós vivos suficientes para abrir o segmento seguinte.",
+      "en_US" => "Too few live nodes are left to open the next segment."
+    },
+    "errors.ranges.insufficient_domains" => %{
+      "pt_BR" => "Os nós vivos cobrem menos domínios de falha do que a política exige para abrir o segmento seguinte.",
+      "en_US" =>
+        "The live nodes cover fewer failure domains than the placement policy requires to open the next segment."
+    },
+    "errors.ranges.seal_interrupted" => %{
+      "pt_BR" =>
+        "O selo parou no meio: há cópias que não aceitam mais escrita. Leia os ranges bloqueados, e se este ainda " <>
+          "estiver lá, faça a prévia e o selo de novo.",
+      "en_US" =>
+        "The seal stopped halfway: some copies no longer take writes. Read the blocked ranges, and if this one is " <>
+          "still there, preview and seal it again."
+    },
+    "errors.flags.not_found" => %{
+      "pt_BR" => "Este nó não conhece nenhuma flag de cluster com esse nome.",
+      "en_US" => "This node knows no cluster flag by that name."
+    },
+    "errors.flags.unsupported_nodes" => %{
+      "pt_BR" => "Há nós configurados que não estão vivos ou não suportam essa flag, então ela não pode ser ligada.",
+      "en_US" => "Some configured nodes are not alive or do not support that flag, so it cannot be switched on."
+    },
+    "errors.flags.floor_not_accepted" => %{
+      "pt_BR" => "Ligar essa flag encerra o rollback abaixo de uma release, e essa release não foi aceita.",
+      "en_US" => "Switching that flag on ends rollback below a release, and that release was not accepted."
+    },
+    "errors.flags.not_pausable" => %{
+      "pt_BR" => "Essa flag não pode ser pausada: não há comportamento anterior para onde voltar.",
+      "en_US" => "That flag cannot be paused: there is no older behaviour to go back to."
+    },
+    "errors.flags.not_enabled" => %{
+      "pt_BR" => "A flag está desligada, então não há o que pausar.",
+      "en_US" => "The flag is off, so there is nothing to pause."
+    },
+    "errors.topics.legal_hold" => %{
+      "pt_BR" => "O tópico está sob retenção legal, que preserva os dados dele.",
+      "en_US" => "The topic is under a legal hold, which keeps its data."
+    },
+    "errors.sessions.node_unavailable" => %{
+      "pt_BR" =>
+        "O nó que guarda esta sessão não disse se a revogou. Leia as sessões de novo, e se ela ainda estiver lá, " <>
+          "repita.",
+      "en_US" =>
+        "The node that holds this session did not say whether it revoked it. Read the sessions again, and repeat if " <>
+          "it is still there."
+    },
+    "errors.cluster.control_plane_unavailable" => %{
+      "pt_BR" => "O plano de controle não respondeu. Leia o estado atual de novo antes de repetir.",
+      "en_US" => "The control plane did not answer. Read the current state again before retrying."
     }
   }
 
+  # With what the console's own screens say.
+  @ui_translations Map.merge(Malachi.I18n.Console.texts(), @api_texts)
+
   @doc """
-  Every key of the interface catalog: the keys an `/api/v1` response can carry.
+  Every key of the interface catalog: the keys an `/api/v1` response can carry, and the console's own texts.
   """
   @spec ui_keys() :: [String.t()]
   def ui_keys, do: Map.keys(@ui_translations)

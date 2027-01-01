@@ -4,18 +4,19 @@ Rate limiting and connection control system for Malachi.
 
 ## Enforcement status
 
-All six actions are enforced:
+All seven actions are enforced:
 
 | action | keyed by | applied at | default |
 |---|---|---|---|
 | `:auth` | client IP | the TCP auth handshake | 10 per 60s |
-| `:dashboard_auth` | client IP | dashboard `POST /login` and `POST /token`, and dashboard tokens that do not validate | 10 per 60s |
-| `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated dashboard request, `/stream` once when it opens | 300 per 60s (`0` turns it off) |
+| `:dashboard_auth` | client IP | `POST /login`, `POST /token` and `POST /cli/token`, and sessions and API tokens over HTTP that do not validate | 10 per 60s |
+| `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated HTTP request, a stream once when it opens | 300 per 60s (`0` turns it off) |
+| `:api_token` | API token (its digest) | every HTTP request made with an [API token](guides/authentication.md#api-tokens), a stream once when it opens | 300 per 60s (`0` turns it off) |
 | `:publish` | authenticated username | the records of a stream `append` | **off** (limit `0`) |
 | `:publish_bytes` | authenticated username | the inflated bytes of a stream `append` | **off** (limit `0`) |
 | `:subscribe` | authenticated username | an `open_consume` and a `fetch_range` (one token each) | **off** (limit `0`) |
 
-Read the publish and subscribe rows carefully, because four things about them are deliberate:
+Read the publish and subscribe rows carefully, because five things about them are deliberate:
 
 **Off by default.** A limit of `0` means no limit, and that is what ships. An operator opts in. Enabling
 them by default would have capped every deployment at the old configured value (1000 produce requests a
@@ -29,6 +30,9 @@ below, and nothing here should be read as a cluster-wide quota.
 one unit of `:publish_bytes` per inflated byte, after its batch is inflated and decoded, so a compressed
 batch costs what it holds, not what it weighs on the wire. Both charges are taken together or not at all:
 an append over either quota spends neither. An `open_consume` or a `fetch_range` costs one token.
+
+**The console spends the same quota.** A record sent from the web console or the terminal interface is charged to its
+user's `:publish` and `:publish_bytes` on that node, one record and the bytes of its batch, so it is no way around them.
 
 **The attempt is charged.** An append is charged before the broker takes it, and a refusal from the
 broker (`overloaded`, `not_primary`, a sealed segment, a key outside the stream's range) does not give the
@@ -56,9 +60,17 @@ different client behaviour:
 | `rate_limited` | this user is over its configured quota | back off until the window rolls over |
 | `quota_too_small` | this one append costs more records or bytes than a whole window of the quota | send smaller batches; retrying the same one never succeeds |
 | `overloaded` | the broker is saturated right now | back off briefly and retry (with a publish quota set, the retry is charged again) |
+| `backlog_full` | the topic is over its storage policy's `backlog_max_bytes`: a consumer group the policy lists is too far behind | back off for seconds, not milliseconds, and send the batch again as the stream's next append; nothing this client does clears it |
 
 A stream `append` gets them in its `append_ack`, as the error at its sequence, and the stream goes on. An
 `open_consume` or a `fetch_range` over the subscribe quota gets `rate_limited` as its error frame.
+
+`backlog_full` is not a rate limit and is not per user: it comes from the
+[backlog quota](guides/per-topic-retention.md#the-backlog-quota) of the topic, is checked before the batch is
+decoded, and spends none of the publish quotas. A refused append was not stored, and the ones already in
+flight when the topic went over still land, so a producer that needs its order kept waits for those answers
+before it sends the refused ones again. Once a stream has nothing in flight, the ack that refuses an append
+also takes its window down to one append, and the first append the broker stores gives it back.
 
 The response carries the reason only. `retry_after_ms` is computed server-side (it drives the metrics and
 logs) but is not on the wire: the error frame's payload is a bare reason string and `Malachi.Wire` freezes
@@ -71,15 +83,56 @@ Prometheus export (a refusal counts under the quota that refused it), and the to
 blocked identifiers under `/rate_limits`. Before this was enforced those counters could only ever read
 zero, which was indistinguishable from "nobody hit the limit".
 
+### The terminal interface
+
+The [terminal interface](https://github.com/malachi-hq/malachi/blob/main/docs/guides/terminal-ui.md) is a client of the
+console like a browser tab: its requests spend the `:dashboard_api` budget of its own session, and its live stream is
+one of the 8 its user may hold on a node. Exchanging a code for that session (`POST /cli/token`) spends an attempt of
+the address's `:dashboard_auth` budget, before the code is looked at, as `POST /login` does. When a section's
+read or a search gets a 429, it waits as long as it says and asks again at most twice. Saving a value is not asked
+again: it says that it could not be saved. The live stream waits 30 seconds, or longer when told to, and asks again for
+as long as the program runs.
+
+### Mutations on the console
+
+A mutation's dry run (`POST /api/v1/.../dry_run`) and its apply are requests like any other: each spends one
+from the session's `:dashboard_api` budget, and there is no bucket of their own. An API token is refused
+every mutation (`403 errors.auth.read_only_token`), but only after its own `:api_token` budget is spent
+like any request of its, so a token already past that budget gets `429` instead. The budget is a rate, not
+a bound on how many run at once. With authentication disabled, or a budget of `0`, nothing rations them.
+Each admitted dry run and apply writes one audit entry and waits for it, and a policy dry run asks every
+vnode once which topics use the policy.
+
+### Record search on the console
+
+Reading records back on the console (`GET /api/v1/records` and the single record routes) is not rationed
+by the rate limiter above but by a governor of its own on each node (`Malachi.RecordScan.Governor`),
+because what it protects is not a request rate but the process that appends to a range, which a search's
+reads go through:
+
+| limit | keyed by | applied at | default |
+|---|---|---|---|
+| read rate | node, every search together | each read, charged after it ends | 1 MiB/s (`MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC`) |
+| one read at a time | node | each read, then a pause of four times its duration, at most 5 s | always |
+| readers | node | a search's reader on the node that serves its ranges | 8 |
+| searches | node that receives them, and user | a search request | 8, 2 per user |
+| record reads | node, and user | a single record read | 4, 2 per user |
+| one request | the request | a search | 256 MiB charged or 60 s, then `done` with a `next` |
+
+A read is charged what the store handed back before any filter (at least 256 KiB), plus 256 KiB for the
+store's read window and, on a sealed segment, 256 KiB for the index it reads again. A request over a slot
+limit is answered `429` (`errors.records.busy`) before anything is read. The limits are per node, like the
+others here; `docs/guides/operations.md` says what they do not bound.
+
 ## Features
 
 ### Rate Limiting
 
 - **Token Bucket Algorithm**: Efficient, memory-optimized rate limiting
 - **Per-Action Limits**: Separate limits per action (`:auth`, `:dashboard_auth`, `:dashboard_api`,
-  `:publish`, `:subscribe`)
+  `:api_token`, `:publish`, `:subscribe`)
 - **Per-IP, per-session or per-user tracking**: the auth limits are keyed by IP, the dashboard API limit by
-  session, the publish/subscribe quotas by authenticated username (see Enforcement status)
+  session, the API token limit by token, the publish/subscribe quotas by authenticated username (see Enforcement status)
 - **Automatic Token Refill**: Time-based token replenishment
 - **Periodic Cleanup**: Automatic removal of expired buckets every 5 minutes
 - **Real-time Metrics**: Track blocked requests per action
@@ -116,6 +169,10 @@ MALACHI_DASHBOARD_AUTH_RATE_WINDOW_MS=60000 # Window duration (60 seconds)
 # Dashboard API rate limits, authenticated HTTP requests (per session) - ENFORCED
 MALACHI_DASHBOARD_API_RATE_LIMIT=300        # Max requests per window; 0 = no limit
 MALACHI_DASHBOARD_API_RATE_WINDOW_MS=60000  # Window duration (60 seconds)
+
+# API token rate limits, HTTP requests made with one (per token, per node) - ENFORCED
+MALACHI_API_TOKEN_RATE_LIMIT=300            # Max requests per window; 0 = no limit
+MALACHI_API_TOKEN_RATE_WINDOW_MS=60000      # Window duration (60 seconds)
 
 # Publish rate limits (per authenticated user, per node) - ENFORCED, OFF BY DEFAULT
 MALACHI_PUBLISH_RATE_LIMIT=0            # Max produced RECORDS per window; 0 = no limit (the default)
@@ -292,12 +349,16 @@ different things to a client:
 | `rate_limit_exceeded` | the auth handshake, per IP | stop reconnecting; the connection was never established |
 | `rate_limited` | a stream `append`, an `open_consume` or a `fetch_range`, per authenticated user | back off until the window rolls over |
 | `quota_too_small` | a stream `append` bigger than a whole window of a publish quota | send smaller batches |
-| `overloaded` | a stream `append`, when the broker is saturated | back off briefly and retry |
+| `overloaded` | a stream `append`, when the broker is saturated; a `fetch_range` whose batch is above 1 MiB, when the node had no memory left for it for a second (`MALACHI_CONSUME_LARGE_FRAME_BYTES`) | back off briefly and retry |
+| `backlog_full` | a stream `append` to a topic over its policy's backlog quota | back off for seconds and retry |
+
+An append can also be refused for reasons that are no limit, `invalid_ttl` and `policy_unavailable`: see
+[Produce and consume](guides/produce-and-consume.md#errors-a-correct-client-retries).
 
 A connection cap answers `connection_limit_exceeded` (the per-IP cap) or `global_limit_exceeded` (the total
 cap), sent just before the socket is closed.
 
-**Dashboard HTTP.** The dashboard and the console reply with `HTTP/1.1 429 Too Many Requests`, a
+**HTTP.** The HTTP port replies with `HTTP/1.1 429 Too Many Requests`, a
 `Retry-After` header in whole seconds, rounded up, and an `application/problem+json` body:
 
 ```json
@@ -314,9 +375,7 @@ continuously, so at 300 a minute a limited console waits 200 ms, and a limited l
 Time short of a whole token carries over to the next request, so a client that never gets ahead of the
 rate is never refused, however unevenly it spaces its requests.
 
-The page served at `/` treats any failure of its `/stream` connection as a lost session and returns to the
-login form, so a session that has spent its API budget and then reopens the stream is sent to log in
-again.
+The web console waits as long as it is told and asks again; it does not take a 429 for a lost session.
 
 ### Flow
 
@@ -326,7 +385,10 @@ again.
    A session token is first checked without side effects: one that validates spends its session's
    `:dashboard_api` budget and never the address's; one that does not validate spends the address's
    `:dashboard_auth` budget **before** it is validated, so the expiry and hijack audit events that
-   validation writes are capped by the login budget
+   validation writes are capped by the login budget. An API token works the same way: a good one spends its own
+   `:api_token` budget, an unknown, revoked or expired one the address's `:dashboard_auth` budget.
+   While the node's user store cannot be read, every token spends its own and is answered 503, an invented one
+   included: a caller who sends a different one each time is not limited until the store is back
 4. **Publish/Subscribe** → RateLimiter charges the `:publish` and `:publish_bytes` quotas by authenticated
    username on a stream `append`, after the permission check, once its batch is inflated and decoded, and
    checks the `:subscribe` limit on an `open_consume` and a `fetch_range`, after the permission and routes
@@ -375,13 +437,13 @@ Returns JSON with rate limiting statistics:
 }
 ```
 
-`top_blocked` always carries the keys `auth`, `dashboard_auth`, `dashboard_api`, `publish`,
+`top_blocked` always carries the keys `auth`, `dashboard_auth`, `dashboard_api`, `api_token`, `publish`,
 `publish_bytes`, `subscribe`, `channel_publish` and `channel_subscribe`. `publish`, `publish_bytes` and
 `subscribe` fill once an operator configures those quotas, each with the users that quota refused. `channel_publish` and `channel_subscribe` are vestigial and stay empty, since
 nothing blocks on them.
 
-The `config` object lists the `auth`, `dashboard_auth`, `publish`, `publish_bytes`, `subscribe` and
-`dashboard_api` limits, read through the same
+The `config` object lists the `auth`, `dashboard_auth`, `publish`, `publish_bytes`, `subscribe`,
+`dashboard_api` and `api_token` limits, read through the same
 `RateLimiter.action_config/1` the enforcement path uses so the two can never disagree. An **unconfigured**
 action reports `null` for both fields, as `subscribe` does above, rather than a default nobody applies.
 
@@ -398,6 +460,7 @@ System metrics include rate limiting section:
       "publish_bytes_blocked": 0,
       "subscribe_blocked": 0,
       "dashboard_api_blocked": 0,
+      "api_token_blocked": 0,
       "connection_blocks": 45
     }
   }
@@ -421,6 +484,11 @@ session spent its budget. Each one is also audited as `dashboard_api_rate_limite
 session digest that `/rate_limits` lists under `top_blocked.dashboard_api`; the token itself is never
 stored. A session's blocked counter is reaped with its bucket, unlike the per-IP ones, which are kept as
 history.
+
+`rate_limiting.api_token_blocked` counts the requests refused because their API token spent its budget
+(`malachi_rate_limit_blocked_total{action="api_token"}`). They are audited the same way, with the token's
+digest, and its owner unless the node's user store could not be read, and `top_blocked.api_token` lists the
+digests `mix malachi.user token list` shows.
 
 ## Testing
 

@@ -6,7 +6,12 @@ defmodule Malachi.Console.ApiTopicsTest do
   # async: false. The sampler and its interval are the node's.
   use ExUnit.Case, async: false
 
+  alias Malachi.Broker
+  alias Malachi.BrokerServer
+  alias Malachi.Cluster.Policy
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Samples
+  alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.SamplerHelper
@@ -56,7 +61,7 @@ defmodule Malachi.Console.ApiTopicsTest do
     %{token: AccessHelper.account!("topics_viewer", [], :viewer)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   defp walk(path, token, size) do
     Stream.unfold({"page_size=#{size}", false}, fn
@@ -72,6 +77,133 @@ defmodule Malachi.Console.ApiTopicsTest do
         end
     end)
     |> Enum.to_list()
+  end
+
+  test "domain violations are counted per topic, and null where nobody could count", %{token: token} do
+    seed!(metadata(3))
+    violations = fn -> for topic <- get("/api/v1/topics", token).json["topics"], do: topic["domain_violations"] end
+
+    SamplerHelper.seed!(:domain_violations, %{"big" => 2})
+    assert violations.() == [2, 0]
+    SamplerHelper.seed!(:domain_violations, :off)
+    assert violations.() == [nil, nil]
+  end
+
+  test "the violations are counted here over the metadata sample, with the broker's policy", %{token: token} do
+    broker = Malachi.LogBroker
+
+    set = fn key, min ->
+      :sys.replace_state(broker, &%{&1 | broker: %{&1.broker | spread_by: key, min_domains: min}})
+    end
+
+    %{broker: %{spread_by: key, min_domains: min}} = :sys.get_state(broker)
+    on_exit(fn -> set.(key, min) end)
+    listed = fn -> Map.new(get("/api/v1/topics", token).json["topics"], &{&1["name"], &1["domain_violations"]}) end
+
+    set.(nil, nil)
+    seed!(metadata(3))
+    assert BrokerServer.failure_domains(broker) == nil
+    assert listed.() == %{"big" => nil, "payments" => nil}
+
+    # one replica never spans two domains
+    set.("rack", 2)
+    seed!(metadata(3))
+    assert %{spread_by: "rack", min_domains: 2} = BrokerServer.failure_domains(broker)
+    {:ok, violations} = Broker.domain_violations_of(metadata(3), BrokerServer.failure_domains(broker))
+    assert listed.() == %{"big" => Map.get(violations, "big", 0), "payments" => 0}
+  end
+
+  test "a policy that cannot be read leaves the violations uncounted, everywhere they are shown", %{token: token} do
+    broker = Malachi.LogBroker
+    name = "violations_#{System.unique_integer([:positive])}"
+    {:ok, _root} = BrokerServer.create_topic(broker, name, 4)
+    {:ok, _placements} = BrokerServer.produce(broker, name, [Record.new("v", key: "k")])
+
+    set = fn changes -> :sys.replace_state(broker, &%{&1 | broker: Map.merge(&1.broker, changes)}) end
+    before = Map.take(:sys.get_state(broker).broker, [:spread_by, :min_domains, :policy_fun])
+    on_exit(fn -> set.(before) end)
+
+    shown = fn accept ->
+      Sampler.clear()
+      AccessHelper.call("GET", "/metrics", token, headers: [{"Accept", accept}])
+    end
+
+    in_json = fn -> Enum.find(shown.("application/json").json["topics"], &(&1["name"] == name))["domain_violations"] end
+
+    # Over every page: the topics other tests left on this node can take the whole first one.
+    listed = fn ->
+      topics = Enum.flat_map(walk("/api/v1/topics", token, 1_000), & &1["topics"])
+      assert %{} = topic = Enum.find(topics, &(&1["name"] == name))
+      topic["domain_violations"]
+    end
+
+    series = ~s(malachi_domain_violations{topic="#{name}"})
+
+    set.(%{min_domains: nil})
+    assert in_json.() == 0
+    assert shown.("text/plain").body =~ series <> " 0"
+
+    # one replica never spans two domains
+    set.(%{spread_by: "rack", min_domains: 2, policy_fun: fn _name -> {:ok, nil} end})
+    assert in_json.() == 1
+    assert shown.("text/plain").body =~ series <> " 1"
+    assert listed.() == 1
+
+    set.(%{policy_fun: fn _name -> {:error, :noproc} end})
+    assert in_json.() == nil
+    refute shown.("text/plain").body =~ series
+    assert listed.() == nil
+    signals = get("/api/v1/signals", token).json["signals"]
+    assert %{"state" => "not_measured"} = Enum.find(signals, &(&1["key"] == "single_failure_domain"))
+  end
+
+  test "with no failure domain asked for, the count reads no metadata" do
+    Sampler.clear()
+    assert BrokerServer.failure_domains(Malachi.LogBroker) == nil
+    assert {:ok, %{value: :off}} = Samples.domain_violations()
+    assert Sampler.fetch(:metadata, fn -> {:error, :not_read} end, interval_ms: 0) == {:error, :unavailable}
+  end
+
+  test "a topic that is not there is refused from the read that said so", %{token: token} do
+    # between two reads the topic could appear, and the structure would then list it with no segments
+    seed!(metadata(3))
+    structure = {Samples, :structure, 0}
+    :erlang.trace_pattern(structure, true, [:call_count])
+    on_exit(fn -> :erlang.trace_pattern(structure, false, [:call_count]) end)
+
+    assert %{status: 404, json: %{"type" => "errors.topics.not_found"}} = get("/api/v1/topics/late/segments", token)
+    assert :erlang.trace_info(structure, :call_count) == {:call_count, 1}
+  end
+
+  test "the policies, and the one a topic is under, are read under the API too", %{token: token} do
+    assert %{status: 200, json: %{"policies" => policies, "fields" => fields}} = get("/api/v1/policies", token)
+    assert policies == get("/policies", token).json["policies"]
+
+    # Every field a policy can set, as a form needs it, and never its path in the policy map.
+    assert Enum.map(fields, & &1["name"]) == Enum.map(Policy.fields(), & &1.name)
+
+    assert %{"type" => "bound", "min" => 0, "since" => 3, "policy_only" => false, "requires" => []} =
+             Enum.find(fields, &(&1["name"] == "retention.max_age_ms"))
+
+    assert %{"type" => "attribute", "min" => nil} = Enum.find(fields, &(&1["name"] == "spread_by"))
+    assert Enum.all?(fields, &(Map.keys(&1) |> Enum.sort() == ~w(min name policy_only requires since type)))
+
+    for field <- Policy.fields(), json = Enum.find(fields, &(&1["name"] == field.name)) do
+      assert json["requires"] == Map.get(field, :requires, [])
+      assert json["policy_only"] == Map.get(field, :policy_only, false)
+      if field.type == :bound, do: assert(json["min"] == Map.get(field, :min, 0))
+    end
+
+    assert %{status: 404, json: %{"type" => "errors.policies.no_such_topic"}} =
+             get("/api/v1/topics/absent_topic/policy", token)
+
+    assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} = get("/api/v1/topics/%ZZ/policy", token)
+
+    name = "policy_read_#{System.unique_integer([:positive])}"
+    {:ok, _root} = BrokerServer.create_topic(Malachi.LogBroker, name, 4)
+
+    assert %{status: 200, json: %{"topic" => ^name, "policy" => nil, "effective" => [%{"origin" => _} | _]}} =
+             get("/api/v1/topics/#{name}/policy", token)
   end
 
   test "topics are listed by name with their counts and the sample's age", %{token: token} do
@@ -197,5 +329,12 @@ defmodule Malachi.Console.ApiTopicsTest do
       assert %{status: 401} = get(path, nil)
       assert %{status: 403} = get(path, wire_only)
     end
+  end
+
+  test "the name of a topic nobody created leaves no sample behind", %{token: token} do
+    for listing <- ["segments", "ranges"],
+        do: assert(%{status: 404} = get("/api/v1/topics/never-created/#{listing}", token))
+
+    assert :ets.lookup(:malachi_console_samples, {:derived, {:topic_segments, "never-created"}}) == []
   end
 end

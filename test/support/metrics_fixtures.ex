@@ -28,10 +28,18 @@ defmodule Malachi.Test.MetricsFixtures do
         publish_bytes_blocked: 6,
         subscribe_blocked: 1,
         dashboard_api_blocked: 2,
+        api_token_blocked: 4,
         connection_blocks: 3
       },
       connections: %{hand_off_failed: 11},
       segments: %{refused_insufficient_replicas: 7},
+      distribution: %{
+        busy: [
+          %{peer: :malachi@b, sender: :replication, count: 6},
+          %{peer: :other, sender: :other, count: 0}
+        ],
+        buffer_busy_limit_bytes: 33_554_432
+      },
       security: %{
         failed_auth_attempts: 7,
         account_lockouts: 2,
@@ -61,6 +69,9 @@ defmodule Malachi.Test.MetricsFixtures do
         storage_failure_eio: 1,
         storage_failure_eacces: 0,
         storage_failure_other: 2,
+        segments_sealed_with_loss: 3,
+        offsets_lost_exact: 7,
+        offsets_lost_upper: 40,
         purges: [
           %{result: "applied", kind: "position", request: "true", count: 3},
           %{result: "refused", kind: "group", request: "false", count: 1}

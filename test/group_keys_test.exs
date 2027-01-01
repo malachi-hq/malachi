@@ -98,6 +98,29 @@ defmodule Malachi.GroupKeysTest do
     end)
   end
 
+  # Suspends the topic's broker, for a test that holds a commit there. The coordinator's own tick asks the broker
+  # for the ranges of every group it has, so one landing meanwhile would block the coordinator, and the commit
+  # being held would time out before the test resumes the broker. It answers from here instead, which the
+  # reconcile shows.
+  defp hold_broker(ctx) do
+    coordinator = Process.whereis(Malachi.LogGroupCoordinator)
+    %{ranges_fun: ranges_fun} = :sys.get_state(coordinator)
+    range_ids = Enum.map(ctx.ranges, &{ctx.topic, &1})
+    held_ranges = fn topic -> if topic == ctx.topic, do: range_ids, else: [] end
+    :sys.replace_state(coordinator, &%{&1 | ranges_fun: held_ranges})
+
+    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
+    :ok = :sys.suspend(broker)
+
+    on_exit(fn ->
+      if Process.alive?(broker), do: :sys.resume(broker)
+      if Process.alive?(coordinator), do: :sys.replace_state(coordinator, &%{&1 | ranges_fun: ranges_fun})
+    end)
+
+    :ok = GroupCoordinator.reconcile_now(coordinator)
+    broker
+  end
+
   defp heartbeat_calls(coordinator) do
     {:messages, messages} = Process.info(coordinator, :messages)
     Enum.count(messages, &match?({:"$gen_call", _from, {:heartbeat_group, _, _, _}}, &1))
@@ -344,9 +367,7 @@ defmodule Malachi.GroupKeysTest do
        ctx do
     {:ok, %{stream_id: _id}} = open(ctx.socket, ctx.topic, range: hd(ctx.ranges))
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     for {corr, offset} <- [{51, 100}, {52, 200}] do
       req = %{
@@ -386,9 +407,7 @@ defmodule Malachi.GroupKeysTest do
   test "on a connection that holds streams, a leave waits for the commits sent before it", ctx do
     {:ok, _stream} = open(ctx.socket, ctx.topic, range: hd(ctx.ranges))
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     req = %{
       topic: ctx.topic,
@@ -465,9 +484,7 @@ defmodule Malachi.GroupKeysTest do
   test "on a connection that holds streams, a join waits for the leave sent before it", ctx do
     {:ok, _stream} = open(ctx.socket, ctx.topic, range: hd(ctx.ranges))
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     commit = %{
       topic: ctx.topic,
@@ -508,9 +525,7 @@ defmodule Malachi.GroupKeysTest do
     socket = connect()
     {:ok, _stream} = open(socket, ctx.topic, range: hd(ctx.ranges))
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     commit = %{
       topic: ctx.topic,
@@ -547,9 +562,7 @@ defmodule Malachi.GroupKeysTest do
     socket = connect()
     {:ok, _stream} = open(socket, ctx.topic, range: hd(ctx.ranges))
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     commit = %{
       topic: ctx.topic,
@@ -581,9 +594,7 @@ defmodule Malachi.GroupKeysTest do
     socket = connect()
     {:ok, _stream} = open(socket, ctx.topic, range: hd(ctx.ranges))
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     commit = %{
       topic: ctx.topic,
@@ -690,9 +701,7 @@ defmodule Malachi.GroupKeysTest do
 
   test "a control plane that does not answer a commit in time is timeout, and the connection lives on", ctx do
     {:ok, %{generation: generation, ranges: [range | _]}} = join(ctx, "m1")
-    broker = Process.whereis(DataPlaneRouter.shard_for(ctx.topic))
-    :ok = :sys.suspend(broker)
-    on_exit(fn -> if Process.alive?(broker), do: :sys.resume(broker) end)
+    broker = hold_broker(ctx)
 
     req = %{
       topic: ctx.topic,

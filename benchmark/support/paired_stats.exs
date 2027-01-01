@@ -90,7 +90,9 @@ defmodule Malachi.Bench.PairedStats do
   [treatment_verdict | _]}`) and the case names the run was expected to evaluate.
 
   A regression is a sufficient case whose treatment comparison is SIGNAL with the treatment slower, and it
-  is reported whatever else is wrong with the run. Otherwise the run has NO verdict when an expected case
+  is reported whatever else is wrong with the run. A case may carry `tolerance_pct`, a cost it is allowed
+  before any number exists (a feature that does work while it runs cannot cost nothing): its SIGNAL is a
+  regression only when the upper end of the 95% interval is more than that share of the baseline median. Otherwise the run has NO verdict when an expected case
   produced no samples or too few repetitions: an experiment that did not measure the path it exists for
   must not read as "no regression", which an empty list of findings otherwise would.
   """
@@ -98,9 +100,10 @@ defmodule Malachi.Bench.PairedStats do
     present = Enum.map(cases, & &1.case)
 
     regressions =
-      for %{case: name, sufficient: true, comparisons: [treatment | _control]} <- cases,
+      for %{case: name, sufficient: true, comparisons: [treatment | _control]} = evaluated <- cases,
           {stat, v} <- Enum.sort(treatment.stats),
           v.signal and v.delta_us > 0,
+          not within_tolerance?(v, Map.get(evaluated, :tolerance_pct)),
           do: "#{name} #{stat}"
 
     missing = Enum.reject(expected, &(&1 in present))
@@ -115,6 +118,9 @@ defmodule Malachi.Bench.PairedStats do
 
     %{verdict: verdict, regressions: regressions, missing: missing, insufficient: insufficient}
   end
+
+  defp within_tolerance?(_stat, nil), do: false
+  defp within_tolerance?(stat, pct), do: stat.ci95_high_us <= stat.baseline_median_us * pct / 100
 
   defp control_delta(samples, stat, control_a1, control_a2) do
     a = Enum.map(samples[control_a1], & &1[stat])
