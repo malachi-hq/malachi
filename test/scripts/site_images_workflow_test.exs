@@ -8,7 +8,7 @@ defmodule SiteImagesWorkflowTest do
   alias Malachi.Test.WorkflowText
 
   @fork "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}"
-  @cache_key "key: site-images-${{ hashFiles('site/blog/**/*.png', 'site/kit/**/*.png') }}"
+  @cache_key "key: site-images-${{ hashFiles('site/blog/**/*.png', 'site/blog/**/*.mp4', 'site/kit/**/*.png') }}"
 
   defp step(job, name) do
     job |> String.split(~r/^      - name: /m) |> tl() |> Enum.find(&String.starts_with?(&1, name))
@@ -78,9 +78,14 @@ defmodule SiteImagesWorkflowTest do
     attributes = File.read!(Path.expand("../../.gitattributes", __DIR__))
     script = File.read!(Path.expand("../../scripts/site-images-pull.sh", __DIR__))
 
-    for pattern <- ["site/blog/**/*.png", "site/kit/**/*.png"] do
+    for pattern <- ["site/blog/**/*.png", "site/blog/**/*.mp4", "site/kit/**/*.png"] do
       assert attributes =~ "#{pattern} filter=lfs diff=lfs merge=lfs -text\n"
       assert script =~ "':(glob)#{pattern}'"
     end
+  end
+
+  test "a blog video is not ignored by git, as other media files are" do
+    ignore = File.read!(Path.expand("../../.gitignore", __DIR__))
+    assert ignore =~ "\n*.mp4\n!site/blog/**/*.mp4\n"
   end
 end

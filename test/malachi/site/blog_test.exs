@@ -484,17 +484,17 @@ defmodule Malachi.Site.BlogTest do
       refute File.exists?(Path.join(root, "doc/blog/2026-11-16-v1-2-3/orphan.svg"))
     end
 
-    test "more than six illustrations; one shown twice counts once", %{root: root} do
-      names = for i <- 1..7, do: "d#{i}.png"
+    test "more than ten illustrations; one shown twice counts once", %{root: root} do
+      names = for i <- 1..11, do: "d#{i}.png"
       body = Enum.map_join(names ++ ["d1.png"], "\n\n", &"![x](2026-11-16-v1-2-3/#{&1})") <> "\n"
       post(root, "2026-11-16-v1-2-3.md", body: body)
       for name <- names, do: write(root, "site/blog/2026-11-16-v1-2-3/#{name}", <<137, "PNG", 0::size(64)>>)
       stage!(root)
-      assert "site/blog/2026-11-16-v1-2-3.md has 7 illustrations; a post has at most 6" in verify(root)
+      assert "site/blog/2026-11-16-v1-2-3.md has 11 illustrations; a post has at most 10" in verify(root)
     end
 
-    test "a cover and five illustrations are six, the most a post has", %{root: root} do
-      names = for i <- 1..5, do: "d#{i}.png"
+    test "a cover and nine illustrations are ten, the most a post has", %{root: root} do
+      names = for i <- 1..9, do: "d#{i}.png"
       body = Enum.map_join(names, "\n\n", &"![x](2026-11-16-v1-2-3/#{&1})") <> "\n"
       post(root, "2026-11-16-v1-2-3.md", fields: [cover: "cover.png"], body: body)
 
@@ -505,8 +505,8 @@ defmodule Malachi.Site.BlogTest do
       refute Enum.any?(verify(root), &String.contains?(&1, "illustrations; a post has at most"))
     end
 
-    test "a cover and six illustrations are one too many", %{root: root} do
-      names = for i <- 1..6, do: "d#{i}.png"
+    test "a cover and ten illustrations are one too many", %{root: root} do
+      names = for i <- 1..10, do: "d#{i}.png"
       body = Enum.map_join(names, "\n\n", &"![x](2026-11-16-v1-2-3/#{&1})") <> "\n"
       post(root, "2026-11-16-v1-2-3.md", fields: [cover: "cover.png"], body: body)
 
@@ -514,7 +514,68 @@ defmodule Malachi.Site.BlogTest do
           do: write(root, "site/blog/2026-11-16-v1-2-3/#{name}", <<137, "PNG", 0::size(64)>>)
 
       stage!(root)
-      assert "site/blog/2026-11-16-v1-2-3.md has 7 illustrations; a post has at most 6" in verify(root)
+      assert "site/blog/2026-11-16-v1-2-3.md has 11 illustrations; a post has at most 10" in verify(root)
+    end
+
+    test "a video plays in a loop on the page, with its poster's size, and is its linked poster in the feed",
+         %{root: root} do
+      dir = "site/blog/2026-11-16-v1-2-3"
+      post(root, "2026-11-16-v1-2-3.md", body: "![A \"tour\"](2026-11-16-v1-2-3/tour.mp4)\n")
+      write(root, "#{dir}/tour.mp4", "video")
+      write(root, "#{dir}/tour.png", <<137, "PNG", 13, 10, 26, 10, 13::32, "IHDR", 1440::32, 900::32>>)
+      stage!(root)
+
+      assert verify(root) == []
+      assert read(root, "doc/blog/2026-11-16-v1-2-3/tour.mp4") == "video"
+      page = read(root, "doc/blog/2026-11-16-v1-2-3.html")
+
+      assert page =~
+               ~s(<video src="2026-11-16-v1-2-3/tour.mp4" width="1440" height="900" poster="2026-11-16-v1-2-3/tour.png")
+
+      assert page =~ "autoplay loop muted playsinline controls"
+
+      base = "https://example.test/malachi/blog/2026-11-16-v1-2-3"
+      feed = read(root, "doc/blog/feed.xml")
+
+      assert feed =~
+               "&lt;a href=&quot;#{base}/tour.mp4&quot;&gt;&lt;img src=&quot;#{base}/tour.png&quot; alt=&quot;A &amp;quot;tour&amp;quot;&quot;&gt;&lt;/a&gt;"
+
+      refute feed =~ "&lt;video"
+    end
+
+    test "a video missing, a Git LFS pointer, too large, misnamed or without its poster", %{root: root} do
+      dir = "site/blog/2026-11-16-v1-2-3"
+      file = "site/blog/2026-11-16-v1-2-3.md"
+      post(root, "2026-11-16-v1-2-3.md", body: "![x](2026-11-16-v1-2-3/tour.mp4)\n")
+      write(root, "#{dir}/tour.png", <<137, "PNG", 0::size(64)>>)
+      stage!(root)
+      assert "#{file} shows #{dir}/tour.mp4, which is missing" in verify(root)
+
+      write(root, "#{dir}/tour.mp4", "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 9\n")
+      stage!(root)
+      assert "#{dir}/tour.mp4 is a Git LFS pointer, not the video: run git lfs pull" in verify(root)
+      assert Site.verify(root, @config, lfs_pointers: true) == []
+
+      write(root, "#{dir}/tour.mp4", :binary.copy(<<0>>, 3 * 1024 * 1024 + 1))
+      assert "#{dir}/tour.mp4 is 3072 KB; a video beside a post is at most 3072 KB" in verify(root)
+
+      File.rm!(Path.join(root, "#{dir}/tour.png"))
+      assert "#{file} shows #{dir}/tour.png, which is missing, and so is its SVG source" in verify(root)
+
+      post(root, "2026-11-16-v1-2-3.md", body: "![x](2026-11-16-v1-2-3/Tour.mp4) ![y](other/tour.mp4)\n")
+      stage!(root)
+      errors = verify(root)
+
+      for src <- ["2026-11-16-v1-2-3/Tour.mp4", "other/tour.mp4"] do
+        assert "#{file} shows #{src}; a video is a lowercase <name>.mp4 in the post's folder" in errors
+      end
+    end
+
+    test "more than two videos", %{root: root} do
+      body = Enum.map_join(1..3, "\n\n", &"![x](2026-11-16-v1-2-3/v#{&1}.mp4)") <> "\n"
+      post(root, "2026-11-16-v1-2-3.md", body: body)
+      stage!(root)
+      assert "site/blog/2026-11-16-v1-2-3.md has 3 videos; a post has at most 2" in verify(root)
     end
 
     test "more than three charts", %{root: root} do

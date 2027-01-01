@@ -51,6 +51,13 @@ defmodule Malachi.Release.DevtoTest do
              "Before.\n\n![Produce rate](https://example.test/malachi/blog/2026-11-16-v1-0-0/#{Chart.png_name(chart, @json)})\n\nAfter.\n"
   end
 
+  test "a video becomes its poster linked to the file, both at their absolute URLs", %{tmp_dir: dir} do
+    {source, post} = post!(dir, "![A tour](2026-11-16-v1-0-0/tour.mp4)\n")
+    {:ok, %{"article" => %{"body_markdown" => body}}} = Devto.article(source, post, @meta)
+    base = "https://example.test/malachi/blog/2026-11-16-v1-0-0"
+    assert body == "[![A tour](#{base}/tour.png)](#{base}/tour.mp4)\n"
+  end
+
   test "relative links and images become absolute from the post's URL; others and code are kept",
        %{tmp_dir: dir} do
     body = """

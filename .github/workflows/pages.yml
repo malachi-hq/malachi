@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .git/lfs/objects
-          key: site-images-${{ hashFiles('site/blog/**/*.png', 'site/kit/**/*.png') }}
+          key: site-images-${{ hashFiles('site/blog/**/*.png', 'site/blog/**/*.mp4', 'site/kit/**/*.png') }}
 
       - name: 🖼️ Fetch the site's images
         run: scripts/site-images-pull.sh

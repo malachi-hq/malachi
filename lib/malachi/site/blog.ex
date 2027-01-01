@@ -18,7 +18,10 @@ defmodule Malachi.Site.Blog do
     * its illustrations: a diagram the post shows as `![alt](<slug>/<name>.png)`, rendered from the SVG source
       `<name>.svg` beside it by `mix malachi.release.post --images`, drawn at 1200x675.
 
-  Only those PNGs are published; an SVG source stays in the repository. The post's `og:image` is its first
+  A post can also show a video, as `![alt](<slug>/<name>.mp4)`, with its poster `<name>.png` beside it, which
+  counts as an illustration. It plays in the page in a loop (`Malachi.Site.Markdown`).
+
+  Only those PNGs and videos are published; an SVG source stays in the repository. The post's `og:image` is its first
   chart, else its first illustration, else the kit's social preview, with its size and alt text. A post's page
   also carries its `BlogPosting` structured data (JSON-LD), and an illustration whose PNG declares its size is
   shown with that `width` and `height`, so the page does not shift as it loads. `llms_section/2` lists the
@@ -30,10 +33,11 @@ defmodule Malachi.Site.Blog do
     * a `<!-- narrative -->` placeholder left in it (its title and summary included) or a `malachi-seed` block;
     * a file name that is not `YYYY-MM-DD-<slug>.md`, or a date that differs from the file name's;
     * a version covered by two posts;
-    * more than 3 charts or 6 illustrations (the cover counts as one); a chart or an illustration whose PNG is missing, is a Git LFS
+    * more than 3 charts, 10 illustrations (the cover counts as one) or 2 videos; a chart or an illustration whose PNG is missing, is a Git LFS
       pointer (the image was not fetched) or exceeds 150 KB; a chart PNG not named for the chart's current data;
       an image shown from the post's folder that is not a lowercase `<name>.png`; a file beside a post that is
-      neither one of its images nor an illustration's SVG source;
+      neither one of its images or videos nor an illustration's SVG source; a video that is missing, is a Git LFS
+      pointer, exceeds 3 MB or is not a lowercase `<name>.mp4` in the post's folder;
     * on the staged tree: a page, the index or the feed missing; the feed not in date order, over 20
       entries, or not holding one entry per post among the newest; a link or image on a blog page that does not
       resolve on this site, or a relative one that climbs above it; a script on a blog page other than the inline theme switch (`Malachi.Site.Theme`), which every page carries
@@ -53,10 +57,13 @@ defmodule Malachi.Site.Blog do
 
   @dir "site/blog"
   @max_charts 3
-  @max_illustrations 6
+  @max_illustrations 10
+  @max_videos 2
   @illustration_size {1200, 675}
   @illustration_name ~r/\A[a-z0-9][a-z0-9-]*\.png\z/
+  @video_name ~r/\A[a-z0-9][a-z0-9-]*\.mp4\z/
   @max_png_bytes 150 * 1024
+  @max_video_bytes 3 * 1024 * 1024
   @feed_entries 20
   @file_name ~r/\A(\d{4}-\d{2}-\d{2})-([a-z0-9][a-z0-9-]*)\.md\z/
   @keys ~w(title date versions author summary)
@@ -80,6 +87,7 @@ defmodule Malachi.Site.Blog do
           html: String.t(),
           charts: [Markdown.chart()],
           images: [%{src: String.t(), alt: String.t()}],
+          videos: [String.t()],
           narratives: non_neg_integer(),
           seeds: non_neg_integer()
         }
@@ -299,11 +307,14 @@ defmodule Malachi.Site.Blog do
     :ok
   end
 
-  # Only the PNGs the post shows are published: an SVG source, or a file nothing names, stays out of the site.
+  # Only the PNGs and videos the post shows are published: an SVG source, or a file nothing names, stays out of
+  # the site.
   defp copy_images(root, blog, post) do
     source = Path.join([root, @dir, post.slug])
 
-    for name <- chart_images(post) ++ illustrations(post), File.regular?(Path.join(source, name)) do
+    shown = chart_images(post) ++ illustrations(post) ++ videos(post)
+
+    for name <- shown, File.regular?(Path.join(source, name)) do
       File.mkdir_p!(Path.join(blog, post.slug))
       File.cp!(Path.join(source, name), Path.join([blog, post.slug, name]))
     end
@@ -329,10 +340,18 @@ defmodule Malachi.Site.Blog do
   @spec illustration_size() :: {pos_integer(), pos_integer()}
   def illustration_size, do: @illustration_size
 
+  @doc "The file names of the videos a post shows from its own folder, in order and without repeats."
+  @spec videos(post()) :: [String.t()]
+  def videos(post) do
+    post.videos |> own_files(post) |> Enum.filter(&Regex.match?(@video_name, &1)) |> Enum.uniq()
+  end
+
+  defp own_images(post), do: post.images |> Enum.map(& &1.src) |> own_files(post)
+
   # What the post shows from its own folder, by the path under it.
-  defp own_images(post) do
+  defp own_files(sources, post) do
     prefix = post.slug <> "/"
-    for %{src: src} <- post.images, String.starts_with?(src, prefix), do: String.replace_prefix(src, prefix, "")
+    for src <- sources, String.starts_with?(src, prefix), do: String.replace_prefix(src, prefix, "")
   end
 
   @doc """
@@ -379,16 +398,17 @@ defmodule Malachi.Site.Blog do
     end
   end
 
-  # The post's HTML with each illustration given its PNG's width and height, read from the source folder.
+  # The post's HTML with each illustration, and each video from its poster, given its PNG's width and height, read
+  # from the source folder.
   defp sized_html(root, post) do
     Enum.reduce(illustrations(post), post.html, fn name, html ->
       case png_size(Path.join([root, @dir, post.slug, name])) do
         {w, h} ->
-          String.replace(
-            html,
-            ~s(<img src="#{post.slug}/#{name}"),
-            ~s(<img width="#{w}" height="#{h}" src="#{post.slug}/#{name}")
-          )
+          size = ~s(width="#{w}" height="#{h}")
+
+          html
+          |> String.replace(~s(<img src="#{post.slug}/#{name}"), ~s(<img #{size} src="#{post.slug}/#{name}"))
+          |> String.replace(~s( poster="#{post.slug}/#{name}"), ~s( #{size} poster="#{post.slug}/#{name}"))
 
         nil ->
           html
@@ -717,7 +737,8 @@ defmodule Malachi.Site.Blog do
   end
 
   # A post's HTML as a feed reader, an email or an importer (dev.to imports the feed) shows it: its cover first,
-  # each chart as its PNG rather than inline SVG, which none of them draws, and every relative src or href made
+  # each chart as its PNG rather than inline SVG, which none of them draws, each video as its poster linked to
+  # the file, and every relative src or href made
   # absolute from the post's URL, since none of them has the page's address to resolve them from.
   defp feed_html(post, meta) do
     url = url(post, meta)
@@ -727,7 +748,9 @@ defmodule Malachi.Site.Blog do
         do: ~s(<p><img src="#{post.slug}/#{post.cover}" alt="#{e(post.title)}"></p>\n),
         else: ""
 
-    Regex.replace(~r/\b(src|href)="([^"]*)"/, cover <> charts_as_images(post), fn _whole, attr, target ->
+    html = cover <> (post |> charts_as_images() |> Markdown.video_as_image())
+
+    Regex.replace(~r/\b(src|href)="([^"]*)"/, html, fn _whole, attr, target ->
       ~s(#{attr}="#{e(Devto.resolve(unescape_attr(target), url))}")
     end)
   end
@@ -824,6 +847,7 @@ defmodule Malachi.Site.Blog do
     charts = chart_images(post)
     illustrations = illustrations(post)
     sources = Enum.map(illustrations, &(Path.rootname(&1) <> ".svg"))
+    videos = videos(post)
 
     missing_chart = fn shown ->
       "#{where} draws a chart whose image #{shown} is missing: run node site/checks/render.mjs"
@@ -835,19 +859,23 @@ defmodule Malachi.Site.Blog do
         else: "#{where} shows #{shown}, which is missing, and so is its SVG source"
     end
 
-    counts(where, charts, illustrations) ++
+    counts(where, charts, illustrations, videos) ++
       Enum.flat_map(charts, &png_errors(dir, post.slug, &1, missing_chart, pointers?)) ++
       Enum.flat_map(illustrations, &png_errors(dir, post.slug, &1, missing_illustration, pointers?)) ++
+      Enum.flat_map(videos, &video_errors(dir, post, &1, pointers?)) ++
+      for src <- Enum.uniq(post.videos) -- Enum.map(videos, &"#{post.slug}/#{&1}") do
+        "#{where} shows #{src}; a video is a lowercase <name>.mp4 in the post's folder"
+      end ++
       for name <- Enum.uniq(own_images(post)) -- illustrations do
         "#{where} shows #{post.slug}/#{name}; an image beside a post is a lowercase <name>.png"
       end ++
-      for name <- image_files(dir) -- (charts ++ illustrations ++ sources) do
+      for name <- image_files(dir) -- (charts ++ illustrations ++ sources ++ videos) do
         "#{@dir}/#{post.slug}/#{name} is neither an image #{post.file} shows nor an illustration's SVG source " <>
           "(stale after a change?); remove it"
       end
   end
 
-  defp counts(where, charts, illustrations) do
+  defp counts(where, charts, illustrations, videos) do
     chart_count =
       if length(charts) > @max_charts,
         do: ["#{where} has #{length(charts)} charts; a post has at most #{@max_charts}"],
@@ -858,20 +886,34 @@ defmodule Malachi.Site.Blog do
         do: ["#{where} has #{length(illustrations)} illustrations; a post has at most #{@max_illustrations}"],
         else: []
 
-    chart_count ++ illustration_count
+    video_count =
+      if length(videos) > @max_videos,
+        do: ["#{where} has #{length(videos)} videos; a post has at most #{@max_videos}"],
+        else: []
+
+    chart_count ++ illustration_count ++ video_count
   end
 
-  defp png_errors(dir, slug, name, missing, pointers?) do
+  defp png_errors(dir, slug, name, missing, pointers?),
+    do: file_errors(dir, slug, name, {"image", @max_png_bytes}, missing, pointers?)
+
+  defp video_errors(dir, post, name, pointers?) do
+    missing = fn shown -> "#{@dir}/#{post.file} shows #{shown}, which is missing" end
+    file_errors(dir, post.slug, name, {"video", @max_video_bytes}, missing, pointers?)
+  end
+
+  defp file_errors(dir, slug, name, {kind, max}, missing, pointers?) do
     path = Path.join(dir, name)
     shown = "#{@dir}/#{slug}/#{name}"
 
     case File.stat(path) do
-      {:ok, %File.Stat{type: :regular, size: size}} when size > @max_png_bytes ->
-        ["#{shown} is #{div(size, 1024)} KB; an image beside a post is at most #{div(@max_png_bytes, 1024)} KB"]
+      {:ok, %File.Stat{type: :regular, size: size}} when size > max ->
+        article = if kind == "image", do: "an", else: "a"
+        ["#{shown} is #{div(size, 1024)} KB; #{article} #{kind} beside a post is at most #{div(max, 1024)} KB"]
 
       {:ok, %File.Stat{type: :regular}} ->
         if not pointers? and lfs_pointer?(path),
-          do: ["#{shown} is a Git LFS pointer, not the image: run git lfs pull"],
+          do: ["#{shown} is a Git LFS pointer, not the #{kind}: run git lfs pull"],
           else: []
 
       _ ->
