@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="The upgrade, and where the way back ends">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="36" font-weight="600" fill="#ffffff" text-anchor="start">The upgrade, and where the way back ends</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">From v0.29.3 to v0.30.0, in the order of the steps below.</text>
+<rect x="60" y="220" width="200" height="150" rx="10" fill="#121a3d" stroke="#8b96c4" stroke-width="2"/>
+<text x="160" y="262" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Prepare</text>
+<text x="160" y="302" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">ports, cookie</text>
+<text x="160" y="328" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">directory, Secret</text>
+<line x1="261" y1="295" x2="279" y2="295" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="280" y="220" width="200" height="150" rx="10" fill="#121a3d" stroke="#00d9ff" stroke-width="2"/>
+<text x="380" y="262" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Upgrade nodes</text>
+<text x="380" y="302" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">one at a time, and</text>
+<text x="380" y="328" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">the consumers too</text>
+<line x1="481" y1="295" x2="499" y2="295" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="500" y="220" width="200" height="150" rx="10" fill="#121a3d" stroke="#00d9ff" stroke-width="2"/>
+<text x="600" y="262" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">HTTPS on 4041</text>
+<text x="600" y="302" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">one node at a time,</text>
+<text x="600" y="328" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">with its probes</text>
+<line x1="701" y1="295" x2="719" y2="295" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="720" y="220" width="200" height="150" rx="10" fill="#121a3d" stroke="#ffb454" stroke-width="2"/>
+<text x="820" y="262" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Finalize</text>
+<text x="820" y="302" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">remove the pin,</text>
+<text x="820" y="328" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">restart each node</text>
+<line x1="921" y1="295" x2="939" y2="295" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="940" y="220" width="200" height="150" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="1040" y="262" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Turn on</text>
+<text x="1040" y="302" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">TTL, tokens, and</text>
+<text x="1040" y="328" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="middle">the flags last</text>
+<text x="60" y="185" font-size="20" font-weight="400" fill="#8b96c4" text-anchor="start">MALACHI_RA_MACHINE_VERSION=13 keeps the way back open until you finalize.</text>
+<rect x="60" y="420" width="640" height="70" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="380" y="462" font-size="21" font-weight="600" fill="#3ddc97" text-anchor="middle">You can still go back to v0.29.3</text>
+<rect x="720" y="420" width="420" height="70" rx="10" fill="#121a3d" stroke="#ff6b81" stroke-width="2"/>
+<text x="930" y="462" font-size="21" font-weight="600" fill="#ff6b81" text-anchor="middle">No way back to v0.29.3</text>
+<text x="60" y="550" font-size="20" font-weight="600" fill="#ffb454" text-anchor="start">While the nodes are mixed, a consumer reads only from nodes of its own release.</text>
+<text x="60" y="582" font-size="20" font-weight="400" fill="#8b96c4" text-anchor="start">Make sure retention is long enough to hold what waits.</text>
+</g>
+</svg>
