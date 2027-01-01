@@ -9,8 +9,9 @@ defmodule Malachi.Site.Markdown do
   link, and an image that is not https or relative. Inline HTML in a paragraph is text, so it is shown as
   written and escaped. Every text and every attribute value is escaped.
 
-  An image whose file is a relative `.mp4` is a video: it plays in the page, muted and in a loop, with the browser's
-  controls to pause it, and its poster is the PNG of the same name beside it, which is counted among the images.
+  An image whose file is a relative `.mp4` is a video: muted, in a loop, with the browser's controls. It loads
+  nothing but its poster until it plays, which `Malachi.Site.Video` starts when it is in view. The poster is the
+  PNG of the same name beside it, which is counted among the images.
   The feed and dev.to show the poster linked to the file instead (`video_as_image/1`).
 
   A fenced block whose info string is `malachi-chart` is a chart (`Malachi.Site.Chart`) and is drawn inline as
@@ -201,14 +202,15 @@ defmodule Malachi.Site.Markdown do
     )
   end
 
-  # `muted` and `playsinline` are what browsers ask of a video that starts by itself.
+  # `muted` and `playsinline` are what browsers ask of a video that a script starts. No `autoplay`: it makes the
+  # browser fetch every video as the page loads, and the images below them wait for the bandwidth.
   defp video(src, alt, acc) do
     if URI.parse(src).scheme do
       {"", error(acc, "the video #{inspect(src)} is not beside the post: a video is a relative .mp4")}
     else
       html =
         ~s(<video src="#{escape(src)}" poster="#{escape(poster(src))}" aria-label="#{escape(alt)}") <>
-          ~s( autoplay loop muted playsinline controls preload="metadata"></video>)
+          ~s( loop muted playsinline controls preload="none"></video>)
 
       {html, %{acc | images: [%{src: poster(src), alt: alt} | acc.images], videos: [src | acc.videos]}}
     end

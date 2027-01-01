@@ -73,8 +73,9 @@ then the text. The rest of what a post can carry:
 - **Illustrations.** A diagram is shown as `![alt](<post>/<name>.png)` and drawn from `<name>.svg` beside it.
   `mix malachi.release.post --images` renders every chart, cover and illustration whose PNG is missing or
   older than its source.
-- **Videos.** A video is shown as `![alt](<post>/<name>.mp4)`, with its poster `<name>.png` beside it. It plays in the
-  page, muted and in a loop, with the browser's controls. The feed and dev.to show the poster, linked to the file. A
+- **Videos.** A video is shown as `![alt](<post>/<name>.mp4)`, with its poster `<name>.png` beside it. It plays
+  while it is in view, muted and in a loop, with the browser's controls, and loads nothing but its poster before
+  that. The feed and dev.to show the poster, linked to the file. A
   post has at most two, of 3 MB each, without sound.
 - **Comments.** With `blog_comments` set in `mix.exs` (`Malachi.Site.Comments`), each post ends with its
   discussion on GitHub, through giscus.

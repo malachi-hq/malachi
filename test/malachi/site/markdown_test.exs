@@ -113,7 +113,7 @@ defmodule Malachi.Site.MarkdownTest do
     assert {:ok, rendered} = Markdown.render(~s|![A "tour" & more](p/tour.mp4)\n|)
 
     assert rendered.html =~
-             ~s(<video src="p/tour.mp4" poster="p/tour.png" aria-label="A &quot;tour&quot; &amp; more" autoplay loop muted playsinline controls preload="metadata"></video>)
+             ~s(<video src="p/tour.mp4" poster="p/tour.png" aria-label="A &quot;tour&quot; &amp; more" loop muted playsinline controls preload="none"></video>)
 
     assert rendered.videos == ["p/tour.mp4"]
     assert rendered.images == [%{src: "p/tour.png", alt: ~s(A "tour" & more)}]
