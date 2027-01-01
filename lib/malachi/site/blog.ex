@@ -19,7 +19,7 @@ defmodule Malachi.Site.Blog do
       `<name>.svg` beside it by `mix malachi.release.post --images`, drawn at 1200x675.
 
   A post can also show a video, as `![alt](<slug>/<name>.mp4)`, with its poster `<name>.png` beside it, which
-  counts as an illustration. It plays in the page in a loop (`Malachi.Site.Markdown`).
+  counts as an illustration. It plays in a loop while it is in view (`Malachi.Site.Video`).
 
   Only those PNGs and videos are published; an SVG source stays in the repository. The post's `og:image` is its first
   chart, else its first illustration, else the kit's social preview, with its size and alt text. A post's page
@@ -41,7 +41,8 @@ defmodule Malachi.Site.Blog do
     * on the staged tree: a page, the index or the feed missing; the feed not in date order, over 20
       entries, or not holding one entry per post among the newest; a link or image on a blog page that does not
       resolve on this site, or a relative one that climbs above it; a script on a blog page other than the inline theme switch (`Malachi.Site.Theme`), which every page carries
-      exactly once, an event handler attribute or a `javascript:` URL;
+      exactly once, and the video player (`Malachi.Site.Video`), once on a page that shows a video and on no other;
+      an event handler attribute or a `javascript:` URL;
     * the newsletter's (`Malachi.Site.Newsletter`): a form while none is configured, a page without exactly
       one form posting to the configured `action`, a form on the privacy note, and a privacy note that is
       missing, unfinished (a placeholder or a `malachi-seed` block) or draws a chart.
@@ -54,6 +55,7 @@ defmodule Malachi.Site.Blog do
   alias Malachi.Site.Markdown
   alias Malachi.Site.Newsletter
   alias Malachi.Site.Theme
+  alias Malachi.Site.Video
 
   @dir "site/blog"
   @max_charts 3
@@ -278,24 +280,21 @@ defmodule Malachi.Site.Blog do
         {_, failed} -> Mix.raise("the blog cannot be staged:\n" <> Enum.map_join(failed, "\n", &elem(&1, 1)))
       end
 
-    authors =
-      case Authors.read(root) do
-        {:ok, authors} -> authors
-        {:error, message} -> Mix.raise("the blog cannot be staged:\n" <> message)
-      end
+    authors = staged!(Authors.read(root))
 
-    privacy =
-      case newsletter && Newsletter.privacy(root) do
-        nil -> nil
-        {:ok, rendered} -> rendered
-        {:error, message} -> Mix.raise("the blog cannot be staged:\n" <> message)
-      end
+    privacy = if newsletter, do: staged!(Newsletter.privacy(root))
+
+    player = staged!(player(root, posts))
 
     blog = Path.join(doc, "blog")
     File.rm_rf!(blog)
 
     for post <- posts do
-      write.(Path.join("blog", post.slug <> ".html"), page(root, post, meta, newsletter, authors, comments, theme))
+      write.(
+        Path.join("blog", post.slug <> ".html"),
+        page(root, post, meta, newsletter, authors, comments, theme, player)
+      )
+
       copy_images(root, blog, post)
     end
 
@@ -305,6 +304,14 @@ defmodule Malachi.Site.Blog do
     if posts != [], do: write.("blog/feed.xml", feed(posts, meta))
     if privacy, do: write.("blog/privacy.html", privacy_page(privacy, meta, theme))
     :ok
+  end
+
+  defp staged!({:ok, value}), do: value
+  defp staged!({:error, message}), do: Mix.raise("the blog cannot be staged:\n" <> message)
+
+  # The video player's script, read only when a post shows a video.
+  defp player(root, posts) do
+    if Enum.any?(posts, &(&1.videos != [])), do: Video.script(root), else: {:ok, nil}
   end
 
   # Only the PNGs and videos the post shows are published: an SVG source, or a file nothing names, stays out of
@@ -492,10 +499,12 @@ defmodule Malachi.Site.Blog do
     |> String.replace("<", "\\u003c")
   end
 
-  defp page(root, post, meta, newsletter, authors, comments, theme) do
+  defp page(root, post, meta, newsletter, authors, comments, theme, player) do
     url = url(post, meta)
 
     {img, {w, h}, alt} = og = og_image(post, meta)
+
+    video_script = if post.videos == [], do: "", else: Video.element(player)
 
     image =
       ~s(<meta property="og:image" content="#{e(img)}">\n) <>
@@ -532,7 +541,7 @@ defmodule Malachi.Site.Blog do
       #{cover_figure(root, post)}
       #{sized_html(root, post)}
       </article>
-      #{if comments, do: Comments.section(comments), else: ""}
+      #{video_script}#{if comments, do: Comments.section(comments), else: ""}
       #{form(newsletter)}
       """
     )
@@ -801,6 +810,12 @@ defmodule Malachi.Site.Blog do
         {:error, _} -> {nil, ["#{Theme.source()} cannot be read, so no blog page's script can be checked against it"]}
       end
 
+    {player, player_errors} =
+      case player(root, posts) do
+        {:ok, player} -> {player, []}
+        {:error, message} -> {nil, [message]}
+      end
+
     for({:error, message} <- read, do: message) ++
       Enum.flat_map(posts, &unfinished/1) ++
       duplicate_versions(posts) ++
@@ -808,7 +823,8 @@ defmodule Malachi.Site.Blog do
       Authors.errors(root, posts, pointers?) ++
       Newsletter.source_errors(root, newsletter) ++
       theme_errors ++
-      staged_errors(doc, posts, meta, newsletter, comments, theme)
+      player_errors ++
+      staged_errors(doc, posts, meta, newsletter, comments, {theme, player})
   end
 
   defp unfinished(post) do
@@ -931,7 +947,7 @@ defmodule Malachi.Site.Blog do
     end
   end
 
-  defp staged_errors(doc, posts, meta, newsletter, comments, theme) do
+  defp staged_errors(doc, posts, meta, newsletter, comments, scripts) do
     # Each page, its URL, whether it carries the newsletter's form (every page but the privacy note) and whether
     # it is a post's (the only pages with comments).
     pages =
@@ -947,7 +963,7 @@ defmodule Malachi.Site.Blog do
     Enum.flat_map(pages, fn {rel, page_url, form?, post?} ->
       checks = fn html ->
         Comments.script_errors(rel, html, comments, post?) ++
-          inline_script_errors(rel, html, theme) ++ Newsletter.form_errors(rel, html, newsletter, form?)
+          inline_script_errors(rel, html, scripts) ++ Newsletter.form_errors(rel, html, newsletter, form?)
       end
 
       page_errors(doc, rel, page_url, meta, checks)
@@ -971,17 +987,18 @@ defmodule Malachi.Site.Blog do
   @javascript_url ~r/\b(?:href|src|action|formaction|xlink:href)\s*=\s*["']?\s*javascript:/i
 
   # The scripts a blog page runs in place (#385): the theme switch, inline and byte for byte the source's
-  # (`Malachi.Site.Theme`), exactly once, and nothing else inline (an inline SVG's included); structured data
+  # (`Malachi.Site.Theme`), exactly once; on a page that shows a video, the player (`Malachi.Site.Video`) the same
+  # way; and nothing else inline (an inline SVG's included); structured data
   # (`type="application/ld+json"`) is data, not code, and passes. No event handler attribute and no `javascript:`
-  # URL either. A script loaded by `src` is `Malachi.Site.Comments.script_errors/4`'s to judge. `theme` is nil when
-  # the source cannot be read, which errors/4 reports once.
-  defp inline_script_errors(rel, html, theme) do
+  # URL either. A script loaded by `src` is `Malachi.Site.Comments.script_errors/4`'s to judge. Either
+  # script is nil when its source cannot be read, which errors/4 reports once.
+  defp inline_script_errors(rel, html, {theme, player}) do
     elements = Regex.scan(@script_element, html, capture: :all_but_first)
     opened = @script_open |> Regex.scan(html) |> length()
     inline = for [attrs, body] <- elements, not (attrs =~ ~r/\bsrc\s*=/i), not json_ld?(attrs), do: {attrs, body}
 
     others =
-      for {_attrs, body} <- inline, theme != nil, body != theme do
+      for {_attrs, body} <- inline, theme != nil, body != theme, player == nil or body != player do
         "doc/#{rel} runs an inline script other than the theme switch"
       end
 
@@ -996,7 +1013,17 @@ defmodule Malachi.Site.Blog do
     handlers = if html =~ @event_handler, do: ["doc/#{rel} has an event handler attribute (on...=)"], else: []
     urls = if html =~ @javascript_url, do: ["doc/#{rel} has a javascript: URL"], else: []
 
-    others ++ switch ++ unclosed ++ handlers ++ urls
+    others ++ switch ++ player_errors(rel, html, inline, player) ++ unclosed ++ handlers ++ urls
+  end
+
+  defp player_errors(_rel, _html, _inline, nil), do: []
+
+  defp player_errors(rel, html, inline, player) do
+    wanted = if html =~ "<video ", do: 1, else: 0
+
+    if Enum.count(inline, fn {_attrs, body} -> body == player end) == wanted,
+      do: [],
+      else: ["doc/#{rel} carries the video player other than once per page that shows a video"]
   end
 
   defp json_ld?(attrs), do: attrs =~ ~r/\btype\s*=\s*"application\/ld\+json"/i

@@ -5,6 +5,7 @@ defmodule Malachi.Test.SiteFixture do
   """
 
   alias Malachi.Site.Theme
+  alias Malachi.Site.Video
 
   @doc "Writes `content` at `path` under `root`, creating its folders."
   @spec write(Path.t(), Path.t(), iodata()) :: :ok
@@ -22,6 +23,7 @@ defmodule Malachi.Test.SiteFixture do
   def write_page_kit(root) do
     for rel <- Malachi.Site.page_sources(), do: write(root, "site/" <> rel, "/* #{rel} */")
     write_theme(root)
+    write(root, Video.source(), "/* video player */document.documentElement.dataset.player=1;\n")
   end
 
   @doc """

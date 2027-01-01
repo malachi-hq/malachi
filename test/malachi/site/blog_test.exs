@@ -7,6 +7,7 @@ defmodule Malachi.Site.BlogTest do
   alias Malachi.Site.Blog
   alias Malachi.Site.Chart
   alias Malachi.Site.Theme
+  alias Malachi.Site.Video
   alias Malachi.Test.SiteFixture
 
   import SiteFixture, only: [write: 3]
@@ -532,7 +533,8 @@ defmodule Malachi.Site.BlogTest do
       assert page =~
                ~s(<video src="2026-11-16-v1-2-3/tour.mp4" width="1440" height="900" poster="2026-11-16-v1-2-3/tour.png")
 
-      assert page =~ "autoplay loop muted playsinline controls"
+      assert page =~ ~s(loop muted playsinline controls preload="none")
+      refute page =~ "autoplay"
 
       base = "https://example.test/malachi/blog/2026-11-16-v1-2-3"
       feed = read(root, "doc/blog/feed.xml")
@@ -541,6 +543,41 @@ defmodule Malachi.Site.BlogTest do
                "&lt;a href=&quot;#{base}/tour.mp4&quot;&gt;&lt;img src=&quot;#{base}/tour.png&quot; alt=&quot;A &amp;quot;tour&amp;quot;&quot;&gt;&lt;/a&gt;"
 
       refute feed =~ "&lt;video"
+    end
+
+    test "the video player is inlined once on a page that shows a video, and reported anywhere else", %{root: root} do
+      {:ok, player} = Video.script(root)
+      post(root, "2026-11-15-plain.md", fields: [versions: "[1.2.2]"])
+      post(root, "2026-11-16-v1-2-3.md", body: "![x](2026-11-16-v1-2-3/tour.mp4)\n")
+      write(root, "site/blog/2026-11-16-v1-2-3/tour.mp4", "video")
+      write(root, "site/blog/2026-11-16-v1-2-3/tour.png", <<137, "PNG", 0::size(64)>>)
+      stage!(root)
+      assert verify(root) == []
+
+      page = "doc/blog/2026-11-16-v1-2-3.html"
+      html = read(root, page)
+      assert [_] = Regex.scan(~r/#{Regex.escape(Video.element(player))}/, html)
+      refute read(root, "doc/blog/2026-11-15-plain.html") =~ player
+      refute read(root, "doc/blog/index.html") =~ player
+
+      wrong = fn rel -> "#{rel} carries the video player other than once per page that shows a video" end
+      write(root, page, String.replace(html, Video.element(player), ""))
+      assert verify(root) == [wrong.(page)]
+      write(root, page, html <> Video.element(player))
+      assert verify(root) == [wrong.(page)]
+      write(root, page, html)
+
+      index = "doc/blog/index.html"
+      write(root, index, read(root, index) <> Video.element(player))
+      assert verify(root) == [wrong.(index)]
+    end
+
+    test "a post with a video, and no player to read, is refused and reported", %{root: root} do
+      post(root, "2026-11-16-v1-2-3.md", body: "![x](2026-11-16-v1-2-3/tour.mp4)\n")
+      File.rm!(Path.join(root, Video.source()))
+      message = "#{Video.source()} cannot be read, and a post shows a video"
+      assert_raise Mix.Error, ~r/#{Regex.escape(message)}/, fn -> stage!(root) end
+      assert message in verify(root)
     end
 
     test "a video missing, a Git LFS pointer, too large, misnamed or without its poster", %{root: root} do
