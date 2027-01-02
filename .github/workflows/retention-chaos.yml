@@ -1,0 +1,85 @@
+name: Retention chaos certification
+
+# Runs scripts/docker-retention-chaos.sh on a real Linux host: the deletes of a three-node RF=3 cluster with a broker
+# killed inside one, a hold placed under one, a consumer group far behind, a reshard under load, and a wrong clock.
+#
+# On pull requests that change what retention deletes or reads around, or the drill and its harness; weekly, for a
+# regression in the wide files the paths leave out (the metadata, the brokers, the replication, the boot), which would
+# run it on most pull requests; and on demand. Not a required check yet: that waits for ten runs in a row without a
+# failure. Nothing publishes its result.
+on:
+  pull_request:
+    paths:
+      - scripts/docker-retention-chaos.sh
+      - scripts/retention_seam.exs
+      - scripts/chaos_lib.sh
+      - scripts/cluster_lib.sh
+      - scripts/cluster_dist_lib.sh
+      - scripts/upgrade_lib.sh
+      - scripts/generate-dist-certs.sh
+      - scripts/chaos_checker.exs
+      - docker-compose.cluster.yml
+      - docker-compose.retention.yml
+      - benchmark/Dockerfile.loadtest
+      - lib/malachi/retention/**
+      - lib/malachi/cluster/retention.ex
+      - lib/malachi/cluster/retention_coordinator.ex
+      - lib/malachi/cluster/segment_roll.ex
+      - lib/malachi/purge.ex
+      - lib/malachi/purge/**
+      - lib/malachi/cluster/policy.ex
+      - lib/malachi/broker/segment_read.ex
+      - .github/workflows/retention-chaos.yml
+  schedule:
+    - cron: '17 5 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its run; a weekly or dispatched run is never cancelled.
+concurrency:
+  group: retention-chaos-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  retention-chaos:
+    name: Retention chaos certification
+    runs-on: ubuntu-latest
+    # Five phases on one cluster, one after the other, and an image build: estimated at 20 to 30 minutes, to be replaced
+    # by the first measured run. Well past that is stuck rather than slow.
+    timeout-minutes: 50
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The cpuset split and the directories are those of the storage drill (storage-chaos.yml).
+      - name: 💥 Run the retention certification
+        env:
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          CHAOS_COMMAND: scripts/docker-retention-chaos.sh
+          CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          CHAOS_RESULT_FILE="$RUNNER_TEMP/results/chaos-retention.json" scripts/docker-retention-chaos.sh
+
+      # if: always() because a failed run is the one whose record matters most. The attempt is in the name so that a
+      # rerun of the same commit keeps the record of the run before it.
+      - name: 📤 Upload result and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-retention-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/chaos/evidence/
+          if-no-files-found: warn

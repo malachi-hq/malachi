@@ -1,0 +1,70 @@
+name: Retention chaos negative controls
+
+# Proof that the retention drill still notices what it certifies: each job takes one guard out of the broker
+# (test/support/retention_mutations), runs the one phase that certifies it, and passes only when that phase finds the
+# violation and nothing else went wrong.
+#
+# A workflow of its own because a paths filter covers a whole workflow: these run only when the drill or what it is made
+# of changes, and a change to retention alone does not pay for them.
+on:
+  pull_request:
+    paths:
+      - scripts/docker-retention-chaos.sh
+      - scripts/retention_seam.exs
+      - scripts/chaos_lib.sh
+      - scripts/chaos_checker.exs
+      - docker-compose.retention.yml
+      - test/support/retention_mutations/**
+      - .github/workflows/retention-chaos-controls.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: retention-chaos-controls-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  control:
+    name: Control ${{ matrix.mutation }}
+    runs-on: ubuntu-latest
+    # One phase and an image build: estimated at 8 to 12 minutes, to be replaced by the first measured run.
+    timeout-minutes: 30
+    strategy:
+      # Each control stands on its own: one that fails must not hide what the others say.
+      fail-fast: false
+      matrix:
+        mutation: [no_orphan_sweep, unconditional_delete, no_pin, no_zero_length_guard]
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 💥 Run the phase that has to notice
+        env:
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          RETENTION_MUTATION: ${{ matrix.mutation }}
+          CHAOS_COMMAND: scripts/docker-retention-chaos.sh
+          CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          CHAOS_RESULT_FILE="$RUNNER_TEMP/results/control-$RETENTION_MUTATION.json" scripts/docker-retention-chaos.sh
+
+      - name: 📤 Upload result and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-retention-control-${{ matrix.mutation }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/chaos/evidence/
+          if-no-files-found: warn

@@ -1,6 +1,6 @@
 # Running the chaos drills
 
-Seven harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
+Eight harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
 runs, and certify that a set of invariants held. They are the repo's version of NorthGuard's
 certification pipeline: not tests of code paths, but proof that the system as deployed survives the
 things that actually happen to it.
@@ -236,6 +236,56 @@ Every write acknowledged in phases 1, 2 and 4 must be readable through each node
 converged. Its own workflow runs it on pull requests that change what the growth goes through, and on demand
 (`records_window_s` gives the single node more data to copy).
 
+## Retention
+
+```bash
+scripts/docker-retention-chaos.sh
+PHASES="kill young" scripts/docker-retention-chaos.sh
+```
+
+Retention is the one subsystem that deletes acknowledged data on purpose, so "every acknowledged write is readable" is
+the wrong invariant for it. This drill certifies what retention still promises. Segments are 8 KB and the sweep runs
+every second, so segments seal and expire within seconds; each phase has a topic and a storage policy of its own, and an
+observer reads what the control plane lists of every topic once a second from start to end.
+
+- **kill**: the node that runs an expiry is killed with SIGKILL after the control plane deleted the segment and before
+  any replica was. Once the node is back, no node may be left with a directory whose segment the control plane does not
+  list.
+- **young**: an expiry is stopped before it asks the control plane, a legal hold is placed, and the expiry goes on. The
+  delete must be refused. Every record the policy still owed when the hold was placed must be readable, and so must every
+  segment the control plane lists, the refused one on all three nodes.
+- **slow-group**: a consumer group its policy lists reads far behind the policy's age and within the caps of its pin. It
+  must get every acknowledged record.
+- **race**: expiry, purges, a time roll and a reshard that moves the topic, at once. Every segment listed at the end must
+  be readable and no reader may be wedged, on a topic under load and on an idle one whose only segment is rolled with
+  nothing in it before its first record arrives.
+- **skew**: node 2 runs with its clock 30 seconds behind, then ahead (libfaketime, in the drill's image only; the
+  monotonic clock stays right). No segment may leave while an older one of its range stays.
+
+The window between the two deletes of an expiry is microseconds wide, so the drill loads `scripts/retention_seam.exs`
+into the running nodes, which stops one expiry at a chosen point. No build of the broker has that code.
+
+A phase that did not exercise what it certifies fails as well, with a message that accuses no invariant: nothing expired,
+no delete refused, no group behind the policy, no topic moved, no segment sealed by the wrong clock. Every wait is a poll
+up to a deadline made of the configuration (the sweep and orphan intervals, the minimum age of an orphan, the timeout of a
+call), and the run prints the terms before it starts. How long a segment outlived its policy is measured and reported, and
+is not a verdict: a pin, a hold, a dead replica and a change of leader all stretch it legitimately.
+
+`RETENTION_MUTATION` proves the phases are not vacuous. It names a patch of `test/support/retention_mutations`, which takes
+one guard out of the broker; only the phase that certifies that guard runs, and the run passes when that phase finds the
+violation and nothing else went wrong. Its result carries `negative_control`.
+
+| `RETENTION_MUTATION` | What is missing | Phase that must notice |
+|---|---|---|
+| `no_orphan_sweep` | the sweep of directories without a segment | `kill` |
+| `unconditional_delete` | the control plane's refusal keeping the replicas | `young` |
+| `no_pin` | the wait for the groups a policy lists | `slow-group` |
+| `no_zero_length_guard` | reads going past a segment sealed empty | `race` |
+
+The result lists, for each topic, the segments expired and purged and the largest gap between the policy's age and the
+delete, and for the run the orphan directories found and removed, what each node counted (the records skipped for
+consumers among it), and the clocks measured on each node.
+
 ## Rolling upgrade and rollback
 
 ```bash
@@ -362,7 +412,11 @@ nothing: its JSON and any evidence are uploaded as the `chaos-storage` artifact.
 and reshard drills run in CI too (the Config deploy certification and Reshard restart certification
 workflows: on demand, and on pull requests that change `mix.lock`, the drill or the harness). Neither
 is a required check or publishes anything:
-their JSON and any evidence are uploaded as the `chaos-config` and `chaos-reshard` artifacts.
+their JSON and any evidence are uploaded as the `chaos-config` and `chaos-reshard` artifacts. The retention drill runs
+in CI on pull requests that touch retention, the orphan sweep, purges, the time roll, the read path around a missing
+segment or the drill, weekly, and on demand (the Retention chaos certification workflow, artifact `chaos-retention`). Its
+four negative controls run only when the drill itself changes (the Retention chaos negative controls workflow). Neither is
+a required check or publishes anything.
 
 ## Reading a failure
 

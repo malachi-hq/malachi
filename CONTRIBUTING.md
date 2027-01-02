@@ -178,12 +178,13 @@ the noise of the runners:
 | The suite | one job of 21 min 47 s to 23 min 33 s (in the first run, 1275 s of tests: 72 s async, 1203 s sync) | 8 partitions, the slowest 268 s to 291 s, then Coverage 66 s to 82 s |
 | Code Quality | 20 min 42 s to 24 min 5 s, running the suite and Dialyzer a second time | 48 s to 67 s |
 
-Changes to durability, replication, storage or failover also run the chaos drills, which inject real
+Changes to durability, replication, storage, retention or failover also run the chaos drills, which inject real
 faults into a 3-node cluster and certify that every acknowledged write survives:
 
 ```bash
 ./scripts/docker-chaos-test.sh      # node faults: kill, partition, stall, rolling restart
 ./scripts/docker-storage-chaos.sh   # storage faults: corruption, truncation, a full volume
+./scripts/docker-retention-chaos.sh # deletes: a kill mid-expiry, a hold, a slow group, a reshard, a wrong clock
 ```
 
 ### Three conventions that are not obvious

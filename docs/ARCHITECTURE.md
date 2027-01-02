@@ -753,6 +753,12 @@ downgrade in guarantees, and it is accepted explicitly. The substitutes, and the
   disk that failed. The drill's filled-volume event certifies that the node survives it. One deliberate limit remains, tracked as a roadmap item: **damage found by reading a
   primary copy** (corruption rather than a failed operation) does not take the copy out of service, so
   it still needs seal-on-failure of its own, and the corruption events always damage followers.
+- **Retention certification**: delivered as `scripts/docker-retention-chaos.sh`. The deletes of a three-node cluster run
+  with a broker killed between the two deletes of an expiry, a hold placed under one already decided, a consumer group
+  behind the policy, a reshard, purges and a time roll at once, and one node's clock wrong. It certifies what retention
+  still promises: what the policy owes and what the control plane lists is readable, no directory outlives its segment, no
+  listed group is skipped, and no segment leaves before an older one of its range. Mutations of the broker prove that each
+  phase notices its guard missing.
 - **Config-deployment certification** (the "deployments... and even config deployments" scenarios):
   delivered as `scripts/docker-config-chaos.sh`. A harmless config change is rolled node by node
   under traffic (availability must hold between steps and the new value must take effect), and a
