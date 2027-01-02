@@ -61,7 +61,7 @@ defmodule RetentionChaosTest do
       assert details["phases"] == ~w(kill young slow-group race skew)
       assert details["negative_control"] == nil
       assert details["violations"] == []
-      assert details["orphan_directories"] == %{"found" => 3, "removed" => 3}
+      assert details["orphan_directories"] == %{"found" => 5, "removed" => 5}
       assert details["largest_gap_past_policy_ms"] == 21_500
       assert details["segments_expired"] == 12 * 6
 
@@ -161,6 +161,11 @@ defmodule RetentionChaosTest do
         assert Enum.any?(violations, &String.starts_with?(&1, @message))
       end
     end
+  end
+
+  test "the orphans left behind are not counted as removed", ctx do
+    assert {_output, 1} = run_drill(ctx, [{"PHASES", "kill"}, {"STUB_ORPHANS", "left"}])
+    assert result(ctx)["details"]["orphan_directories"] == %{"found" => 5, "removed" => 4}
   end
 
   describe "the known failure of the skew phase" do
@@ -385,10 +390,10 @@ defmodule RetentionChaosTest do
           seam-release*) echo "RELEASED node=malachi@malachi2 segment=x reply=${STUB_REPLY:-{:error, :legal_hold\}}" ;;
           orphans*)
             case "${words[3]}:${STUB_ORPHANS:-}" in
-              none:left) echo "ORPHAN node=malachi@malachi1 d"; echo "ORPHANS FAILED want=none found=1 left=1 after_ms=1"; exit 1 ;;
+              none:left) echo "ORPHAN node=malachi@malachi1 d"; echo "ORPHANS FAILED want=none found=5 left=1 after_ms=1"; exit 1 ;;
               none:unread) echo "ORPHANS UNREAD want=none found=0 left=0 after_ms=1"; exit 1 ;;
               some:never) echo "ORPHANS FAILED want=some found=0 left=0 after_ms=1"; exit 1 ;;
-              *) echo "ORPHANS OK want=${words[3]} found=2 left=0 after_ms=1" ;;
+              *) echo "ORPHANS OK want=${words[3]} found=5 left=0 after_ms=1" ;;
             esac ;;
           verify-retention*)
             [ "${words[3]}" = ret_idle ] && said="${STUB_IDLE:-OK}" || said="${STUB_VERIFY:-OK}"

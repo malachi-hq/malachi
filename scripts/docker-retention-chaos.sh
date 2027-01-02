@@ -323,15 +323,21 @@ phase_kill() {
   survivors=$(tr ',' '\n' <<<"$NODES" | grep -vx "$victim" | paste -s -d, -)
   ask orphans "orphans $survivors $topic some $SLACK_MS" ||
     fail "kill: the survivors hold no orphan after the kill, so the sweep has nothing to prove"
-  ORPHANS_FOUND=$((ORPHANS_FOUND + $(tr ',' '\n' <<<"$held_by" | grep -c .)))
 
   docker start "$container" >/dev/null || fail "kill: $container could not be started"
   wait_healthy || { fail "kill: the cluster did not reconverge after the kill"; return 1; }
   close_producer $topic
 
   say "invariant 2: no directory is left without a segment"
-  if ask orphans "orphans $NODES $topic none $ORPHAN_BUDGET_MS"; then
-    ORPHANS_REMOVED=$((ORPHANS_REMOVED + $(tr ',' '\n' <<<"$held_by" | grep -c .)))
+  # The counts are the sweep's own: the killed node also comes back with directories of segments that expired meanwhile.
+  ask orphans "orphans $NODES $topic none $ORPHAN_BUDGET_MS" >"$WORK/orphans.txt"
+  orphans_status=$?
+  cat "$WORK/orphans.txt"
+  counts=$(grep '^ORPHANS' "$WORK/orphans.txt")
+  found=$(field "$counts" found) left=$(field "$counts" left)
+  ORPHANS_FOUND=${found:-0} ORPHANS_REMOVED=$((${found:-0} - ${left:-0}))
+  if [ "$orphans_status" = 0 ]; then
+    echo "$ORPHANS_REMOVED orphan directories found and removed"
   elif grep -q '^ORPHANS FAILED' "$WORK/checker-orphans.log"; then
     violated kill "directories of deleted segments are still on disk after ${ORPHAN_BUDGET_MS}ms"
   else
