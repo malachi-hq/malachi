@@ -96,6 +96,16 @@ x-malachi-node: &malachi-node
     # them tiny, because otherwise no `.idx` exists in a test window and its integrity is untestable.
     MALACHI_LOG_ROLL_MAX_BYTES: "${MALACHI_LOG_ROLL_MAX_BYTES:-}"
     MALACHI_LOG_ROLL_MAX_AGE_MS: "${MALACHI_LOG_ROLL_MAX_AGE_MS:-}"
+    # Retention. Unset keeps the production defaults: no age and no byte bound, so nothing expires unless a topic's own
+    # policy says so, a sweep a minute, and the orphan sweep every five. The retention drill sets the cadence, since the
+    # defaults are longer than its phases; the bounds come from the policies it defines.
+    MALACHI_RETENTION_MAX_AGE_MS: "${MALACHI_RETENTION_MAX_AGE_MS:-}"
+    MALACHI_RETENTION_MAX_BYTES: "${MALACHI_RETENTION_MAX_BYTES:-}"
+    MALACHI_RETENTION_INTERVAL_MS: "${MALACHI_RETENTION_INTERVAL_MS:-}"
+    MALACHI_RETENTION_ORPHAN_SWEEP: "${MALACHI_RETENTION_ORPHAN_SWEEP:-}"
+    MALACHI_RETENTION_ORPHAN_SWEEP_INTERVAL_MS: "${MALACHI_RETENTION_ORPHAN_SWEEP_INTERVAL_MS:-}"
+    MALACHI_RETENTION_ORPHAN_MIN_AGE_MS: "${MALACHI_RETENTION_ORPHAN_MIN_AGE_MS:-}"
+    MALACHI_RETENTION_ORPHAN_SIGHTINGS: "${MALACHI_RETENTION_ORPHAN_SIGHTINGS:-}"
     # How new segments frame their records, for the images of a release that reads it: a build of this tree takes the
     # format from the batch_format cluster flag, ignores `record` here and refuses to start on `batch`.
     MALACHI_SEGMENT_FORMAT: "${MALACHI_SEGMENT_FORMAT:-record}"

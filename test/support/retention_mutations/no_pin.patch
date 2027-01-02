@@ -1,0 +1,15 @@
+Retention no longer waits for the consumer groups a policy lists. The slow-group phase has to notice.
+diff --git a/lib/malachi/cluster/retention.ex b/lib/malachi/cluster/retention.ex
+--- a/lib/malachi/cluster/retention.ex
++++ b/lib/malachi/cluster/retention.ex
+@@ -277,8 +277,8 @@
+ 
+   # A sweep can expire every segment of the cluster at once, so one where no group keeps any does not ask
+   # about each of them.
+-  defp unpinned(ids, kept),
+-    do: if(MapSet.size(kept) == 0, do: ids, else: Enum.reject(ids, &MapSet.member?(kept, &1)))
++  # chaos mutation: no_pin
++  defp unpinned(ids, _kept), do: ids
+ 
+   @typedoc """
+   What a sweep does with a sealed segment its rules picked: expires it, or keeps it for a listed consumer group

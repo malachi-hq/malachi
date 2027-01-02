@@ -413,6 +413,33 @@ ring_vnode_count() {
   ring_show | sed -n 's/.*, \([0-9][0-9]*\) vnodes .*/\1/p' | head -1
 }
 
+# Where a node of a drill that runs on a real volume (MALACHI_DATA_ROOT=/data) keeps its segments.
+DATA_DIR=/data/malachi_log
+
+# The checker's copies mode (ChaosChecker.Copies) over the data volumes of the given containers, mounted
+# read-only. --no-deps because a copy on a STOPPED node is a copy too, and `compose run` would otherwise start
+# the node first. Args: attempts interval_ms [segment=<dir>] container... Exit status is the checker's: 0
+# when every segment's copies hold the same records.
+copies() {
+  attempts=$1 interval_ms=$2
+  shift 2
+  filter=""
+  case "${1:-}" in segment=*) filter="$1 " && shift ;; esac
+
+  roots=""
+  CHECKER_RUN_ARGS=(--no-deps)
+  for c in "$@"; do
+    node="malachi${c##*-}"
+    CHECKER_RUN_ARGS+=(-v "$(data_volume_of "$c"):/copies/$node:ro")
+    roots="$roots $node=/copies/$node/${DATA_DIR#/data/}"
+  done
+
+  checker_run "copies $CHAOS_HOSTS $CHAOS_TOPIC $attempts $interval_ms $filter${roots# }"
+  copies_status=$?
+  CHECKER_RUN_ARGS=()
+  return "$copies_status"
+}
+
 # One md5 line per file of the node's data on volume $1, sorted by path, read through image $2 with the volume
 # mounted read-only: the log directory and the control plane's (`ra`) beside it, since a build that refuses the
 # data has to leave both as they were. Fails when there is no log directory, which is no node's volume; a node
@@ -523,10 +550,14 @@ check_convergence() {
 # VM a short-named cluster accepts a connection from, over the cluster's distribution (the certificates mounted,
 # TLS on unless DIST_TLS=0). --no-deps: the cluster is already up, and a dependency check must not restart a node
 # the drill stopped on purpose.
-control_plane_run() {
-  $COMPOSE run --rm --no-deps -v "$PWD/scripts:/chaos_scripts" -v "$MALACHI_DIST_DIR:/dist:ro" \
+control_plane_run() { dist_checker_run chaoschk "" "control-plane $*"; }
+
+# Runs the checker with the arguments $3 from a VM named $1 on the cluster's distribution, with $2 as extra flags of
+# `elixir`. The scratch directory is mounted as `checker_run` does. Two VMs up at once need different names.
+dist_checker_run() {
+  $COMPOSE run --rm --no-deps -v "$WORK:/chaos" -v "$PWD/scripts:/chaos_scripts" -v "$MALACHI_DIST_DIR:/dist:ro" \
     -e MALACHI_COOKIE -e ELIXIR_ERL_OPTIONS="$MALACHI_DIST_ERL_OPTIONS" --entrypoint sh loadtest \
-    -c "cd /app && elixir --sname chaoschk --cookie \"\$MALACHI_COOKIE\" -S mix run --no-start /chaos_scripts/chaos_checker.exs control-plane $*"
+    -c "cd /app && elixir --sname $1 ${2:+$2 }--cookie \"\$MALACHI_COOKIE\" -S mix run --no-start /chaos_scripts/chaos_checker.exs $3"
 }
 
 # Invariant: every Raft group holds the same state on every member, compared at equal applied indexes

@@ -158,6 +158,12 @@ defmodule ChaosCheckerRetentionTest do
       assert history([{300, [active, new]}, {1_300, [active]}]).holes == []
     end
 
+    test "a seal stamped far from when it was seen is one of a wrong clock" do
+      behind = segment(0, 0, 5, sealed_at: 70_000)
+      right = segment(1, 5, 5, sealed_at: 99_500)
+      assert %{off_clock: 1} = history([{100_000, [behind, right]}, {130_000, [behind, right]}])
+    end
+
     test "what a purge removed is neither expired nor a hole" do
       old = segment(0, 0, 5)
       new = segment(1, 5, 5)

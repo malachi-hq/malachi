@@ -1090,6 +1090,8 @@ defmodule ChaosChecker.Retention do
   @seam ChaosRetentionSeam
   @rpc_ms 20_000
   @poll_ms 1_000
+  # Above the few readings an election can delay, and below the skew the drill gives a node.
+  @off_clock_ms 10_000
   @arm_poll_ms 200
   # One reading of the topic, and how many of them a value or a segment gets to show up in.
   @scan_ms 60_000
@@ -1254,6 +1256,8 @@ defmodule ChaosChecker.Retention do
     * `max_lag_ms`, the longest a segment stayed listed past its age before it went, and `kept_overdue`, how many
       stayed past it by more than `overdue_ms`, gone or still listed at the last reading;
     * `moves`, how many times another vnode came to hold the topic; `empty_sealed`, the segments sealed with no record;
+    * `off_clock`, the segments whose seal is stamped more than #{@off_clock_ms}ms from when it was first seen, which is
+      a node with a wrong clock having sealed them;
     * `holes`: each segment that age removed while an older one of its range, already seen sealed and holding
       records, stayed listed, with how long that lasted and whether the two seal times are `inverted`, which is what
       clocks that disagree produce.
@@ -1261,7 +1265,17 @@ defmodule ChaosChecker.Retention do
   @spec history([map()], String.t(), non_neg_integer(), non_neg_integer()) :: map()
   def history(events, topic, max_age_ms, overdue_ms) do
     last = events |> Enum.map(& &1["at"]) |> Enum.max(fn -> 0 end)
-    blank = %{listed: %{}, open: [], holes: [], lags: [], purged: 0, vnodes: [], empty: MapSet.new()}
+
+    blank = %{
+      listed: %{},
+      open: [],
+      holes: [],
+      lags: [],
+      purged: 0,
+      vnodes: [],
+      empty: MapSet.new(),
+      off_clock: MapSet.new()
+    }
 
     ended =
       events
@@ -1279,6 +1293,7 @@ defmodule ChaosChecker.Retention do
       kept_overdue: Enum.count(lags ++ still, &(&1 > overdue_ms)),
       moves: max(0, length(ended.vnodes) - 1),
       empty_sealed: MapSet.size(ended.empty),
+      off_clock: MapSet.size(ended.off_clock),
       holes: Enum.sort_by(ended.holes ++ Enum.map(ended.open, &closed(&1, last)), &{&1.range, &1.older, &1.gone})
     }
   end
@@ -1302,11 +1317,16 @@ defmodule ChaosChecker.Retention do
         lags: state.lags ++ Enum.map(aged, &{&1, at}),
         purged: state.purged + Enum.count(gone, & &1["purged"]),
         vnodes: state.vnodes ++ for(%{"event" => "vnode", "vnode" => vnode} <- events, do: vnode),
-        empty: for({id, %{"state" => "sealed", "length" => 0}} <- listed, into: state.empty, do: id)
+        empty: for({id, %{"state" => "sealed", "length" => 0}} <- listed, into: state.empty, do: id),
+        off_clock: for(%{"event" => "listed"} = e <- events, off_clock?(e, at), into: state.off_clock, do: id(e))
     }
   end
 
   defp id(event), do: {event["range"], event["seq"]}
+
+  # Seen sealed for the first time within a reading or two of the seal, unless the clock that stamped it is wrong.
+  defp off_clock?(%{"state" => "sealed", "sealed_at" => sealed_at}, at), do: abs(at - sealed_at) > @off_clock_ms
+  defp off_clock?(_not_sealed, _at), do: false
 
   defp older_than(listed, gone) do
     for {_id, %{"state" => "sealed", "length" => length} = segment} <- listed,
@@ -1344,7 +1364,7 @@ defmodule ChaosChecker.Retention do
 
     summary =
       "HISTORY topic=#{topic} expired=#{history.expired} purged=#{history.purged} max_lag_ms=#{history.max_lag_ms} " <>
-        "kept_overdue=#{history.kept_overdue} moves=#{history.moves} empty_sealed=#{history.empty_sealed} " <>
+        "kept_overdue=#{history.kept_overdue} moves=#{history.moves} empty_sealed=#{history.empty_sealed} off_clock=#{history.off_clock} " <>
         "holes=#{length(history.holes)}"
 
     holes =

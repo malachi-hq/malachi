@@ -6,7 +6,9 @@ FROM elixir:1.19-otp-28-alpine@sha256:ae6fe457b11a76dfe8cb182d4414002352ba7371b1
 
 WORKDIR /app
 # build-base/git so NIF deps (argon2_elixir, etc.) compile, same as the release builder.
-RUN apk add --no-cache git build-base
+# EXTRA_PACKAGES is for a drill that needs more in its image (the retention drill's libfaketime); empty for everyone else.
+ARG EXTRA_PACKAGES=""
+RUN apk add --no-cache git build-base $EXTRA_PACKAGES
 RUN mix local.hex --force && mix local.rebar --force
 
 ENV MIX_ENV=dev

@@ -1,0 +1,15 @@
+The replicas are deleted whatever the control plane answered, a refusal included. The young phase has to notice.
+diff --git a/lib/malachi/retention/expirer.ex b/lib/malachi/retention/expirer.ex
+--- a/lib/malachi/retention/expirer.ex
++++ b/lib/malachi/retention/expirer.ex
+@@ -68,7 +68,9 @@
+ 
+     reply = drop(delete_command, segment)
+ 
+-    if Retention.delete_replicas?(reply), do: delete_replicas(segment, delete_replica)
++    # chaos mutation: unconditional_delete
++    _ = Retention.delete_replicas?(reply)
++    delete_replicas(segment, delete_replica)
+ 
+     reply
+   end

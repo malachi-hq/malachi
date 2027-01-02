@@ -98,8 +98,6 @@ source "$(dirname "$0")/chaos_lib.sh"
 # Phase 2 adds its own compose file; phase 3 goes back to the cluster without it.
 BASE_COMPOSE="$COMPOSE"
 
-DATA_DIR=/data/malachi_log
-
 topology() { checker_run "topology $CHAOS_HOSTS $CHAOS_TOPIC" 2>/dev/null | grep '^SEGMENT'; }
 
 # SEGMENT range=N seq=M state=S start=O primary=malachi@malachiX replicas=a,b,c -> field value
@@ -214,30 +212,6 @@ wait_index_rebuilt() {
     sleep 5
   done
   fail "$1"
-}
-
-# The checker's copies mode (ChaosChecker.Copies) over the data volumes of the given containers, mounted
-# read-only. --no-deps because a copy on a STOPPED node is a copy too, and `compose run` would otherwise start
-# the node first. Args: attempts interval_ms [segment=<dir>] container... Exit status is the checker's: 0
-# when every segment's copies hold the same records.
-copies() {
-  attempts=$1 interval_ms=$2
-  shift 2
-  filter=""
-  case "${1:-}" in segment=*) filter="$1 " && shift ;; esac
-
-  roots=""
-  CHECKER_RUN_ARGS=(--no-deps)
-  for c in "$@"; do
-    node="malachi${c##*-}"
-    CHECKER_RUN_ARGS+=(-v "$(data_volume_of "$c"):/copies/$node:ro")
-    roots="$roots $node=/copies/$node/${DATA_DIR#/data/}"
-  done
-
-  checker_run "copies $CHAOS_HOSTS $CHAOS_TOPIC $attempts $interval_ms $filter${roots# }"
-  copies_status=$?
-  CHECKER_RUN_ARGS=()
-  return "$copies_status"
 }
 
 # The checker with container $1's data volume mounted read-only at /copies, run with the arguments $2. --no-deps
