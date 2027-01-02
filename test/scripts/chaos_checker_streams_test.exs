@@ -66,6 +66,18 @@ defmodule ChaosCheckerStreamsTest do
     assert MapSet.subset?(MapSet.new(acked), read)
   end
 
+  test "a stamped window hands each value with when it was sent, never after its acknowledgement", ctx do
+    parent = self()
+    started = System.os_time(:millisecond)
+    acked = &send(parent, {:acked, {&1, System.os_time(:millisecond)}})
+    opts = [stamped: true, report: fn _line -> :ok end]
+    produced = ChaosChecker.produce_window(ctx.router, ctx.topic, now() + 500, acked, opts)
+
+    stamps = acked()
+    assert length(stamps) == produced
+    assert Enum.all?(stamps, fn {{"c-" <> _, sent_ms}, acked_ms} -> sent_ms in started..acked_ms end)
+  end
+
   test "a split during the window moves the producer, and every acknowledged value is read back across the children",
        ctx do
     parent = self()
