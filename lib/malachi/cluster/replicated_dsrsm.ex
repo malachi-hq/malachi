@@ -389,7 +389,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     metadata_by_vnode = Map.new(read, fn {vnode_id, result} -> {vnode_id, metadata_or_empty(result)} end)
     unreachable = for {vnode_id, :unreachable} <- read, do: vnode_id
 
-    {:ok, DSRSM.seed(state.ring, metadata_by_vnode), unreachable}
+    # Apart from the cached state, which must not hold them (`Metadata.as_cache/1`): what tells a topic a split took
+    # from one that was deleted, for `DSRSM.retain_ceded/2`.
+    ceded = for {vnode_id, {:ok, %{ceded_arcs: [_ | _] = arcs}}} <- read, into: %{}, do: {vnode_id, arcs}
+
+    {:ok, %{DSRSM.seed(state.ring, metadata_by_vnode) | ceded: ceded}, unreachable}
   end
 
   @doc """

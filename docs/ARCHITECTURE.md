@@ -199,6 +199,12 @@ answers `{:error, :migrating}` to a command on a topic of the arc that it does n
 gossiped ring lags behind the split therefore cannot create a topic there, open a group or commit a
 position: the client retries until the broker has the new ring. A split that is undone gives the arc back.
 
+The recorded arcs also tell that broker what its own reads mean. The vnode it asks no longer holds the moved topics,
+which looks the same as their having been deleted, so a request for the routes of one is answered `:migrating`
+(`Malachi.Routing.read_topic_metadata/1`), and the broker's metadata cache keeps what it had of them until the new
+ring arrives (`Malachi.Cluster.DSRSM.retain_ceded/2`), when they move to their new vnode in the cache as well. Without
+that, appends to a healthy topic are refused for as long as the broker's ring is behind.
+
 Two things it does not cover. A vnode knows only the arcs it ceded, not the one it owns, so a command sent to
 a vnode that never owned the topic is still applied. And a vnode ceded nothing in a split made before
 machine version 13, or while an upgrade to it was not finalized (the split logs a warning then).

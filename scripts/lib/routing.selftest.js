@@ -22,7 +22,7 @@ const { EventEmitter } = require('events');
 const wire = require('./wire');
 const { MalachiClient } = require('./client');
 const { Router } = require('./router');
-const { Links, isRedirect, redirectRetryAt } = require('./links');
+const { Links, isRedirect, monoMs, redirectRetryAt } = require('./links');
 
 const broker = (id, host, port, status = 'alive') => ({ id, host, port, status });
 const range = (n, start, end, primary) => ({
@@ -281,6 +281,32 @@ async function selfTest() {
     assert.deepStrictEqual(await read, { error: 'metadata_unavailable' });
     assert.strictEqual(links.control, null);
     assert.strictEqual(made.closed, 1, 'the connection that came after the close was closed');
+  });
+
+  await check('awaitRoutes waits out a topic a split is moving, and answers any other refusal at once', async () => {
+    const answering = (...answers) => {
+      const links = new Links(routerWith([], []));
+      links.reads = 0;
+      links.refresh = async () => answers[Math.min(links.reads++, answers.length - 1)];
+      return links;
+    };
+    const moving = answering({ error: 'migrating' }, { error: 'migrating' }, { ok: true });
+    assert.deepStrictEqual(await moving.awaitRoutes('gone', monoMs()), { ok: true });
+    assert.strictEqual(moving.reads, 3);
+
+    const gone = answering({ error: 'no_such_topic' });
+    assert.deepStrictEqual(await gone.awaitRoutes('gone', monoMs()), { error: 'no_such_topic' });
+    assert.strictEqual(gone.reads, 1);
+
+    const closed = answering({ error: 'migrating' });
+    closed.closed = true;
+    assert.deepStrictEqual(await closed.awaitRoutes('gone', monoMs()), { error: 'migrating' });
+
+    const stuck = answering({ error: 'migrating' });
+    const started = Date.now();
+    assert.deepStrictEqual(await stuck.awaitRoutes('gone', monoMs()), { error: 'migrating' });
+    const waited = Date.now() - started;
+    assert.ok(waited >= 4900 && waited < 9000, `gave up after ${waited} ms`);
   });
 
   await check('a topic whose routes failed is asked again once its backoff ends, not before', async () => {

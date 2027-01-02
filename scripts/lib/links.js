@@ -19,6 +19,8 @@ const RETRY_MS = 200;
 // Redirects in a row after which a range backs off before opening again, and the most it waits.
 const REDIRECTS_BEFORE_BACKOFF = 5;
 const MAX_BACKOFF_MS = 1000;
+// How long `awaitRoutes` waits for a node to learn the ring a split left behind.
+const MIGRATING_WAIT_MS = 5000;
 
 const REDIRECTS = new Set(['moved', 'stale_routes', 'not_owner', 'migrating']);
 
@@ -119,7 +121,7 @@ class Links {
   // reader does before it starts, so its reading pays no connect later. `{ ok: true }`, or `{ error }` with
   // the refusal the routes got, 'connect_failed' or 'unadvertised'.
   async connectRanges(topic) {
-    const routed = await this.ensureRoutes(topic, monoMs());
+    const routed = await this.awaitRoutes(topic, monoMs());
     if (routed.error) return routed;
     for (const { range } of this.router.routes(topic).ranges) {
       const { address, error } = this.router.addressOf(topic, range);
@@ -161,6 +163,20 @@ class Links {
     if (read.error) this.unroutable.set(topic, { until: backoffUntil(now), reason: read.error });
     else this.unroutable.delete(topic);
     return read;
+  }
+
+  // `ensureRoutes` that waits out a topic a vnode split is moving, for a caller that has records, or a start,
+  // which a refusal would fail. A node without the new ring yet refuses the routes as `migrating`: they are
+  // asked again each time their backoff ends, for MIGRATING_WAIT_MS at most; any other refusal is answered at once.
+  async awaitRoutes(topic, now) {
+    const giveUpAt = now + MIGRATING_WAIT_MS;
+    for (;;) {
+      const routed = await this.ensureRoutes(topic, now);
+      if (!isRedirect(routed.error) || now >= giveUpAt || this.closed) return routed;
+      const { until } = this.unroutable.get(topic);
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Math.max(now, monoMs()))));
+      now = Math.max(now, until);
+    }
   }
 
   // Reads the cluster state and `topic`'s routes again, over a connection this already has to a broker: any

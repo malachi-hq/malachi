@@ -7,7 +7,10 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.VnodeMember
+  alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.Metadata
+  alias Malachi.Routing
+  alias Malachi.Test.RouterTopology
   alias Malachi.Test.SilentRaMember
 
   setup_all do
@@ -166,6 +169,51 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
 
     assert {:ok, cache, []} = ReplicatedDSRSM.snapshot(state)
     assert DSRSM.get_topic(cache, "events").name == "events"
+  end
+
+  test "a node with the ring from before a split is told a moved topic is migrating, never that it does not exist" do
+    RouterTopology.clear()
+    {before, a, b} = start_cluster()
+    names = for index <- 0..15, do: "topic-#{index}"
+    for name <- names, do: {:ok, _root} = ReplicatedDSRSM.command(before, name, {:create_topic, name, 4})
+    {:ok, previous, []} = ReplicatedDSRSM.snapshot(before)
+    assert previous.ceded == %{}
+
+    new_vnode = :"rd_new_#{System.unique_integer([:positive])}"
+    {:ok, grown} = ReplicatedDSRSM.split_vnode(before, new_vnode, 8)
+    on_exit(fn -> RaCluster.delete({new_vnode, node()}) end)
+    moved = Enum.filter(names, &(ReplicatedDSRSM.vnode_for(grown, &1) == {:ok, new_vnode}))
+    assert moved != []
+
+    :ok = CoordinatorRouter.put_topology(before.ring, %{a => [node()], b => [node()]})
+
+    for name <- names do
+      if name in moved do
+        assert Routing.read_topic_routes(name) == {:error, :migrating}
+        assert Routing.read_topic_metadata(name) == {:error, :migrating}
+        assert Routing.read_group_known("g", name) == {:error, :migrating}
+      else
+        assert {:ok, %{topic: ^name}} = Routing.read_topic_routes(name)
+        assert Routing.read_group_known("g", name) == {:ok, false}
+      end
+    end
+
+    # A name no vnode ever held is still missing where its part of the ring was not given away.
+    missing =
+      Enum.find(Stream.map(0..1_000, &"missing-#{&1}"), &(ReplicatedDSRSM.vnode_for(grown, &1) != {:ok, new_vnode}))
+
+    assert Routing.read_topic_routes(missing) == {:error, :no_such_topic}
+
+    # The same node's cache: the vnodes answer without the moved topics, and it keeps what it had of them.
+    {:ok, fresh, []} = ReplicatedDSRSM.snapshot(before)
+    for name <- moved, do: assert(DSRSM.get_topic(fresh, name) == nil)
+    kept = DSRSM.retain_ceded(fresh, previous)
+    for name <- names, do: assert(DSRSM.get_topic(kept, name) == DSRSM.get_topic(previous, name))
+
+    # With the new ring the topics are found again, and the group is a question the new vnode answers.
+    :ok = CoordinatorRouter.put_topology(grown.ring, %{a => [node()], b => [node()], new_vnode => [node()]})
+    for name <- names, do: assert({:ok, %{topic: ^name}} = Routing.read_topic_routes(name))
+    for name <- moved, do: assert(Routing.read_group_known("g", name) == {:ok, false})
   end
 
   test "a split whose destination refuses the insert keeps every topic on its source" do

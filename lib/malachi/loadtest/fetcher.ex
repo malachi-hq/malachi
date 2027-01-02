@@ -198,6 +198,10 @@ defmodule Malachi.Loadtest.Fetcher do
 
   defp fetch_known(f, topic, now) do
     case ensure_routes(f, topic, now) do
+      # a split is moving the topic, and the node asked does not have the new ring yet
+      {:error, reason, f} when is_redirect(reason) ->
+        {f, {:held, Links.backoff_left(f, topic, now)}}
+
       {:error, reason, f} ->
         {f, {:error, reason}}
 

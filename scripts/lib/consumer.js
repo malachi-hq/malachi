@@ -98,7 +98,7 @@ class Consumer {
     try {
       await this.start(topic);
       for (;;) {
-        const routed = await this._run(() => this.links.ensureRoutes(topic, monoMs()));
+        const routed = await this._run(() => this.links.awaitRoutes(topic, monoMs()));
         if (routed.error) return routed;
         await this._run(() => this._flush(monoMs()));
         if (this._allOpen(topic)) return { ok: true };

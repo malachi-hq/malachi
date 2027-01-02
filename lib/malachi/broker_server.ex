@@ -41,7 +41,6 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Cluster.BoundedFanout
   alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.DSRSM
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
@@ -2986,20 +2985,16 @@ defmodule Malachi.BrokerServer do
   @doc """
   Rebuilds a sharded broker's metadata routing for a new ring `topology` (a vnode split adopted via
   gossip): the local read cache takes the new ring: existing vnodes keep their cached `Metadata`, a
-  newly-added vnode starts **empty** until the next refresh from `ra`, and the write path is re-routed
+  newly-added vnode starts with the cached topics the ring now routes to it (`Malachi.Cluster.DSRSM.adopt_ring/2`)
+  until the next refresh from `ra`, and the write path is re-routed
   over the topology's seeds, resolved on each call (`Malachi.Cluster.VnodeLocation.resolve/3`). Pure: the
   metadata catch-up for a new/changed vnode is the separate refresh side effect. Returns the new broker.
   """
   @spec adopt_topology(Broker.t(), RingTopology.t()) :: Broker.t()
   def adopt_topology(%Broker{} = broker, %RingTopology{ring: ring} = topology) do
-    metadata_by_vnode =
-      Map.new(HashRing.vnode_ids(ring), fn vnode_id ->
-        {vnode_id, Map.get(broker.dsrsm.vnodes, vnode_id, Metadata.new())}
-      end)
-
     %{
       broker
-      | dsrsm: DSRSM.seed(ring, metadata_by_vnode),
+      | dsrsm: DSRSM.adopt_ring(broker.dsrsm, ring),
         command_fun: sharded_command_fun(replicated_of(topology))
     }
   end

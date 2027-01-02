@@ -946,7 +946,7 @@ defmodule Malachi.BrokerServerTest do
   end
 
   describe "adopt_topology/2 (pure metadata-routing adoption)" do
-    test "grows the routing to the new ring, keeps existing vnode metadata, starts a new vnode empty" do
+    test "grows the routing to the new ring, keeps existing vnode metadata, moves the topics it reroutes" do
       # a sharded broker cache with one vnode v0 holding a topic
       {:ok, ring0} = HashRing.add_vnode(HashRing.new(), :v0, 0)
       {meta0, {:ok, _root}} = Metadata.apply(Metadata.new(), {:create_topic, "orders", 4})
@@ -963,9 +963,9 @@ defmodule Malachi.BrokerServerTest do
       # the cache adopted the new ring, with both vnodes
       assert adopted.dsrsm.ring == ring1
       assert adopted.dsrsm |> DSRSM.vnode_ids() |> Enum.sort() == [:v0, :v1]
-      # v0 keeps its cached metadata; v1 starts empty until the next refresh from ra
-      assert Metadata.get_topic(adopted.dsrsm.vnodes[:v0], "orders").name == "orders"
-      assert adopted.dsrsm.vnodes[:v1] == Metadata.new()
+      # the topic is known wherever the ring routes it now, without waiting for the next refresh from ra
+      assert DSRSM.get_topic(adopted.dsrsm, "orders").name == "orders"
+      assert [_one] = for({_vnode, metadata} <- adopted.dsrsm.vnodes, is_map_key(metadata.topics, "orders"), do: 1)
       # the write router was rebuilt (over the new server map)
       assert is_function(adopted.command_fun, 3)
     end

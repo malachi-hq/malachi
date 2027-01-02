@@ -42,12 +42,14 @@ defmodule Malachi.Routing do
   # only apply a standard library function (`Malachi.Cluster.RaCluster.project/3`). The copy grows with
   # every topic the vnode holds; it is read once per stream open (twice when the open places a segment),
   # per consume open and per `fetch_range`, never per append, and what it costs has not been measured.
-  @route_keys [:topics, :ranges, :segments, :topic_ranges, :range_segments]
+  #
+  # The arcs the vnode ceded are what tells a topic a split took from one that does not exist.
+  @route_keys [:topics, :ranges, :segments, :topic_ranges, :range_segments, :ceded_arcs]
   # What says whether a consumer group exists (`Malachi.Metadata.group_known?/3`): every group's fence and
   # positions in the vnode, projected for the same reason. The copy grows with every group the vnode holds,
   # and is made on each join under a name a new group may not take, a refused one included, when the
   # coordinator holds no epoch for the group; a join under any other name reads nothing.
-  @group_keys [:group_fences, :committed_offsets]
+  @group_keys [:group_fences, :committed_offsets, :ceded_arcs]
 
   @typedoc "A member as the membership view holds it."
   @type member :: {node(), Membership.status(), map()}
@@ -129,9 +131,17 @@ defmodule Malachi.Routing do
   @doc """
   What `read_topic_routes/1` answers from, read the same way: the topics, ranges and segments of the vnode that owns
   `topic`. For a caller that needs more of them than a client is told, such as each range's parents.
+
+  `{:error, :migrating}` when the vnode this node's ring names no longer holds the topic because a split took it: the
+  topic exists on another vnode, which this node finds once it has the new ring. Answering that there is no such topic
+  would have a client give up on one that is healthy.
   """
   @spec read_topic_metadata(Metadata.topic_name()) :: {:ok, Metadata.t()} | {:error, term()}
-  def read_topic_metadata(topic), do: read_metadata(topic, @route_keys)
+  def read_topic_metadata(topic) do
+    with {:ok, metadata} <- read_metadata(topic, @route_keys) do
+      if Metadata.ceded_topic?(metadata, topic), do: {:error, :migrating}, else: {:ok, metadata}
+    end
+  end
 
   @doc """
   Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`), read where
@@ -139,15 +149,25 @@ defmodule Malachi.Routing do
   node's cache would not do: a coordinator that just took the topic's vnode over can trail the one that
   opened the group, and would refuse a group that exists.
 
-  The vnode is the one this node's ring names. Once a split has moved the topic and until this node adopts
-  the new ring, that is the one the topic left, which knows no group of it: the answer is `{:ok, false}`.
+  The vnode is the one this node's ring names. Once a split has taken the topic's part of the ring and until this
+  node adopts the new ring, that is the one the topic left, or is leaving, whose not knowing the group says nothing:
+  the answer is `{:error, :migrating}`, unless it does know the group.
   """
   @spec read_group_known(Metadata.group(), Metadata.topic_name()) ::
-          {:ok, boolean()} | {:error, :metadata_unavailable}
+          {:ok, boolean()} | {:error, :metadata_unavailable | :migrating}
   def read_group_known(group, topic) do
     case read_metadata(topic, @group_keys) do
-      {:ok, metadata} -> {:ok, Metadata.group_known?(metadata, group, topic)}
+      {:ok, metadata} -> group_known(metadata, group, topic)
       {:error, :unavailable} -> {:error, :metadata_unavailable}
+    end
+  end
+
+  # The topics are not projected for this read, so every topic of a ceded arc counts as gone.
+  defp group_known(metadata, group, topic) do
+    cond do
+      Metadata.group_known?(metadata, group, topic) -> {:ok, true}
+      Metadata.ceded_topic?(metadata, topic) -> {:error, :migrating}
+      true -> {:ok, false}
     end
   end
 
