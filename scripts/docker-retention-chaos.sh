@@ -194,7 +194,7 @@ apply_policy() {
 produce_to() {
   rm -f "$WORK/acked-$1.log"
   CHECKER_RUN_ARGS=(--no-deps)
-  checker_run "produce $CHAOS_HOSTS $1 $2 /chaos/acked-$1.log ${3-sent}" >"$WORK/checker-produce-$1.log" 2>&1 &
+  checker_run "produce $CHAOS_HOSTS $1 $2 /chaos/acked-$1.log sent" >"$WORK/checker-produce-$1.log" 2>&1 &
   PRODUCER=$!
   CHECKER_RUN_ARGS=()
 }
@@ -401,7 +401,8 @@ phase_slow_group() {
 # rolled. A purge refused while the topic moves is made again.
 purge_until_raced() {
   before=$(($(epoch_ms) - 5000))
-  if node_task 1 "malachi.purge $BUSY --before $before" >"$WORK/purge.txt"; then
+  # Under a name of its own: the reshard may be running from a VM beside the same node.
+  if CLUSTER_TASK_NAME=chaospurge node_task 1 "malachi.purge $BUSY --before $before" >"$WORK/purge.txt"; then
     PURGES=$((PURGES + 1)) PURGED_BEFORE=$before
   fi
   kill -0 "$reshard" 2>/dev/null && return 1
@@ -455,10 +456,23 @@ phase_race() {
     fi
   fi
 
-  produce_to ret_idle 10 ""
+  # The reader is there before the topic's first record. Nothing of this topic expires, so one that stops short of what
+  # was acknowledged is wedged.
+  rm -f "$WORK/idle.stop"
+  over_the_wire idle-follow "follow-retention $CHAOS_HOSTS ret_idle /chaos/acked-ret_idle.log /chaos/idle.stop $MAX_STALL_MS" &
+  follower=$!
+  produce_to ret_idle 10
   close_producer ret_idle
-  if ! over_the_wire idle "verify $CHAOS_HOSTS ret_idle /chaos/acked-ret_idle.log"; then
-    if grep -q '^VERIFY FAILED' "$WORK/checker-idle.log"; then
+  touch "$WORK/idle.stop"
+  if ! wait "$follower"; then
+    if grep -q '^FOLLOW FAILED' "$WORK/checker-idle-follow.log"; then
+      violated race "a reader of the idle topic is wedged at the segment that was rolled empty"
+    else
+      tail -5 "$WORK/checker-idle-follow.log"
+      fail "race: the idle topic could not be followed"
+    fi
+  elif ! ask idle "verify-retention $NODES $CHAOS_HOSTS ret_idle /chaos/acked-ret_idle.log $PIN_AGE_MS $CLOCK_MARGIN_MS $(epoch_ms) 1"; then
+    if grep -qE '^RETENTION FAILED' "$WORK/checker-idle.log"; then
       violated race "records written after an empty segment was rolled are not readable"
     else
       tail -5 "$WORK/checker-idle.log"
@@ -551,6 +565,7 @@ judge_control() {
   if [ "$caught" -gt 0 ] && [ ${#FAILURES[@]} -eq "$caught" ]; then
     echo "control: $CONTROLLED caught $MUTATION"
     FAILED=0 FAILURES=()
+    CHAOS_PASSED_MEANS="the $CONTROLLED phase found the violation that $MUTATION causes"
   elif [ "$caught" = 0 ]; then
     fail "control: $CONTROLLED did not notice that $MUTATION took its guard out"
   else

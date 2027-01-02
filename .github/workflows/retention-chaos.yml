@@ -46,9 +46,9 @@ jobs:
   retention-chaos:
     name: Retention chaos certification
     runs-on: ubuntu-latest
-    # Five phases on one cluster, one after the other, and an image build: estimated at 20 to 30 minutes, to be replaced
-    # by the first measured run. Well past that is stuck rather than slow.
-    timeout-minutes: 50
+    # Five phases on one cluster, one after the other, and an image build: the first whole run took 16 minutes. Well
+    # past that is stuck rather than slow.
+    timeout-minutes: 35
 
     steps:
       - name: 🛡️ Harden the runner

@@ -118,6 +118,10 @@ defmodule RetentionChaosTest do
                "ret_idle 10 /chaos/acked-ret_idle.log"
              ])
 
+      # Both run beside node 1 at once, and two VMs of one name there refuse each other.
+      assert Enum.any?(docker_calls(ctx), &(&1 =~ "--sname chaospurge" and &1 =~ "malachi.purge"))
+      assert Enum.any?(docker_calls(ctx), &(&1 =~ "--sname chaoscli" and &1 =~ "malachi.reshard"))
+
       assert Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.reshard --to 6"))
       assert Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.purge ret_busy_3 --before"))
     end
@@ -141,6 +145,7 @@ defmodule RetentionChaosTest do
           {"slow-group", {"STUB_GROUP", "FAILED"}, "slow-group: retention skipped a listed group"},
           {"race", {"STUB_FOLLOW", "FAILED"}, "race: a reader of the busy topic stopped short"},
           {"race", {"STUB_VERIFY", "FAILED"}, "race: records the policy owes, or segments the control plane lists"},
+          {"race", {"STUB_WEDGED", "FAILED"}, "race: a reader of the idle topic is wedged"},
           {"race", {"STUB_IDLE", "FAILED"}, "race: records written after an empty segment was rolled"},
           {"skew", {"STUB_HOLES", "1"}, "skew: segments of ret_behind left while older ones of their range stayed"}
         ] do
@@ -177,6 +182,8 @@ defmodule RetentionChaosTest do
           {"race", {"STUB_EMPTY", "0"}, "race: the idle topic's empty segment was not rolled"},
           {"race", {"STUB_RESHARD_STATUS", "1"}, "race: the reshard failed under load"},
           {"race", {"STUB_FOLLOW", "VACUOUS"}, "race: the busy topic could not be followed"},
+          {"race", {"STUB_WEDGED", "VACUOUS"}, "race: the idle topic could not be followed"},
+          {"race", {"STUB_IDLE", "VACUOUS"}, "race: the idle topic could not be verified"},
           {"race", {"STUB_RING", "none"}, "no topic the reshard would move was found"},
           {"skew", {"STUB_OFF_CLOCK", "0"}, "skew: node 2 sealed no segment of ret_behind"},
           {"skew", {"STUB_CLOCK_STUCK", "1"}, "skew: offset_ms of malachi@malachi2 is 30000ms from the -30000ms"},
@@ -200,7 +207,7 @@ defmodule RetentionChaosTest do
           {"no_orphan_sweep", "kill", {"STUB_ORPHANS", "left"}},
           {"unconditional_delete", "young", {"STUB_VERIFY", "FAILED"}},
           {"no_pin", "slow-group", {"STUB_GROUP", "FAILED"}},
-          {"no_zero_length_guard", "race", {"STUB_IDLE", "FAILED"}}
+          {"no_zero_length_guard", "race", {"STUB_WEDGED", "FAILED"}}
         ] do
       @mutation mutation
       @phase phase
@@ -208,7 +215,7 @@ defmodule RetentionChaosTest do
       test "#{mutation} passes when #{phase} notices it, and runs nothing else", ctx do
         assert {output, 0} = run_drill(ctx, [{"RETENTION_MUTATION", @mutation}, @env_var])
         assert output =~ "control: #{@phase} caught #{@mutation}"
-        assert output =~ "RETENTION NEGATIVE CONTROL (#{@mutation}) PASSED"
+        assert output =~ "RETENTION NEGATIVE CONTROL (#{@mutation}) PASSED: the #{@phase} phase found the violation"
 
         assert %{"verdict" => "passed", "details" => details} = result(ctx)
         assert details["negative_control"] == @mutation
@@ -354,10 +361,14 @@ defmodule RetentionChaosTest do
               *) echo "ORPHANS OK want=${words[3]} found=2 left=0 after_ms=1" ;;
             esac ;;
           verify-retention*)
-            echo "RETENTION ${STUB_VERIFY:-OK} topic=${words[3]} owed=5 read=5 listed_sealed=3"
-            [ "${STUB_VERIFY:-OK}" = OK ] || exit 1 ;;
+            [ "${words[3]}" = ret_idle ] && said="${STUB_IDLE:-OK}" || said="${STUB_VERIFY:-OK}"
+            echo "RETENTION $said topic=${words[3]} owed=5 read=5 listed_sealed=3"
+            [ "$said" = OK ] || exit 1 ;;
           slow-group*) echo "GROUP ${STUB_GROUP:-OK} acked=5 read=5 commits=1"; [ "${STUB_GROUP:-OK}" = OK ] || exit 1 ;;
-          follow-retention*) echo "FOLLOW ${STUB_FOLLOW:-OK} read=5"; [ "${STUB_FOLLOW:-OK}" = OK ] || exit 1 ;;
+          follow-retention*)
+            [ "${words[2]}" = ret_idle ] && said="${STUB_WEDGED:-OK}" || said="${STUB_FOLLOW:-OK}"
+            echo "FOLLOW $said topic=${words[2]} read=5"
+            [ "$said" = OK ] || exit 1 ;;
           open-head*) echo "HEAD OK topic=ret_idle" ;;
           counters*) for n in 1 2 3; do echo "COUNTERS node=malachi@malachi$n expired=4 skips=0"; done ;;
           clocks*)
@@ -374,9 +385,6 @@ defmodule RetentionChaosTest do
               *) echo "COPIES segments=1 whole_file=ok content=ok" ;;
             esac ;;
           control-plane*) echo "CONTROL-PLANE OK groups=9 projection=all" ;;
-          verify*)
-            echo "VERIFY ${STUB_IDLE:-OK}: 5 values"
-            [ "${STUB_IDLE:-OK}" = OK ] || exit 1 ;;
           *--scenario*) echo '{"errors":0,"dropped":0,"records_per_s":100}' ;;
         esac ;;
     esac

@@ -742,6 +742,7 @@ keep_evidence() {
 # Prints the certification banner named $1 and exits 0/1 by the accumulated FAILED flag. On
 # failure, dumps each node's recent logs first: `down` removes the containers, and losing the
 # postmortem to the teardown cost a diagnosis round once.
+# CHAOS_PASSED_MEANS replaces what a pass is said to mean, for a run that passes by finding a violation.
 finish() {
   if [ "$FAILED" != "0" ]; then
     node_postmortem
@@ -765,5 +766,5 @@ finish() {
     echo "$1 FAILED (see FAIL lines above)"
     exit 1
   fi
-  echo "$1 PASSED: every invariant held through all events"
+  echo "$1 PASSED: ${CHAOS_PASSED_MEANS:-every invariant held through all events}"
 }

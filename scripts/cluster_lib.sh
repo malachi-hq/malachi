@@ -59,12 +59,13 @@ cluster_fresh_up() {
 
 # Runs operator mix task $3 (with its arguments) inside node $2 of cluster $1, targeting that same node. The
 # cluster uses short names, so the task has to run from a VM that is itself short-named with the same cookie; a
-# separate long-named container could not connect to it at all.
+# separate long-named container could not connect to it at all. CLUSTER_TASK_NAME names that VM (chaoscli when not
+# given), for two tasks beside one node at the same time.
 cluster_node_task() {
   local prefix="$1" idx="$2"
   shift 2
   docker exec "$prefix-$idx" sh -c \
-    "cd /app && elixir --sname chaoscli --cookie \"\$MALACHI_COOKIE\" -S mix $* --node malachi@malachi$idx" 2>&1
+    "cd /app && elixir --sname ${CLUSTER_TASK_NAME:-chaoscli} --cookie \"\$MALACHI_COOKIE\" -S mix $* --node malachi@malachi$idx" 2>&1
 }
 
 # Evaluates Elixir expression $3 in a VM beside node $2 of cluster $1, short-named with the cluster's cookie. The

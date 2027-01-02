@@ -13,6 +13,8 @@ defmodule ChaosCheckerRetentionTest do
   alias Malachi.LogApi
   alias Malachi.Storage.Layout
   alias Malachi.TCPAcceptorPool
+  alias Malachi.Test.RouterTopology
+  alias Malachi.Test.TmpDir
 
   setup_all do
     Code.require_file("scripts/chaos_checker.exs")
@@ -21,7 +23,9 @@ defmodule ChaosCheckerRetentionTest do
   end
 
   setup do
-    dir = Path.join(System.tmp_dir!(), "checker_retention_#{System.unique_integer([:positive])}")
+    # Another module can leave a topology behind in which this node owns no topic.
+    :ok = RouterTopology.clear()
+    dir = TmpDir.path("checker_retention")
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf!(dir) end)
     {:ok, dir: dir, topic: "ret_#{System.unique_integer([:positive])}", hosts: "127.0.0.1:#{TCPAcceptorPool.port()}"}

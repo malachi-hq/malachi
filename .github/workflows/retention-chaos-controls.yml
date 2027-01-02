@@ -29,8 +29,8 @@ jobs:
   control:
     name: Control ${{ matrix.mutation }}
     runs-on: ubuntu-latest
-    # One phase and an image build: estimated at 8 to 12 minutes, to be replaced by the first measured run.
-    timeout-minutes: 30
+    # One phase and an image build: 5 to 7 minutes when first measured.
+    timeout-minutes: 20
     strategy:
       # Each control stands on its own: one that fails must not hide what the others say.
       fail-fast: false
