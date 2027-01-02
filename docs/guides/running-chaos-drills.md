@@ -271,6 +271,11 @@ up to a deadline made of the configuration (the sweep and orphan intervals, the 
 call), and the run prints the terms before it starts. How long a segment outlived its policy is measured and reported, and
 is not a verdict: a pin, a hold, a dead replica and a change of leader all stretch it legitimately.
 
+The `skew` phase has a known failure. The time of a seal comes from the clock of the broker that records it, and the age
+rule judges each segment by that time alone, so a broker with a wrong clock does leave holes today. The run prints and
+records it (`known_failures` in the result) and does not fail on it, and only on it: in that phase, with the seal times of
+every pair inverted. `KNOWN_FAILURES=none` makes it count, which is how a fix is certified.
+
 `RETENTION_MUTATION` proves the phases are not vacuous. It names a patch of `test/support/retention_mutations`, which takes
 one guard out of the broker; only the phase that certifies that guard runs, and the run passes when that phase finds the
 violation and nothing else went wrong. Its result carries `negative_control`.

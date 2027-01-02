@@ -757,7 +757,8 @@ downgrade in guarantees, and it is accepted explicitly. The substitutes, and the
   with a broker killed between the two deletes of an expiry, a hold placed under one already decided, a consumer group
   behind the policy, a reshard, purges and a time roll at once, and one node's clock wrong. It certifies what retention
   still promises: what the policy owes and what the control plane lists is readable, no directory outlives its segment, no
-  listed group is skipped, and no segment leaves before an older one of its range. Mutations of the broker prove that each
+  listed group is skipped, and no segment leaves before an older one of its range. That last one is a known failure while
+  one node's clock is wrong, since a seal takes its time from the broker that records it. Mutations of the broker prove that each
   phase notices its guard missing.
 - **Config-deployment certification** (the "deployments... and even config deployments" scenarios):
   delivered as `scripts/docker-config-chaos.sh`. A harmless config change is rolled node by node

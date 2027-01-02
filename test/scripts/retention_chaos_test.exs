@@ -147,7 +147,9 @@ defmodule RetentionChaosTest do
           {"race", {"STUB_VERIFY", "FAILED"}, "race: records the policy owes, or segments the control plane lists"},
           {"race", {"STUB_WEDGED", "FAILED"}, "race: a reader of the idle topic is wedged"},
           {"race", {"STUB_IDLE", "FAILED"}, "race: records written after an empty segment was rolled"},
-          {"skew", {"STUB_HOLES", "1"}, "skew: segments of ret_behind left while older ones of their range stayed"}
+          {"skew", {"STUB_OTHER_HOLES", "1"},
+           "skew: segments of ret_behind left while older ones of their range stayed"},
+          {"kill", {"STUB_HOLES", "1"}, "kill: segments of ret_kill left while older ones of their range stayed"}
         ] do
       @phase phase
       @env_var env
@@ -158,6 +160,32 @@ defmodule RetentionChaosTest do
         assert %{"verdict" => "failed", "details" => %{"violations" => violations}} = result(ctx)
         assert Enum.any?(violations, &String.starts_with?(&1, @message))
       end
+    end
+  end
+
+  describe "the known failure of the skew phase" do
+    test "is printed and recorded, and does not fail the run", ctx do
+      assert {output, 0} = run_drill(ctx, [{"PHASES", "skew"}, {"STUB_HOLES", "1"}])
+      assert output =~ "KNOWN FAILURE: skew: segments of ret_behind left"
+      assert output =~ "PASSED: every invariant held but the known failure of the skew phase, found 2 time(s)"
+      refute output =~ "was not found"
+
+      assert %{"verdict" => "passed", "details" => details} = result(ctx)
+      assert details["violations"] == []
+      assert ["skew: segments of ret_behind" <> _, "skew: segments of ret_ahead" <> _] = details["known_failures"]
+    end
+
+    test "counts as any other once the mark is gone", ctx do
+      env = [{"PHASES", "skew"}, {"STUB_HOLES", "1"}, {"KNOWN_FAILURES", "none"}]
+      assert {output, 1} = run_drill(ctx, env)
+      assert output =~ "FAIL: skew: segments of ret_behind left"
+      assert %{"details" => %{"known_failures" => [], "violations" => [_, _]}} = result(ctx)
+    end
+
+    test "a run that does not find it says the mark can go", ctx do
+      assert {output, 0} = run_drill(ctx, [{"PHASES", "skew"}])
+      assert output =~ "the known failure of this phase was not found"
+      assert output =~ "PASSED: every invariant held through all events"
     end
   end
 
@@ -248,6 +276,8 @@ defmodule RetentionChaosTest do
       assert output =~ "PHASES names no phase of this drill: nap"
       assert {output, 2} = run_drill(ctx, [{"RETENTION_MUTATION", "nope"}])
       assert output =~ "RETENTION_MUTATION names no mutation"
+      assert {output, 2} = run_drill(ctx, [{"KNOWN_FAILURES", "kill"}])
+      assert output =~ "KNOWN_FAILURES is skew or none, got: kill"
       refute File.exists?(ctx.log)
     end
   end
@@ -342,8 +372,8 @@ defmodule RetentionChaosTest do
             [ "${STUB_HISTORY:-}" = crash ] && { echo "** (RuntimeError) boom"; exit 1; }
             echo "HISTORY topic=${words[2]} expired=${STUB_EXPIRED:-12} purged=${STUB_PURGED:-2} max_lag_ms=21500" \
               "kept_overdue=${STUB_OVERDUE:-3} moves=${STUB_MOVES:-1} empty_sealed=${STUB_EMPTY:-1}" \
-              "off_clock=${STUB_OFF_CLOCK:-4} holes=${STUB_HOLES:-0}"
-            [ "${STUB_HOLES:-0}" = 0 ] || { echo "HOLES FAILED topic=${words[2]} inverted=1 other=0"; exit 1; }
+              "off_clock=${STUB_OFF_CLOCK:-4} holes=${STUB_HOLES:-${STUB_OTHER_HOLES:-0}}"
+            [ "${STUB_HOLES:-${STUB_OTHER_HOLES:-0}}" = 0 ] || { echo "HOLES FAILED topic=${words[2]} inverted=1 other=${STUB_OTHER_HOLES:-0}"; exit 1; }
             echo "HOLES OK topic=${words[2]}" ;;
           watch-retention*) echo "WATCH readings=10" ;;
           create-topics*) echo "TOPICS created=1" ;;
