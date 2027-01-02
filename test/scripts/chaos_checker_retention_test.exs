@@ -249,6 +249,25 @@ defmodule ChaosCheckerRetentionTest do
     assert Retention.ask(:n, :directories, [], fn _, _, _, _, _ -> {:badrpc, :nodedown} end) == {:error, :nodedown}
   end
 
+  test "nodes asked at once that all miss the seam are all given it" do
+    :persistent_term.erase({Retention, :seam})
+    loaded = :ets.new(:loaded, [:public])
+
+    rpc = fn
+      node, ChaosRetentionSeam, :counters, [], _timeout ->
+        if :ets.member(loaded, node),
+          do: %{expired: 0},
+          else: {:badrpc, {:EXIT, {:undef, [{ChaosRetentionSeam, :counters, [], []}]}}}
+
+      node, :code, :load_binary, [ChaosRetentionSeam, _file, _bytecode], _timeout ->
+        :ets.insert(loaded, {node})
+        {:module, ChaosRetentionSeam}
+    end
+
+    assert {0, lines} = Retention.run("counters", ["a@h,b@h,c@h"], rpc)
+    assert length(lines) == 3
+  end
+
   test "listings/3 is a reading only when every topic was answered for", ctx do
     :ok = LogApi.create_topic(DataPlaneRouter.shard_for(ctx.topic), ctx.topic)
     assert {:ok, [%{topic: topic}]} = Retention.listings([:n], [ctx.topic], rpc())

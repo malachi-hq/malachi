@@ -1089,6 +1089,8 @@ defmodule ChaosChecker.Retention do
 
   @seam ChaosRetentionSeam
   @rpc_ms 20_000
+  # Spelled out: the seam, which is where these atoms come from otherwise, is not loaded in this VM.
+  @seam_points %{"before_control_plane" => :before_control_plane, "before_replicas" => :before_replicas}
   @poll_ms 1_000
   # Above the few readings an election can delay, and below the skew the drill gives a node.
   @off_clock_ms 10_000
@@ -1414,8 +1416,13 @@ defmodule ChaosChecker.Retention do
   defp answer({:badrpc, reason}), do: {:error, reason}
   defp answer(value), do: {:ok, value}
 
-  # Compiled once in this VM, which needs no copy of its own loaded.
+  # Compiled once in this VM, which needs no copy of its own loaded. Under a lock: the nodes are asked all at once, each
+  # from a process of its own, and two compilations of one module at the same time fail.
   defp seam do
+    :global.trans({{__MODULE__, :seam}, self()}, fn -> compiled_seam() end, [node()])
+  end
+
+  defp compiled_seam do
     with nil <- :persistent_term.get({__MODULE__, :seam}, nil) do
       [{@seam, bytecode}] = Code.compile_file(Path.join(__DIR__, "retention_seam.exs"))
       :persistent_term.put({__MODULE__, :seam}, bytecode)
@@ -1497,11 +1504,10 @@ defmodule ChaosChecker.Retention do
     poll_orphans(nodes(nodes), split(topics), want, started, started + int(budget_ms), rpc, MapSet.new())
   end
 
-  def run("seam-arm", [nodes, topic, point, budget_ms], rpc)
-      when point in ["before_control_plane", "before_replicas"] do
+  def run("seam-arm", [nodes, topic, point, budget_ms], rpc) when is_map_key(@seam_points, point) do
     nodes = nodes(nodes)
 
-    case poll_paused(nodes, topic, String.to_existing_atom(point), mono() + int(budget_ms), rpc) do
+    case poll_paused(nodes, topic, Map.fetch!(@seam_points, point), mono() + int(budget_ms), rpc) do
       {:ok, line} ->
         {0, [line]}
 
