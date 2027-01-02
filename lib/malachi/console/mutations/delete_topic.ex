@@ -34,7 +34,7 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
   ## Cost
 
   Each plan, the apply's included, is one read of the vnode (`Malachi.Topics`), one count of the grants, and one sampled
-  question to each node with a copy of an active segment (`Malachi.Console.Samples.replica_ends/1`). That question is
+  question to each node with a copy of an active segment (`Malachi.Console.Samples.replica_ends/2`). That question is
   answered by the replication servers, the produce path: each appends nothing meanwhile, for 200 ms and one copy more at
   most. It is longest right after a restart, when a copy not opened yet has its file scanned.
   """

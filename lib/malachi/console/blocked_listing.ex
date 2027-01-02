@@ -27,6 +27,10 @@ defmodule Malachi.Console.BlockedListing do
           partial: boolean()
         }
 
+  @doc "How many blocked segments a block holds (`renderer/3`), which is also the largest page of the listing."
+  @spec block_size() :: pos_integer()
+  def block_size, do: @max_first
+
   @doc "The blocked segments of `metadata`. `opts` are `Malachi.Console.Fanout.call/3`'s."
   @spec find(Metadata.t(), keyword()) :: {:ok, found()} | {:error, {:unavailable, map()}}
   def find(%Metadata{} = metadata, opts) do
@@ -59,11 +63,17 @@ defmodule Malachi.Console.BlockedListing do
   end
 
   @doc """
-  Asks where the copies of `items` end (`replica_ends/2`), and returns the function that renders each of them.
+  Asks where the copies of `items` end, and returns the function that renders each of them. `items` are some of
+  `found`'s blocked segments, a page of them.
+
+  The question is not about `items` but about the blocks of #{@max_first} of `found`'s blocked segments that hold them,
+  in the order `find/2` gives them, which is the listing's: whatever page or page size a caller asks for, the same
+  blocks are asked about, and each node samples a block once per interval (`Malachi.Console.Reads.blocked_replica_ends/1`)
+  rather than once per page. A page of at most #{@max_first} spans one block or two.
   """
   @spec renderer([BlockedRange.blocked()], found(), keyword()) :: (BlockedRange.blocked() -> map())
-  def renderer(items, %{metadata: metadata, failed: failed, nodes: nodes}, opts) do
-    fanout = replica_ends(items, Keyword.put(opts, :nodes, nodes))
+  def renderer(items, %{metadata: metadata, failed: failed, nodes: nodes} = found, opts) do
+    fanout = block_ends(blocks(items, found.blocked), Keyword.put(opts, :nodes, nodes))
     ranges = for %{segment: segment} <- items, range = metadata.ranges[segment.range_id], do: range
     positions = BlockedRange.positions(metadata, ranges)
 
@@ -73,22 +83,50 @@ defmodule Malachi.Console.BlockedListing do
     end
   end
 
+  # The blocks of `all` that hold any of `items`.
+  defp blocks(items, all) do
+    ids = MapSet.new(items, & &1.segment.id)
+
+    all
+    |> Enum.chunk_every(@max_first)
+    |> Enum.filter(fn block -> Enum.any?(block, &MapSet.member?(ids, &1.segment.id)) end)
+  end
+
+  # One question per node with a copy in any of `blocks`, naming its copies block by block, and no block it holds
+  # nothing of.
+  defp block_ends(blocks, opts) do
+    asked = asked(opts)
+    by_block = Enum.map(blocks, &BlockedView.copies_by_node(&1, asked))
+    holders = by_block |> Enum.flat_map(&Map.keys/1) |> Enum.uniq()
+    args = fn node -> [held(by_block, node)] end
+    Fanout.call(:blocked_replica_ends, args, Keyword.put(opts, :nodes, holders))
+  end
+
+  defp held(by_block, node), do: for(copies <- by_block, Map.has_key?(copies, node), do: Map.fetch!(copies, node))
+
   @doc """
-  Asks the nodes that hold the copies of `items` where each ends, for `Malachi.Console.BlockedView.evidence/3` to read.
-  Any item with a `:segment` will do. Asked are the alive nodes and any other this one is connected to: a node the view
-  gave up on may still answer, which is how a segment about to recover is told apart. A node that is not connected is
-  not dialled, since that would hold the request for the whole timeout.
+  Asks the nodes that hold the copies of `items` where each ends, for `Malachi.Console.BlockedView.evidence/3` to read,
+  at the sampling interval (`Malachi.Console.Reads.replica_ends/1`): the plan of a topic's delete. Any item with a
+  `:segment` will do.
   """
   @spec replica_ends([%{:segment => map(), optional(atom()) => term()}], keyword()) :: Fanout.result()
   def replica_ends(items, opts) do
-    {nodes, _membership_unavailable} = nodes(opts)
-    copies = BlockedView.copies_by_node(items, Enum.uniq(nodes ++ Node.list()))
+    copies = BlockedView.copies_by_node(items, asked(opts))
     Fanout.call(:replica_ends, fn node -> [Map.fetch!(copies, node)] end, Keyword.put(opts, :nodes, Map.keys(copies)))
+  end
+
+  # Asked are the alive nodes and any other this one is connected to: a node the view gave up on may still answer,
+  # which is how a segment about to recover is told apart. A node that is not connected is not dialled, since that
+  # would hold the request for the whole timeout.
+  defp asked(opts) do
+    {nodes, _membership_unavailable} = nodes(opts)
+    Enum.uniq(nodes ++ Node.list())
   end
 
   @doc """
   The first #{@max_first} blocked ranges, rendered, with how many there are and whether some may be missing from that
-  count. For the CLI, which calls it on a node of the cluster.
+  count. For the CLI, which calls it on a node of the cluster. They are the listing's first block, so where their
+  copies end is the same sample the listing reads, and may be as old as its interval: the seal reads them again.
   """
   @spec first() :: {:ok, %{ranges: [map()], total: non_neg_integer(), partial: boolean()}} | {:error, :unavailable}
   def first do

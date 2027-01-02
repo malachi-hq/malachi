@@ -2485,10 +2485,19 @@
         "tags": [
           "ranges"
         ],
-        "x-required-role": "admin",
+        "x-required-role": "viewer",
         "parameters": [
           {
-            "$ref": "#/components/parameters/PageSize"
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 100
+            },
+            "description": "At most 100: each page's copies are asked where they end."
           },
           {
             "$ref": "#/components/parameters/PageToken"

@@ -6,8 +6,8 @@ defmodule Malachi.Console.Page do
   It follows AIP-158 literally:
 
     * `page_size` is how many items a page holds: absent or `0` is the default of 100, a size past the
-      maximum of 1000 is lowered to it, and a negative size or one that does not parse is an invalid
-      request.
+      maximum of 1000 (or the listing's own, lower, `:max_size`) is lowered to it, and a negative size or one
+      that does not parse is an invalid request.
     * `page_token` is opaque: the position after the last item a page returned, which a client passes back
       unchanged to read the next page. It names a position in the listing's order, not an index, so an item
       that appears or goes away between two requests shifts nothing already read. It is opaque, not secret.
@@ -36,13 +36,15 @@ defmodule Malachi.Console.Page do
 
   @typedoc """
   A listing's order: its `kind` (the name its tokens carry), the key of an item, the key written as text
-  fields, and those fields read back into a key (`:error` for anything else).
+  fields, and those fields read back into a key (`:error` for anything else). `:max_size`, when given, is the
+  largest page the listing serves in place of #{@max_size}, for one whose every page costs a read elsewhere.
   """
   @type listing :: %{
-          kind: String.t(),
-          key: (term() -> term()),
-          encode: (term() -> [String.t()]),
-          decode: ([String.t()] -> {:ok, term()} | :error)
+          required(:kind) => String.t(),
+          required(:key) => (term() -> term()),
+          required(:encode) => (term() -> [String.t()]),
+          required(:decode) => ([String.t()] -> {:ok, term()} | :error),
+          optional(:max_size) => pos_integer()
         }
 
   @typedoc "One page: its items, the token for the next one (empty on the last), whether the walk is complete, and the total."
@@ -57,7 +59,7 @@ defmodule Malachi.Console.Page do
   @spec default_size() :: pos_integer()
   def default_size, do: @default_size
 
-  @doc "The largest page size; a larger request is lowered to it."
+  @doc "The largest page size of a listing with no `:max_size` of its own; a larger request is lowered to it."
   @spec max_size() :: pos_integer()
   def max_size, do: @max_size
 
@@ -76,23 +78,23 @@ defmodule Malachi.Console.Page do
   """
   @spec request(map(), listing()) :: {:ok, request()} | :error
   def request(params, listing) when is_map(params) do
-    with {:ok, size} <- size(params["page_size"]),
+    with {:ok, size} <- size(params["page_size"], Map.get(listing, :max_size, @max_size)),
          {:ok, after_key, missed?} <- token(params["page_token"], listing) do
       {:ok, %{size: size, after: after_key, missed?: missed?}}
     end
   end
 
-  defp size(nil), do: {:ok, @default_size}
+  defp size(nil, max), do: {:ok, min(@default_size, max)}
 
-  defp size(raw) when is_binary(raw) do
+  defp size(raw, max) when is_binary(raw) do
     case Integer.parse(raw) do
-      {0, ""} -> {:ok, @default_size}
-      {size, ""} when size > 0 -> {:ok, min(size, @max_size)}
+      {0, ""} -> {:ok, min(@default_size, max)}
+      {size, ""} when size > 0 -> {:ok, min(size, max)}
       _negative_or_invalid -> :error
     end
   end
 
-  defp size(_not_text), do: :error
+  defp size(_not_text, _max), do: :error
 
   defp token(nil, _listing), do: {:ok, nil, false}
   defp token("", _listing), do: {:ok, nil, false}

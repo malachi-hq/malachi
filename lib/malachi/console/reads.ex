@@ -264,18 +264,37 @@ defmodule Malachi.Console.Reads do
     do: paths |> Enum.flat_map(&List.wrap(get_in(system, &1))) |> Enum.sum()
 
   @doc """
-  Where this node's copies of some segments end, by segment id, for the blocked ranges listing and for the plan of a
-  topic's delete (`Malachi.Console.Samples.replica_ends/1`). `copies` names each replication server of this node with the segments
-  it is asked about. A sample that could not be taken now exits, which the fan-out counts as a node that did not
-  answer: an operator decides what to give up on these numbers, so an older one is not offered as current.
+  Where this node's copies of some segments end, by segment id, for the plan of a topic's delete
+  (`Malachi.Console.Samples.replica_ends/2`), at the sampling interval. `copies` names each replication server of this
+  node with the segments it is asked about. A sample that could not be taken now exits, which the fan-out counts as a
+  node that did not answer: an operator decides what to give up on these numbers, so an older one is not offered as
+  current. The listing of blocked ranges reads through `blocked_replica_ends/1` instead.
   """
   @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: %{optional(term()) => term()}
-  def replica_ends(copies) do
-    case Samples.replica_ends(copies) do
-      {:ok, %{value: evidence, stale: false}} -> evidence
-      _stale_or_unavailable -> exit(:replica_ends_unavailable)
-    end
+  def replica_ends(copies), do: current_ends(Samples.replica_ends(copies))
+
+  @doc """
+  Where this node's copies of the blocked ranges end, by segment id, for the listing of blocked ranges. `blocks` holds,
+  for each block of the listing that has copies here, the copies `replica_ends/1` takes: the same blocks whatever page
+  was asked for, so pages and their sizes share one sample. Each block is a sample of its own, read at the listing's
+  interval (`Malachi.Console.Samples.listing_interval_ms/0`), so what this answers may be that old: it shows the
+  operator where to look, and the seal reads the copies again before it fences any. The blocks are read at once, each
+  within the sampler's bound, so two cost no more time than one. A block that could not be sampled now exits, as
+  `replica_ends/1` does.
+  """
+  @spec blocked_replica_ends([[{term(), [{term(), non_neg_integer()}]}]]) :: %{optional(term()) => term()}
+  def blocked_replica_ends(blocks) do
+    interval = Samples.listing_interval_ms()
+
+    blocks
+    |> Enum.map(fn copies -> Task.async(fn -> Samples.replica_ends(copies, interval_ms: interval) end) end)
+    # each read is bounded by the sampler, and the fan-out bounds the whole call
+    |> Task.await_many(:infinity)
+    |> Enum.reduce(%{}, &Map.merge(&2, current_ends(&1)))
   end
+
+  defp current_ends({:ok, %{value: evidence, stale: false}}), do: evidence
+  defp current_ends(_stale_or_unavailable), do: exit(:replica_ends_unavailable)
 
   # The node-wide coordinator's name, and the prefix of each vnode's (`Malachi.Consumer.CoordinatorRouter`).
   @coordinator Malachi.LogGroupCoordinator

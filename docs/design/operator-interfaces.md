@@ -1360,7 +1360,7 @@ Two more members recur, and the client renders both (#230):
 | 1 | Split the rate limit buckets | Everything | Not an endpoint, a precondition |
 | 2 | `GET /api/v1/me` | The whole shell | Role, permissions, locale, cluster identity. **Delivered (#228)** |
 | 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. **Delivered**, with the single record routes; live tail is a gap |
-| 4 | `GET /api/v1/ranges/blocked`, `POST /api/v1/topics/:t/ranges/:r/seal` | 6.4, #91 | **Delivered**, both at `admin`: the listing, and the seal as a mutation of 10.4 at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
+| 4 | `GET /api/v1/ranges/blocked`, `POST /api/v1/topics/:t/ranges/:r/seal` | 6.4, #91 | **Delivered**: the listing at `viewer`, a block of 100 ranges sampled once in 15 seconds so that anyone looking costs the replication servers nothing more, and the seal at `admin` as a mutation of 10.4 at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
 | 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes`; the flags and the rollback floor by `GET /api/v1/flags` |
 | 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**, with the records and bytes behind, the time lag and the headroom; the bytes left before the headroom changes are a gap |
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
@@ -1387,7 +1387,7 @@ not measured or not at all, never as a value it made up. A field the client deri
 | Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/api/v1/stream`) | |
 | Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, flush maximum |
 | Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace, domain violations | The activity sparkline, retention in force, its source and last sweep (#194) |
-| Ranges | Key slice, state, lineage; blocked ranges with where each copy ends, for an admin (`GET /api/v1/ranges/blocked`) | Split and merge history, the keyspace map (#29) |
+| Ranges | Key slice, state, lineage; blocked ranges with where each copy ends: a viewer sees the evidence, an admin seals (`GET /api/v1/ranges/blocked`) | Split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
 | Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, records and sealed bytes behind, the time lag and the headroom state | The bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |

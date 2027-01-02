@@ -42,8 +42,13 @@ defmodule Malachi.Console.Samples do
   # this long, or in the sampling interval when that is longer.
   @signals_interval_ms 15_000
 
-  # How long one listing may hold a replication server (`replica_ends/1`).
+  # How long one listing may hold a replication server (`replica_ends/2`).
   @evidence_budget_ms 200
+
+  # Where the copies of blocked ranges end is read for the listing at most once in this long, or in the sampling
+  # interval when that is longer: anyone who may look at the listing can ask for it, and each read holds replication
+  # servers on the produce path. A seal and a topic's delete read at the sampling interval, or directly.
+  @listing_interval_ms 15_000
 
   @typedoc "A sampled read."
   @type result :: {:ok, Sampler.sample()} | {:error, :unavailable} | :none
@@ -422,15 +427,26 @@ defmodule Malachi.Console.Samples do
   about. The servers are the produce path, so a set of copies is asked about once per interval however many operators
   look, and each is held for #{@evidence_budget_ms} ms and one copy more at most: a copy it did not get to is
   `:unmeasured`.
+
+  `opts` may give `:interval_ms` in place of the sampling interval (`listing_interval_ms/0` for the listing). The sample
+  is shared by the set of copies it names, and each caller judges its age by its own interval, so a caller that asks
+  for a young sample reads again after one the listing took.
   """
-  @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: result()
-  def replica_ends(copies) do
+  @spec replica_ends([{term(), [{term(), non_neg_integer()}]}], keyword()) :: result()
+  def replica_ends(copies, opts \\ []) do
     Sampler.fetch(
       {:replica_ends, copies},
       fn -> read_evidence(copies) end,
-      Keyword.put(@sample_opts, :expire_ms, 60_000)
+      @sample_opts |> Keyword.put(:expire_ms, 60_000) |> Keyword.merge(Keyword.take(opts, [:interval_ms]))
     )
   end
+
+  @doc """
+  How old a sample of where the copies of blocked ranges end the listing accepts: #{@listing_interval_ms} ms, or the
+  sampling interval when that is longer.
+  """
+  @spec listing_interval_ms() :: pos_integer()
+  def listing_interval_ms, do: max(@listing_interval_ms, Sampler.interval_ms())
 
   defp read_evidence(copies) do
     Enum.reduce_while(copies, {:ok, %{}}, fn {ref, segments}, {:ok, acc} ->

@@ -245,7 +245,8 @@ Worth alerting on:
 **No series is not zero.** A node that heals nothing, or that could not read the segments it heals, reports none. A
 vnode whose Raft group lost its own majority has no node to count its ranges, and `GET /ready` says so.
 
-`GET /api/v1/ranges/blocked` (role `admin`) names the ranges, with where each surviving copy ends. See
+`GET /api/v1/ranges/blocked` (role `viewer`; the seal takes `admin`) names the ranges, with where each surviving copy
+ends, as it was at most 15 seconds ago. See
 [Sealing a blocked range](#sealing-a-blocked-range).
 
 ### Consumer group lag

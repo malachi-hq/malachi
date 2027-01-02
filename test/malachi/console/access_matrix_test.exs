@@ -107,6 +107,7 @@ defmodule Malachi.Console.AccessMatrixTest do
                   {"GET", "/api/v1/signals"},
                   {"GET", "/api/v1/policies"},
                   {"GET", "/api/v1/topics/matrix_absent/policy"},
+                  {"GET", "/api/v1/ranges/blocked"},
                   {"GET", "/metrics"},
                   {"GET", "/topic"},
                   {"GET", "/rate_limits"},

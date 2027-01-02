@@ -2354,7 +2354,7 @@ impl Paged for ListLockouts {
 /// `GET /api/v1/ranges/blocked`: The ranges that refuse writes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ListBlockedRanges {
-    /// At most 1000.
+    /// At most 100: each page's copies are asked where they end.
     pub page_size: Option<u32>,
     /// The `next_page_token` of the page before.
     pub page_token: Option<String>,

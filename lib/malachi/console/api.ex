@@ -231,10 +231,15 @@ defmodule Malachi.Console.Api do
   ## `GET /api/v1/ranges/blocked`
 
   The ranges that refuse writes because too few replicas of their active segment are left for the cluster to seal it
-  on its own (section 6.4, row 4 of table 10.3), at the `admin` role, sorted by topic, range and segment. Which
-  they are comes from this node's sampled metadata, its membership view and the failure latches of the alive nodes,
-  as for the segments of a topic, and from what the last heal pass could not seal; only the copies of the page's segments are then asked where they end, so a
-  cluster with thousands of blocked ranges costs one bounded question per node and page. Nothing is fenced.
+  on its own (section 6.4, row 4 of table 10.3), at the `viewer` role (the seal it leads to takes `admin`), sorted by
+  topic, range and segment, at most 100 to a page (a larger `page_size` is lowered to it). Which they are comes from
+  this node's sampled metadata, its membership view and the failure latches of the alive nodes, as for the segments of
+  a topic, and from what the last heal pass could not seal. Where their copies end is then asked of the nodes that hold
+  them, for the blocks of 100 that hold the page's segments: the same blocks whatever the page or its size, each
+  sampled once in 15 seconds (or the sampling interval when that is longer) however many people look, since the
+  replication servers asked are the produce path. So a cluster with thousands of blocked ranges costs one bounded
+  question per node and page, and the copies' ends may be that old; the seal's dry run reads them again. Nothing is
+  fenced.
 
       {
         "ranges": [{
@@ -963,10 +968,12 @@ defmodule Malachi.Console.Api do
   defp decode_text([text]), do: {:ok, text}
   defp decode_text(_fields), do: :error
 
-  # Blocked segments sort by topic, range and sequence, the order of their ids.
+  # Blocked segments sort by topic, range and sequence, the order of their ids, which is the order
+  # `Malachi.Console.BlockedListing` cuts its blocks in; a page holds no more than a block.
   defp blocked_listing do
     %{
       kind: "blocked",
+      max_size: BlockedListing.block_size(),
       key: fn %{segment: %{range_id: {topic, range}, id: id}} -> {topic, range, Metadata.segment_seq(id)} end,
       encode: fn {topic, range, segment} -> [topic, Integer.to_string(range), Integer.to_string(segment)] end,
       decode: fn

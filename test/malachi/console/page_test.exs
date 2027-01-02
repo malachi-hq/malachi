@@ -39,6 +39,16 @@ defmodule Malachi.Console.PageTest do
       assert request!(%{"page_size" => "1001"}).size == Page.max_size()
     end
 
+    test "a listing's own maximum lowers a larger size and the default to it" do
+      listing = Map.put(@listing, :max_size, 5)
+      assert {:ok, %{size: 5}} = Page.request(%{"page_size" => "1000"}, listing)
+      assert {:ok, %{size: 3}} = Page.request(%{"page_size" => "3"}, listing)
+      assert {:ok, %{size: 5}} = Page.request(%{}, listing)
+      assert {:ok, %{size: 5}} = Page.request(%{"page_size" => "0"}, listing)
+      assert Page.request(%{"page_size" => "-1"}, listing) == :error
+      assert {:ok, %{size: 100}} = Page.request(%{}, Map.put(@listing, :max_size, 500))
+    end
+
     test "an empty or absent token starts the walk" do
       assert %{after: nil, missed?: false} = request!(%{"page_token" => ""})
       assert %{after: nil, missed?: false} = request!(%{})

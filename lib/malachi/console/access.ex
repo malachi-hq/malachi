@@ -196,6 +196,8 @@ defmodule Malachi.Console.Access do
             {"GET", ["api", "v1", "signals"], :viewer},
             {"GET", ["api", "v1", "policies"], :viewer},
             {"GET", ["api", "v1", "topics", :param, "policy"], :viewer},
+            # Where a blocked range's copies end: a viewer reads the evidence, only an admin seals.
+            {"GET", ["api", "v1", "ranges", "blocked"], :viewer},
             # Reading records shows the producers' data: an editor or above, and the topic's consume permission on
             # top, which the route checks itself (`Malachi.Console.Records`).
             {"GET", ["api", "v1", "records"], :editor},
@@ -205,8 +207,6 @@ defmodule Malachi.Console.Access do
             {"GET", ["api", "v1", "sessions"], :admin},
             {"GET", ["api", "v1", "users"], :admin},
             {"GET", ["api", "v1", "lockouts"], :admin},
-            # What a manual seal would give up, for the people who may order one.
-            {"GET", ["api", "v1", "ranges", "blocked"], :admin},
             # The audit trail of console changes names who changed what, from where.
             {"GET", ["api", "v1", "audit"], :admin},
             {"GET", ["api", "v1", "audit", :param], :admin},
