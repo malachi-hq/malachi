@@ -89,7 +89,7 @@ defmodule Malachi.Cluster.HealCoordinator do
       copy deleted while still listed would answer a read with nothing rather than an error, and a read
       that finds nothing takes the range as drained;
     * `:probe_timeout` - ms for the probing defaults `:probe`, `:fence`, `:seal_state`, `:seal_evidence`, `:failed_state`,
-      `:settled_confirmed`, `:damaged_reasons`, `:measure_damaged` and `:release_damaged` (default 1000).
+      `:settled_confirmed`, `:damaged_reasons`, `:measure_damaged`, `:release_damaged` and `:copy_ends` (default 1000).
 
   ## The rotted-tail pass
 
@@ -109,6 +109,18 @@ defmodule Malachi.Cluster.HealCoordinator do
       (default `Malachi.Cluster.ReplicationServer.measure_damaged/3`);
     * `:release_damaged` - `((replica, segment_id, lost, end_offset) -> :ok | :releasing | {:error, reason})`
       (default `Malachi.Cluster.ReplicationServer.release_damaged/5`).
+
+  ## The stalled-follower pass
+
+  A follower of an active segment catches up on the next push, and a segment nothing writes to has none. Each pass asks
+  the live copies of every active segment where they end, and asks a follower that has been behind its primary at the
+  same offset for two passes to catch up (`Malachi.Cluster.StalledFollower`). A replica that did not answer the failure
+  probe is not asked, so one that hangs does not cost the pass another timeout.
+
+    * `:copy_ends` - `((replica, [segment_id]) -> %{segment_id => copy_end})` (default
+      `Malachi.Cluster.ReplicationServer.copy_ends/3`, answering what it learned before any error);
+    * `:catch_up` - `((replica, segment, source) -> any)` (default
+      `Malachi.Cluster.ReplicationServer.catch_up/5`).
 
   ## The orphaned-fence pass
 
@@ -192,13 +204,14 @@ defmodule Malachi.Cluster.HealCoordinator do
   alias Malachi.Cluster.RottedTail
   alias Malachi.Cluster.SealedOverrun
   alias Malachi.Cluster.SelfHealing
+  alias Malachi.Cluster.StalledFollower
   alias Malachi.I18n
   alias Malachi.Metadata
   alias Malachi.Telemetry
 
   @default_interval 5_000
 
-  # How many segments one question about fences names (`default_seal_state/1`).
+  # How many segments one question about fences, or about where copies end, names (`in_chunks/4`).
   @fence_chunk 100
 
   # Copies settled per pass. Small on purpose: each one opens a log, verifies every record it keeps and
@@ -276,6 +289,10 @@ defmodule Malachi.Cluster.HealCoordinator do
         release_damaged:
           Keyword.get(opts, :release_damaged, default_release_damaged(Keyword.get(opts, :probe_timeout, 1_000))),
         rotted_unsealed: %{},
+        # The stalled-follower pass's seams, and the followers the last pass found behind.
+        copy_ends: Keyword.get(opts, :copy_ends, default_copy_ends(Keyword.get(opts, :probe_timeout, 1_000))),
+        catch_up: Keyword.get(opts, :catch_up, &default_catch_up/3),
+        followers_behind: %{},
         # The last copy a settle pass attempted. Not persisted: a restart of the process starts the rotation at the
         # beginning of the list, which costs time and nothing else, since the pass is level-triggered.
         settle_after: nil
@@ -384,6 +401,7 @@ defmodule Malachi.Cluster.HealCoordinator do
     state = %{state | heal_deferred: deferred(state.heal_deferred, healed, still)}
     {rotted_reports, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
     rotted = Enum.map(rotted_reports, &elem(&1, 0))
+    state = catch_up_followers(state, metadata, live, unknown_replicas)
     probe_started = System.monotonic_time(:millisecond)
     fences = probe_fences(state, metadata, live)
     clock = Map.merge(clock, %{probe_started: probe_started, probed_at: System.monotonic_time(:millisecond)})
@@ -674,6 +692,34 @@ defmodule Malachi.Cluster.HealCoordinator do
     end
 
     %{state | rotted_unsealed: unsealed}
+  end
+
+  # The stalled-follower pass (see the moduledoc). Nothing is waited on: the follower copies in the background.
+  defp catch_up_followers(state, metadata, live, unknown_replicas) do
+    silent = MapSet.new(unknown_replicas, fn {_segment_id, replica} -> replica end)
+
+    ends =
+      for {replica, segment_ids} <- StalledFollower.candidates(metadata, Enum.reject(live, &(&1 in silent))),
+          {segment_id, copy_end} <- state.copy_ends.(replica, segment_ids),
+          into: %{},
+          do: {{segment_id, replica}, copy_end}
+
+    {work, behind} = StalledFollower.plan(metadata, ends, state.followers_behind)
+
+    for {follower, %{id: id, replica_set: [primary | _followers]} = segment} <- work do
+      Logger.info(
+        I18n.t(:stalled_follower_catching_up,
+          segment_id: inspect(id),
+          replica: inspect(follower),
+          at: inspect(Map.fetch!(behind, {id, follower})),
+          to: Map.fetch!(ends, {id, primary})
+        )
+      )
+
+      state.catch_up.(follower, segment, primary)
+    end
+
+    %{state | followers_behind: behind}
   end
 
   # Asks each live replica which of the active segments it holds are already fenced, as `%{segment_id => %{replica =>
@@ -1262,16 +1308,24 @@ defmodule Malachi.Cluster.HealCoordinator do
   # timeout. What it said before that stands, and the rest is what a segment nothing could be learned about
   # deserves: no answer means no seal.
   defp default_seal_state(timeout) do
-    fn replica, segments ->
-      segments
-      |> Enum.chunk_every(@fence_chunk)
-      |> Enum.reduce_while(%{}, fn chunk, fenced ->
-        case ReplicationServer.fenced_segments(replica, chunk, timeout) do
-          {:ok, more} -> {:cont, Map.merge(fenced, more)}
-          {:error, _reason} -> {:halt, fenced}
-        end
-      end)
-    end
+    &in_chunks(fn replica, chunk -> ReplicationServer.fenced_segments(replica, chunk, timeout) end, &1, &2)
+  end
+
+  defp default_copy_ends(timeout),
+    do: &in_chunks(fn replica, chunk -> ReplicationServer.copy_ends(replica, chunk, timeout) end, &1, &2)
+
+  defp default_catch_up(follower, segment, source),
+    do: ReplicationServer.catch_up(follower, segment.id, segment.start_offset, source, Metadata.segment_format(segment))
+
+  defp in_chunks(ask, replica, segments) do
+    segments
+    |> Enum.chunk_every(@fence_chunk)
+    |> Enum.reduce_while(%{}, fn chunk, answers ->
+      case ask.(replica, chunk) do
+        {:ok, more} -> {:cont, Map.merge(answers, more)}
+        {:error, _reason} -> {:halt, answers}
+      end
+    end)
   end
 
   defp default_seal_evidence(timeout) do

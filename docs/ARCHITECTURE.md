@@ -307,7 +307,9 @@ A produce is acknowledged once a strict majority of the segment's replicas has f
 `Malachi.Cluster.ReplicaTracker.quorum_size/1` is `div(n, 2) + 1`, and `Malachi.Cluster.ReplicationServer`
 replies to the producer as soon as `Malachi.Cluster.ReplicaTracker.committed?/2` covers the batch's last
 offset. Producer streams follow the same rule. With three replicas an ack means at least two copies are on
-disk; the third keeps up through the next pushes or through catch-up.
+disk; the third keeps up through the next pushes or through catch-up. A follower that was down for the last
+pushes of a segment nothing writes to any more has no next push: the healing pass finds its copy behind the
+primary's at the same place twice in a row and asks it to catch up (`Malachi.Cluster.StalledFollower`).
 
 - **What it guarantees.** An acknowledged record survives the loss of up to ⌊(N-1)/2⌋ replicas, so with
   three replicas any one node. When a primary fails, its segment is sealed at the highest durable end among

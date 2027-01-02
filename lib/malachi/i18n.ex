@@ -1158,6 +1158,14 @@ defmodule Malachi.I18n do
           "já foi liquidada: %{reason}",
       "en_US" => "could not record that the copy of %{segment_id} on %{replica} is settled: %{reason}"
     },
+    stalled_follower_catching_up: %{
+      "pt_BR" =>
+        "a cópia de %{segment_id} em %{replica} está parada em %{at}, atrás do primário em %{to}: " <>
+          "nenhuma escrita a atualiza, então ela foi mandada buscar o que falta",
+      "en_US" =>
+        "the copy of %{segment_id} on %{replica} is stuck at %{at}, behind its primary at %{to}: " <>
+          "no write is bringing it up to date, so it was told to catch up"
+    },
     heal_repair_unreachable: %{
       "pt_BR" =>
         "não foi possível reparar a cópia de %{segment_id} em %{replica}: " <>

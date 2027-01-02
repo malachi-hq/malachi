@@ -1289,6 +1289,49 @@ defmodule Malachi.Cluster.ReplicationServerTest do
     assert read_values(behind, @segment) == ~w(a b c d e f g h)
   end
 
+  test "a follower that is behind is caught up when asked, with no write to trigger it" do
+    [primary, behind, absent] = [start_broker(), start_broker(), start_broker()]
+    assert {:ok, 11} = ReplicationServer.replicate(primary, @segment, [primary, behind], 10, records(["a", "b"]))
+    assert {:ok, 13} = ReplicationServer.replicate(primary, @segment, [primary], 10, records(["c", "d"]))
+
+    assert ReplicationServer.copy_ends(primary, [@segment]) == {:ok, %{@segment => 14}}
+    assert ReplicationServer.copy_ends(behind, [@segment]) == {:ok, %{@segment => 12}}
+    assert ReplicationServer.copy_ends(absent, [@segment]) == {:ok, %{@segment => :unopened}}
+
+    for follower <- [behind, absent] do
+      assert :ok = ReplicationServer.catch_up(follower, @segment, 10, primary, :record)
+      assert eventually(fn -> read_values(follower, @segment, 10) == ~w(a b c d) end)
+      assert ReplicationServer.copy_ends(follower, [@segment]) == {:ok, %{@segment => 14}}
+    end
+
+    # one that is whole is asked for nothing more
+    assert :ok = ReplicationServer.catch_up(behind, @segment, 10, primary, :record)
+    assert read_values(behind, @segment, 10) == ~w(a b c d)
+  end
+
+  test "a fenced copy and a failed one say so, and are not caught up" do
+    [primary, fenced, failed] = [start_broker(), start_broker(), start_broker()]
+    full = [primary, fenced, failed]
+    assert {:ok, 0} = ReplicationServer.replicate(primary, @segment, full, 0, records(["a"]))
+    assert eventually(fn -> Enum.all?(full, &(read_values(&1, @segment) == ["a"])) end)
+    assert {:ok, 1, _sizes} = ReplicationServer.seal(fenced, @segment, 0)
+    assert :ok = ReplicationServer.fail_copy(failed, @segment, :test)
+    assert {:ok, 1} = ReplicationServer.replicate(primary, @segment, [primary], 0, records(["b"]))
+
+    for {follower, answer} <- [{fenced, :fenced}, {failed, :failed}] do
+      assert ReplicationServer.copy_ends(follower, [@segment]) == {:ok, %{@segment => answer}}
+      assert :ok = ReplicationServer.catch_up(follower, @segment, 0, primary, :record)
+      assert ReplicationServer.copy_ends(follower, [@segment]) == {:ok, %{@segment => answer}}
+      assert :sys.get_state(follower).catching_up == MapSet.new()
+    end
+
+    assert read_values(fenced, @segment) == ["a"]
+  end
+
+  test "a server that is not there answers copy_ends as unreachable" do
+    assert ReplicationServer.copy_ends(:no_such_replica, [@segment]) == {:error, :unreachable}
+  end
+
   test "a brand-new replica added to an active segment backfills from the start and joins" do
     [a, b, c] = [start_broker(), start_broker(), start_broker()]
 
