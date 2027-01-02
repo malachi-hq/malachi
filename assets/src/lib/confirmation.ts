@@ -34,6 +34,11 @@ export type Consequence =
   | { kind: "unreached_nodes"; nodes: string[] }
   | { kind: "lockouts"; count: Int }
   | { kind: "rollback_floor"; floor: string }
+  | { kind: "unknown_loss" }
+  | { kind: "offsets_declared_lost"; count: Int }
+  | { kind: "groups_beyond"; count: Int; names: string[] }
+  | { kind: "groups_ahead"; count: Int; names: string[] }
+  | { kind: "copies_fenced"; nodes: string[] }
   | { kind: "warning"; text: string };
 
 export type Confirmation = {
@@ -43,6 +48,11 @@ export type Confirmation = {
   /** Whether the commit waits a few seconds, with Undo, before it is sent. */
   undo: boolean;
   consequences: Consequence[];
+  /**
+   * What the apply declares on top of the preview's body, taken from the plan only: the losses the plan showed and
+   * the typed name acknowledged. The server plans again at apply and refuses a loss beyond what this declares.
+   */
+  accept?: Record<string, unknown>;
 };
 
 const positive = (count: Int | null | undefined) => count !== null && count !== undefined && BigInt(count) > 0n;
@@ -118,6 +128,47 @@ export function confirmationFor(path: MutationPath, plan: MutationPlan<MutationP
           ...(silent_replicas.length ? [{ kind: "silent_replicas", nodes: silent_replicas } as const] : []),
           { kind: "views_refresh", ms: plan.views_refresh_ms },
         ],
+      };
+    }
+
+    case "ranges.seal": {
+      const { records, acknowledged_loss, offsets_declared_lost, groups_beyond, groups_ahead } = plan.plan;
+      const { copies_fenced, silent_replicas } = plan.plan;
+      const beyond = groups_beyond.groups.map(({ group }) => group);
+      const unknownLoss = acknowledged_loss === "unknown";
+      return {
+        tier: "irreversible",
+        typeName: `${plan.target.topic}/${plan.target.range}`,
+        undo: false,
+        consequences: [
+          records === null ? { kind: "estimate_unavailable" } : { kind: "records", total: records },
+          ...(unknownLoss ? [{ kind: "unknown_loss" } as const] : []),
+          ...(positive(offsets_declared_lost)
+            ? [{ kind: "offsets_declared_lost", count: offsets_declared_lost } as const]
+            : []),
+          ...(positive(groups_beyond.count)
+            ? [{ kind: "groups_beyond", count: groups_beyond.count, names: beyond } as const]
+            : []),
+          ...(positive(groups_ahead.count)
+            ? [
+                {
+                  kind: "groups_ahead",
+                  count: groups_ahead.count,
+                  names: groups_ahead.groups.map(({ group }) => group),
+                } as const,
+              ]
+            : []),
+          ...(copies_fenced.length ? [{ kind: "copies_fenced", nodes: copies_fenced } as const] : []),
+          ...(silent_replicas.length ? [{ kind: "silent_replicas", nodes: silent_replicas } as const] : []),
+        ],
+        ...(unknownLoss || beyond.length
+          ? {
+              accept: {
+                ...(unknownLoss ? { accept_unknown_loss: true } : {}),
+                ...(beyond.length ? { accept_groups_beyond: beyond } : {}),
+              },
+            }
+          : {}),
       };
     }
 

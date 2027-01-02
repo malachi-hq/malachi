@@ -1,16 +1,47 @@
 import { useMemo } from "react";
+import { useSearchParams } from "react-router";
 import { ListPanel } from "../components/malachi/data-table";
 import { EmptyState } from "../components/malachi/notices";
+import { Page } from "../components/malachi/page";
 import { MetricStrip } from "../components/malachi/panel";
-import { TopicScreen } from "../components/malachi/topic-screen";
+import { useTopicChoice } from "../components/malachi/topic-picker";
+import { TopicChoice, topicCrumbs } from "../components/malachi/topic-screen";
+import { UrlTabs } from "../components/malachi/url-tabs";
 import { formatInt, formatTotal } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useListing } from "../lib/queries";
+import { BlockedRanges } from "./blocked-ranges";
 import { lineage, rangeColumns, useColumns } from "./columns";
 
+/**
+ * The ranges of a topic, and the blocked ranges of every topic. The Blocked tab is about no one topic, so only the
+ * lineage names it in the breadcrumb.
+ */
 export function RangesScreen() {
   const { t } = useI18n();
-  return <TopicScreen title={t("nav.ranges")}>{(topic) => <Lineage key={topic} topic={topic} />}</TopicScreen>;
+  const title = t("nav.ranges");
+  const choice = useTopicChoice();
+  const [search] = useSearchParams();
+  const blocked = search.get("tab") === "blocked";
+  return (
+    <Page title={title} crumbs={blocked ? [] : topicCrumbs(choice.topic)}>
+      <UrlTabs
+        label={title}
+        tabs={[
+          {
+            id: "lineage",
+            label: t("ranges.tab_lineage"),
+            content: (
+              <TopicChoice choice={choice} title={title}>
+                {(topic) => <Lineage key={topic} topic={topic} />}
+              </TopicChoice>
+            ),
+          },
+          { id: "blocked", label: t("ranges.tab_blocked"), content: <BlockedRanges /> },
+        ]}
+      />
+    </Page>
+  );
 }
 
 function Lineage({ topic }: { topic: string }) {

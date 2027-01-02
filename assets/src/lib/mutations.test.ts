@@ -168,8 +168,97 @@ describe("the confirmation a plan asks for", () => {
   });
 
   test("a mutation it has no rung for is refused rather than guessed", () => {
-    const seal = { mutation: "ranges.seal" } as never;
-    expect(() => confirmationFor("/api/v1/topics/{topic}/ranges/{range}/seal", seal)).toThrow(/no confirmation/);
+    const other = { mutation: "ranges.merge" } as never;
+    expect(() => confirmationFor("/api/v1/topics/{topic}/ranges/{range}/merge" as never, other)).toThrow(
+      /no confirmation for \/api\/v1\/topics\/\{topic\}\/ranges\/\{range\}\/merge/,
+    );
+  });
+
+  describe("a seal", () => {
+    const path = "/api/v1/topics/{topic}/ranges/{range}/seal";
+
+    test("is irreversible, asks for topic/range, and declares nothing when it loses nothing", () => {
+      expect(confirmationFor(path, planOf(path))).toEqual({
+        tier: "irreversible",
+        typeName: "orders/0",
+        undo: false,
+        consequences: [{ kind: "records", total: eq(0) }],
+      });
+    });
+
+    test("an unknown loss is said, counted as a floor, and declared at apply", () => {
+      const plan = planOf(path, { plan: { acknowledged_loss: "unknown", records: { count: 12, relation: "gte" } } });
+      const confirmation = confirmationFor(path, plan);
+      expect(confirmation.consequences).toEqual([
+        { kind: "records", total: { count: 12, relation: "gte" } },
+        { kind: "unknown_loss" },
+      ]);
+      expect(confirmation.accept).toEqual({ accept_unknown_loss: true });
+      expect(consequenceText({ kind: "records", total: { count: 12, relation: "gte" } }, i18n)).toBe(
+        "Discards at least 12 records",
+      );
+    });
+
+    test("a count it could not take is never read as none", () => {
+      const confirmation = confirmationFor(path, planOf(path, { plan: { records: null } }));
+      expect(confirmation.consequences[0]).toEqual({ kind: "estimate_unavailable" });
+    });
+
+    test("every group past the seal is named, and accepted by name, the others only said", () => {
+      const beyond = [
+        { group: "audit", offset: 2n ** 60n },
+        { group: "replay", offset: 2n ** 61n },
+      ];
+      const ahead = { count: 7, groups: [{ group: "billing", offset: 1462 }] };
+      const plan = planOf(path, {
+        plan: { groups_beyond: { count: 2, groups: beyond }, groups_ahead: ahead, copies_fenced: ["b@host"] },
+      });
+      const confirmation = confirmationFor(path, plan);
+      expect(confirmation.consequences).toEqual([
+        { kind: "records", total: eq(0) },
+        { kind: "groups_beyond", count: 2, names: ["audit", "replay"] },
+        { kind: "groups_ahead", count: 7, names: ["billing"] },
+        { kind: "copies_fenced", nodes: ["b@host"] },
+      ]);
+      expect(confirmation.accept).toEqual({ accept_groups_beyond: ["audit", "replay"] });
+    });
+
+    test("offsets declared lost and silent replicas are said, in that order, past a number a double holds", () => {
+      const lost = 2n ** 53n + 1n;
+      const plan = planOf(path, {
+        plan: { offsets_declared_lost: lost, silent_replicas: ["a@host", "c@host"], acknowledged_loss: "unknown" },
+      });
+      const confirmation = confirmationFor(path, plan);
+      expect(confirmation.consequences).toEqual([
+        { kind: "records", total: eq(0) },
+        { kind: "unknown_loss" },
+        { kind: "offsets_declared_lost", count: lost },
+        { kind: "silent_replicas", nodes: ["a@host", "c@host"] },
+      ]);
+      expect(consequenceText({ kind: "offsets_declared_lost", count: lost }, i18n)).toBe(
+        "Declares 9,007,199,254,740,993 offsets lost: they are never issued again",
+      );
+    });
+
+    test("its consequences read in both languages, in the singular and the plural", () => {
+      const pt = translator("pt_BR");
+      const one: Consequence = { kind: "groups_beyond", count: 1, names: ["audit"] };
+      const many: Consequence = { kind: "groups_ahead", count: 6, names: ["a", "b", "c", "d", "e"] };
+      expect(consequenceText(one, i18n)).toBe(
+        "1 consumer group is past every offset declared lost, and is accepted by name: audit",
+      );
+      expect(consequenceText(one, pt)).toBe(
+        "1 grupo de consumo está além de todo offset declarado perdido, e é aceito pelo nome: audit",
+      );
+      expect(consequenceText(many, i18n)).toBe("6 consumer groups read past what survives: a, b, c, d, e, …");
+      expect(consequenceText({ kind: "offsets_declared_lost", count: 1 }, pt)).toBe(
+        "Declara 1 offset perdido: ele nunca é emitido de novo",
+      );
+      expect(consequenceText({ kind: "unknown_loss" }, pt)).toMatch(/réplicas ausentes/);
+      expect(consequenceText({ kind: "copies_fenced", nodes: ["b@host"] }, i18n)).toBe(
+        "Copies on b@host are already fenced.",
+      );
+    });
   });
 });
 
@@ -398,9 +487,30 @@ describe("how a commit ends", () => {
     expect(await run().outcome).toMatchObject({ kind: "refused" });
   });
 
-  test("an answer that never came may have applied", async () => {
+  test("an answer that never came may have applied, and what it changed is read again", async () => {
     server.use(http.post("*/api/v1/flags/f/pause", () => HttpResponse.error()));
-    expect(await run().outcome).toMatchObject({ kind: "unknown" });
+    const { outcome, invalidated } = run();
+    expect(await outcome).toMatchObject({ kind: "unknown" });
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["read", "/api/v1/flags"] });
+  });
+
+  test("a seal that stopped after it fenced a copy may have applied, whatever its status", async () => {
+    const seal: Change<"/api/v1/topics/{topic}/ranges/{range}/seal"> = {
+      path: "/api/v1/topics/{topic}/ranges/{range}/seal",
+      params: { topic: "orders", range: "0" },
+      body: { offset: 1450 },
+      label: "Seal orders/0",
+      invalidates: [["listing", "/api/v1/ranges/blocked"]],
+    };
+    server.use(
+      http.post("*/api/v1/topics/orders/ranges/0/seal", () =>
+        json({ type: "errors.ranges.seal_interrupted", status: 409, cause: "fence_failed", audit_id: auditId }, 409),
+      ),
+    );
+    const client = new QueryClient();
+    const invalidated = vi.spyOn(client, "invalidateQueries");
+    expect(await commit(seal, {}, { client, i18n, notice: "n" })).toMatchObject({ kind: "unknown" });
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["listing", "/api/v1/ranges/blocked"] });
   });
 
   test("deferred, it goes only while the same account is signed in", async () => {

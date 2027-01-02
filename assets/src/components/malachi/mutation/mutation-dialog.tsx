@@ -3,6 +3,7 @@ import { stringify } from "lossless-json";
 import { LoaderCircleIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
+import type { Problem } from "../../../generated/api";
 import { ApiError } from "../../../lib/api";
 import { useI18n } from "../../../lib/i18n";
 import { useMe } from "../../../lib/me";
@@ -25,7 +26,18 @@ import { RefusalNotice, StaleNotice } from "./notices";
 import { PlanDiff } from "./plan-diff";
 
 // The changes that cannot be undone, or may not be: an alert dialog, which a click outside does not close.
-const alerting: MutationPath[] = ["/api/v1/topics/{topic}/delete", "/api/v1/flags/{flag}/enable"];
+const alerting: MutationPath[] = [
+  "/api/v1/topics/{topic}/delete",
+  "/api/v1/flags/{flag}/enable",
+  "/api/v1/topics/{topic}/ranges/{range}/seal",
+];
+
+/**
+ * What a refusal offers: a preview of the same change (`again`, what a change that says nothing gets), nothing
+ * (`none`, for one no preview can change), or an action of its own, such as a preview of another change. `problem`
+ * is undefined for a refusal that carries none, as a request that never reached the node.
+ */
+export type Recover = (problem: Problem | undefined) => "again" | "none" | { label: string; onClick: () => void };
 
 /**
  * One change, from preview to apply. Nothing is asked of the node until Preview; Apply sends what the preview
@@ -40,6 +52,7 @@ export function MutationDialog<P extends MutationPath>({
   form,
   ready = true,
   summary,
+  recover,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -52,6 +65,8 @@ export function MutationDialog<P extends MutationPath>({
   ready?: boolean;
   /** What the preview shows in place of the fields the change sets, for one that sets none. */
   summary?: (plan: MutationPlan<P>) => ReactNode;
+  /** What each refusal offers; without it, or for a refusal it does not name, a preview of the same change. */
+  recover?: Recover;
 }) {
   const i18n = useI18n();
   const { t } = i18n;
@@ -97,6 +112,10 @@ export function MutationDialog<P extends MutationPath>({
   const irreversible = planned?.confirmation.tier === "irreversible";
   const sends = planned?.confirmation.tier === "send";
   const look = state.step === "unknown" ? change.unknown?.look : undefined;
+  const recovery =
+    state.step === "refused"
+      ? (recover?.(state.error instanceof ApiError ? state.error.problem : undefined) ?? "again")
+      : "again";
 
   const body = (
     <div className="grid gap-4">
@@ -133,7 +152,13 @@ export function MutationDialog<P extends MutationPath>({
       {state.step === "stale" ? (
         <StaleNotice mutation={mutationName(change.path)} problem={state.problem} onPreview={again} />
       ) : null}
-      {state.step === "refused" ? <RefusalNotice error={state.error} onPreview={again} /> : null}
+      {state.step === "refused" ? (
+        <RefusalNotice
+          error={state.error}
+          {...(recovery === "again" ? { onPreview: again } : {})}
+          {...(typeof recovery === "object" ? { action: recovery } : {})}
+        />
+      ) : null}
       {state.step === "unknown" ? (
         <RefusalNotice
           unknown

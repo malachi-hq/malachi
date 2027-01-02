@@ -75,6 +75,7 @@ export function RefusalNotice({
   hint,
   onPreview,
   onRefresh,
+  action,
 }: {
   error?: unknown;
   unknown?: boolean;
@@ -83,6 +84,8 @@ export function RefusalNotice({
   hint?: string | undefined;
   onPreview?: () => void;
   onRefresh?: () => void;
+  /** What the change offers for this refusal in place of a preview of the same. */
+  action?: { label: string; onClick: () => void } | undefined;
 }) {
   const i18n = useI18n();
   const { t } = i18n;
@@ -110,7 +113,13 @@ export function RefusalNotice({
           {t("common.reload")}
         </Button>
       ) : null}
-      {!unknown && onPreview ? (
+      {!unknown && action ? (
+        <Button size="sm" variant="outline" onClick={action.onClick}>
+          <RotateCwIcon aria-hidden="true" />
+          {action.label}
+        </Button>
+      ) : null}
+      {!unknown && !action && onPreview ? (
         <Button size="sm" variant="outline" onClick={onPreview}>
           <RotateCwIcon aria-hidden="true" />
           {t("mutation.preview_again")}

@@ -19,7 +19,7 @@ type Overrides<P extends MutationPath> = Partial<Omit<MutationPlan<P>, "plan">> 
   plan?: Partial<MutationPlan<P>["plan"]>;
 };
 
-const defaults: Omit<Plans, "/api/v1/topics/{topic}/ranges/{range}/seal"> = {
+const defaults: Plans = {
   "/api/v1/policies/{policy}/define": {
     mutation: "policies.define",
     target: { policy: "short" },
@@ -128,6 +128,39 @@ const defaults: Omit<Plans, "/api/v1/topics/{topic}/ranges/{range}/seal"> = {
     audit_id: auditId,
     own_session: false,
   },
+  "/api/v1/topics/{topic}/ranges/{range}/seal": {
+    mutation: "ranges.seal",
+    target: { topic: "orders", range: 0 },
+    expected: {
+      root: "r1",
+      segment: 7,
+      accept_offset: 1450,
+      next_offset: 1_099_511_629_226,
+      acknowledged_loss: "none",
+      replicas: [
+        { node: "a@host", state: "down", end_offset: null, fenced: null },
+        { node: "b@host", state: "ok", end_offset: 1450, fenced: false },
+        { node: "c@host", state: "down", end_offset: null, fenced: null },
+      ],
+    },
+    plan: {
+      ...base,
+      segments_sealed: [{ topic: "orders", range: 0, segment: 7, offset: 1450 }],
+      topics: { count: 1, names: ["orders"] },
+      records: eq(0),
+      acknowledged_loss: "none",
+      offsets_declared_lost: 0,
+      silent_replicas: [],
+      groups_ahead: { count: 0, groups: [] },
+      groups_beyond: { count: 0, groups: [] },
+    },
+    audit_id: auditId,
+    replicas: [
+      { node: "a@host", state: "down", end_offset: null, fenced: null },
+      { node: "b@host", state: "ok", end_offset: 1450, fenced: false },
+      { node: "c@host", state: "down", end_offset: null, fenced: null },
+    ],
+  },
   "/api/v1/lockouts/{username}/clear": {
     mutation: "lockouts.clear",
     target: { username: "bob", ip: "10.0.0.1" },
@@ -138,10 +171,7 @@ const defaults: Omit<Plans, "/api/v1/topics/{topic}/ranges/{range}/seal"> = {
 };
 
 /** A dry run answer for `path`, with what `overrides` changes; its `plan` member is merged, not replaced. */
-export function planOf<P extends Exclude<MutationPath, "/api/v1/topics/{topic}/ranges/{range}/seal">>(
-  path: P,
-  overrides: Overrides<P> = {},
-): MutationPlan<P> {
+export function planOf<P extends MutationPath>(path: P, overrides: Overrides<P> = {}): MutationPlan<P> {
   const plan = structuredClone(defaults[path]) as MutationPlan<P>;
   const { plan: inner, ...rest } = overrides;
   return { ...plan, ...rest, plan: { ...plan.plan, ...inner } } as MutationPlan<P>;

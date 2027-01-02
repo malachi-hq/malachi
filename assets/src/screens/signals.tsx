@@ -124,8 +124,10 @@ function actionHref(action: Action, topic: string | undefined): string | null {
   const about: Record<string, string> = topic ? { topic } : {};
   switch (action) {
     case "open_ranges":
-    case "open_blocked_ranges":
       return to("ranges", {}, about);
+    // the blocked ranges of every topic, in one list
+    case "open_blocked_ranges":
+      return to("ranges", {}, { tab: "blocked" });
     case "open_segments":
       return to("segments", {}, about);
     case "open_consumers":

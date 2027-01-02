@@ -647,3 +647,201 @@ describe("what a change is named after", () => {
     expect(within(dialog).getByRole("button", { name: "Preview" })).toBeDisabled();
   });
 });
+
+describe("the seal of a blocked range", () => {
+  const sealPath = "/api/v1/topics/orders/ranges/1/seal";
+  const base = planOf("/api/v1/topics/{topic}/ranges/{range}/seal");
+  const sealDry = planOf("/api/v1/topics/{topic}/ranges/{range}/seal", {
+    target: { topic: "orders", range: 1 },
+    expected: { ...base.expected, segment: 3, accept_offset: 120, acknowledged_loss: "unknown" },
+    plan: {
+      records: { count: 120, relation: "gte" },
+      acknowledged_loss: "unknown",
+      offsets_declared_lost: 1_099_511_627_776,
+      groups_beyond: { count: 1, groups: [{ group: "audit", offset: 2_000_000_000_000 }] },
+      silent_replicas: ["malachi@node-3"],
+    },
+  });
+  const problem = (type: string, status: number, members: object = {}) =>
+    json({ type, status, audit_id: auditId, ...members }, status);
+
+  /** Opens the seal of the example's blocked range, with the dry run and the apply answered as given. */
+  async function openSeal(dry: () => Response = () => json(sealDry), applied?: () => Response) {
+    const dryRuns: string[] = [];
+    const applies: string[] = [];
+    server.use(
+      http.post(`*${sealPath}/dry_run`, async ({ request }) => {
+        dryRuns.push(await request.text());
+        return dry();
+      }),
+      http.post(`*${sealPath}`, async ({ request }) => {
+        applies.push(await request.text());
+        return applied ? applied() : json({ result: sealResult, audit_id: auditId });
+      }),
+    );
+    const user = userEvent.setup();
+    open("/ranges?tab=blocked");
+    const list = await screen.findByRole("table", { name: "Blocked ranges" });
+    await user.click(within(list).getByRole("button", { name: "Seal" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Seal orders/1" });
+    return { user, dialog, dryRuns, applies };
+  }
+
+  const sealResult = {
+    topic: "orders",
+    range: 1,
+    segment: 3,
+    sealed_at_offset: 120,
+    next_offset: 1_099_511_627_896,
+    offsets_declared_lost: 1_099_511_627_776,
+    acknowledged_loss: "unknown",
+    records: { count: 120, relation: "gte" },
+  };
+
+  test("says what it discards from the dry run, and declares it only in the apply, once the name is typed", async () => {
+    const { user, dialog, dryRuns, applies } = await openSeal();
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    expect(await within(dialog).findByText("Discards at least 120 records")).toBeInTheDocument();
+    expect(within(dialog).getByText(/What only the missing replicas held is unknown/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/1 consumer group is past every offset declared lost.*: audit/),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(/Replicas on malachi@node-3 did not answer/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("table", { name: "Replicas" })).toBeInTheDocument();
+    expect(within(dialog).getByText("This cannot be undone.")).toBeInTheDocument();
+    expect(dryRuns).toEqual(['{"offset":120}']);
+
+    const apply = within(dialog).getByRole("button", { name: "Apply" });
+    expect(apply).toBeDisabled();
+    await user.type(within(dialog).getByLabelText("Type orders/1 to confirm"), "orders/1");
+    await user.click(apply);
+    expect(await screen.findByText("Sealed orders/1 at 120")).toBeInTheDocument();
+    expect(screen.getByText("At least 120 records lost")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open in Audit" })).toBeInTheDocument();
+    expect(applies).toEqual([
+      `{"offset":120,"accept_unknown_loss":true,"accept_groups_beyond":["audit"],"expected":${JSON.stringify(
+        sealDry.expected,
+      )}}`,
+    ]);
+  });
+
+  test("an exact loss is said as a count", async () => {
+    const exact = { ...sealDry, plan: { ...sealDry.plan, records: { count: 1, relation: "eq" } } };
+    const { user, dialog } = await openSeal(
+      () => json(exact),
+      () => json({ result: { ...sealResult, records: { count: 1, relation: "eq" } }, audit_id: auditId }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    expect(await within(dialog).findByText("Discards 1 record")).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText("Type orders/1 to confirm"), "orders/1");
+    await user.click(within(dialog).getByRole("button", { name: "Apply" }));
+    expect(await screen.findByText("1 record lost")).toBeInTheDocument();
+  });
+
+  test("an offset the node no longer accepts offers a preview at the one it names, which the next Preview sends", async () => {
+    let answer = () => problem("errors.ranges.offset_not_accepted", 409, { accept_offset: 130 });
+    const { user, dialog, dryRuns } = await openSeal(() => answer());
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    const at = await within(dialog).findByRole("button", { name: "Preview at 130" });
+    expect(within(dialog).queryByRole("button", { name: "Preview again" })).not.toBeInTheDocument();
+    answer = () => json(sealDry);
+    await user.click(at);
+    expect(dryRuns).toHaveLength(1);
+    await user.click(await within(dialog).findByRole("button", { name: "Preview" }));
+    await within(dialog).findByText("Discards at least 120 records");
+    expect(dryRuns).toEqual(['{"offset":120}', '{"offset":130}']);
+  });
+
+  test("an offset refusal that names none, or the same, is previewed again as it is", async () => {
+    const { user, dialog } = await openSeal(() =>
+      problem("errors.ranges.offset_not_accepted", 409, { accept_offset: 120 }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    expect(await within(dialog).findByRole("button", { name: "Preview again" })).toBeInTheDocument();
+  });
+
+  test("what may pass is offered another preview, whatever it is", async () => {
+    let answer = () => json(sealDry);
+    const { user, dialog } = await openSeal(() => answer());
+    const refusals: [string, number][] = [
+      ["errors.ranges.loss_not_accepted", 409],
+      ["errors.cluster.control_plane_unavailable", 503],
+      ["errors.ranges.insufficient_replicas", 409],
+      ["errors.ranges.insufficient_domains", 409],
+      ["errors.cluster.upgrade_pending", 409],
+      ["errors.ranges.no_survivor", 409],
+      ["errors.ranges.some_new_refusal", 409],
+    ];
+    for (const [index, [type, status]] of refusals.entries()) {
+      answer = () => problem(type, status);
+      await user.click(within(dialog).getByRole("button", { name: index === 0 ? "Preview" : "Preview again" }));
+      await waitFor(() => expect(within(dialog).getByText("Refused: nothing was applied")).toBeInTheDocument());
+      expect(within(dialog).getByRole("button", { name: "Preview again" })).toBeInTheDocument();
+    }
+  });
+
+  test("a preview that never reached the node is offered again", async () => {
+    const { user, dialog } = await openSeal(() => HttpResponse.error());
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    expect(await within(dialog).findByRole("button", { name: "Preview again" })).toBeInTheDocument();
+  });
+
+  test("a range no longer blocked is looked at again, and the dialog goes", async () => {
+    const { user, dialog } = await openSeal(() => problem("errors.ranges.not_blocked", 409));
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    const look = await within(dialog).findByRole("button", { name: "Look again" });
+    let reads = 0;
+    server.events.on("request:start", ({ request }) => {
+      if (new URL(request.url).pathname === "/api/v1/ranges/blocked") reads += 1;
+    });
+    await user.click(look);
+    expect(screen.queryByRole("alertdialog", { name: "Seal orders/1" })).not.toBeInTheDocument();
+    await waitFor(() => expect(reads).toBeGreaterThan(0));
+    server.events.removeAllListeners();
+  });
+
+  test.each([
+    ["errors.ranges.not_found", 404],
+    ["errors.topics.not_found", 404],
+    ["errors.topics.legal_hold", 409],
+  ])("%s, which no preview changes, offers none", async (type, status) => {
+    const { user, dialog } = await openSeal(() => problem(type, status));
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    await within(dialog).findByText("Refused: nothing was applied");
+    expect(within(dialog).queryByRole("button", { name: /Preview/ })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Look again" })).not.toBeInTheDocument();
+  });
+
+  test("a seal that stopped after it fenced a copy is looked at, never sent again", async () => {
+    const { user, dialog, applies } = await openSeal(undefined, () =>
+      problem("errors.ranges.seal_interrupted", 409, { cause: "fence_failed" }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    await user.type(await within(dialog).findByLabelText("Type orders/1 to confirm"), "orders/1");
+    let reads = 0;
+    server.events.on("request:start", ({ request }) => {
+      if (new URL(request.url).pathname === "/api/v1/ranges/blocked") reads += 1;
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Apply" }));
+    expect(await within(dialog).findByText("Whether orders/1 was sealed is not known")).toBeInTheDocument();
+    expect(within(dialog).getByText("Look again, and seal again if it is still blocked.")).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: "Blocked ranges" })).toHaveAttribute("href", "/ranges?tab=blocked");
+    expect(within(dialog).queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: /Preview/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(reads).toBeGreaterThan(0));
+    server.events.removeAllListeners();
+    expect(applies).toHaveLength(1);
+  });
+
+  test("a state that moved names what moved in the seal's words", async () => {
+    const { user, dialog } = await openSeal(undefined, () =>
+      problem("errors.mutations.state_changed", 409, {
+        changes: [{ path: ["accept_offset"], expected: 120, actual: 125 }],
+      }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    await user.type(await within(dialog).findByLabelText("Type orders/1 to confirm"), "orders/1");
+    await user.click(within(dialog).getByRole("button", { name: "Apply" }));
+    expect(await within(dialog).findByText("The offset to seal at")).toBeInTheDocument();
+  });
+});

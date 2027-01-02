@@ -1568,7 +1568,7 @@ asks, never as a fixed list of dangerous verbs:
 | Light | `flags.pause`, `lockouts.clear`, `flags.enable` with no rollback floor | Apply, then 5 seconds to undo before it is sent |
 | Credential | `sessions.revoke`, `users.revoke_sessions` | Apply, sent at once: a closed tab must never leave a session alive |
 | Consequence | `policies.define`, `policies.delete`, `topics.policy.bind` | What it does, from the plan, and 5 seconds to undo; the name typed when it discards records, when the count is a floor or unavailable, or when a delete leaves bound topics |
-| Irreversible | `topics.delete`, `flags.enable` with a rollback floor | An alert dialog, the name typed exactly, no undo |
+| Irreversible | `topics.delete`, `flags.enable` with a rollback floor, `ranges.seal` | An alert dialog, the name typed exactly, no undo; a seal types `topic/range` and says what it discards from the plan, and the unknown loss and the groups beyond it shows are declared in the apply, the typed name being the acknowledgement. A seal stopped after it fenced a copy is an outcome nobody knows: it leads to Ranges > Blocked, never to a second seal |
 | Send | `topics.records.send` | Send, at once and with no undo; an outcome nobody knows leads to Records, never to a second send |
 
 A change waiting out its undo window is the browser's only: leaving the page asks first, and a logout, a `401` or

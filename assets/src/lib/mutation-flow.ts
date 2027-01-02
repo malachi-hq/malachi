@@ -68,8 +68,10 @@ export function auditActions(auditId: string | undefined, { t }: Translator) {
   ];
 }
 
-// `outcome_unknown` on a problem says the change may have been applied: never "nothing was applied" then.
-const mayHaveApplied = (problem: Problem) => problem.reason === "outcome_unknown";
+// `outcome_unknown` on a problem says the change may have been applied: never "nothing was applied" then. A seal that
+// failed after it fenced a copy has applied part of itself, which cannot be undone either.
+const mayHaveApplied = (problem: Problem) =>
+  problem.reason === "outcome_unknown" || problem.type === "errors.ranges.seal_interrupted";
 
 /** How old what the node answers from may be: the broker's copy of the metadata, and the console's sample of it. */
 export const samplesTurnMs = 2_100;
@@ -151,6 +153,8 @@ export async function commit<P extends MutationPath>(
     }
     case "unknown": {
       const { unknown } = change;
+      // what it changed, if it did, is read again: the way to find out is to look
+      refresh(client, change.invalidates);
       notify({
         id: notice,
         title: t("mutation.unknown_title", { what }),
@@ -250,6 +254,8 @@ export function useMutationFlow<P extends MutationPath>(i18n: Translator, userna
     async (change: Change<P>) => {
       if (state.step !== "preview" || sending.current) return;
       const { dry, confirmation } = state;
+      // What the typed name acknowledged goes with the apply, never with the preview that showed it.
+      const sent = confirmation.accept ? { ...change, body: { ...change.body, ...confirmation.accept } } : change;
 
       if (confirmation.undo) {
         const notice = `mutation-deferred-${++deferredNotices}`;
@@ -258,7 +264,7 @@ export function useMutationFlow<P extends MutationPath>(i18n: Translator, userna
           send: async () => {
             // The window is over: the notice stops offering an undo that can no longer stop it.
             notify({ id: notice, title: i18n.t("mutation.sending", { what: change.label }), timeout: 0 });
-            await commit(change, dry.expected, { client, i18n, notice, username });
+            await commit(sent, dry.expected, { client, i18n, notice, username });
           },
           dropped: (why) => notify({ id: notice, title: i18n.t(`mutation.not_sent.${why}`, { what: change.label }) }),
         });
@@ -275,7 +281,7 @@ export function useMutationFlow<P extends MutationPath>(i18n: Translator, userna
       sending.current = true;
       update({ step: "applying", dry, confirmation });
       const notice = `mutation-${dry.plan.audit_id}`;
-      const outcome = await commit(change, dry.expected, { client, i18n, notice, inline: () => mounted.current });
+      const outcome = await commit(sent, dry.expected, { client, i18n, notice, inline: () => mounted.current });
       sending.current = false;
       update(settled(outcome));
     },

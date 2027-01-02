@@ -66,6 +66,15 @@ const synonyms: Record<string, State> = {
   info: "sealed",
   warning: "fenced",
   error: "damaged",
+  // a blocked range, and where each copy of its segment ends
+  recovering: "behind",
+  down: "damaged",
+  missing: "damaged",
+  empty: "behind",
+  unanswered: "unknown",
+  unsupported: "unknown",
+  unmeasured: "unknown",
+  unavailable: "unknown",
 };
 const ranked = Object.keys(states) as State[];
 

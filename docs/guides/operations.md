@@ -632,6 +632,11 @@ a new segment on live nodes, and whatever only the missing replicas held is give
    moved since the dry run, the answer is a `409` and nothing is done: start again from step 1. The one `409` that does
    not mean that is `errors.ranges.seal_interrupted`, below.
 
+In the web console the list is Ranges > Blocked, which any viewer reads; the sheet of a range shows where each copy
+ends. An administrator's Seal runs both steps: the preview reads the copies again and says what the seal discards,
+and the apply takes the range's `topic/range` typed, which declares the unknown loss and the groups past the seal the
+preview showed. An offset that moved offers a preview at the one the node now accepts.
+
 From a node's own shell the same two steps are `mix malachi.range` (see the task's help). It shows the plan, and
 seals only when given back the number of records and the code the plan reported. The code changes whenever a copy, a
 silent replica or the offset does, so a plan that no longer holds is refused:

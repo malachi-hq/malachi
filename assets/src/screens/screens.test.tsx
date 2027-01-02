@@ -2,11 +2,12 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import type { GroupPosition, MetricsHistory, Range, Topic } from "../generated/api";
+import type { BlockedRange, GroupPosition, MetricsHistory, Range, Topic } from "../generated/api";
 import { limiter } from "../lib/limit";
 import { live } from "../lib/live";
 import { lastRate, lastValue, rates } from "../lib/rates";
 import { account, answers, eventText, example, open, refuses, server, streams } from "../test/api";
+import { parseRangeName, rangeName, unsealable } from "./blocked-ranges";
 import { formatText, machinesOf } from "./cluster";
 import { keyText, lineage, policyText } from "./columns";
 import { standing } from "./consumers";
@@ -513,6 +514,201 @@ describe("a screen about one topic", () => {
   });
 });
 
+describe("Ranges > Blocked", () => {
+  const listing = example("/api/v1/ranges/blocked");
+  const first = listing.ranges[0] as BlockedRange;
+  const blocked = (ranges: BlockedRange[], members: Partial<typeof listing> = {}) =>
+    answers("/api/v1/ranges/blocked", { ...listing, ranges, ...members });
+  const admin = account({ role: "admin" });
+
+  test("the lineage stays the first tab, with the topic in the breadcrumb", async () => {
+    open("/ranges?topic=orders");
+    await table("Range lineage");
+    expect(screen.getByRole("tab", { name: "Lineage" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("navigation", { name: /breadcrumb/i })).toHaveTextContent("orders");
+  });
+
+  test("a blocked range shows where each of its copies ends, for every topic, with no lineage read", async () => {
+    let lineageReads = 0;
+    server.events.on("request:start", ({ request }) => {
+      if (/\/api\/v1\/topics\/[^/]+\/ranges$/.test(new URL(request.url).pathname)) lineageReads += 1;
+    });
+    const { router } = open("/ranges?topic=orders&tab=blocked");
+    const list = await table("Blocked ranges");
+    const row = within(list).getByRole("row", { name: /orders\/1/ });
+    expect(row).toHaveTextContent("below quorum");
+    expect(row).toHaveTextContent("1/2");
+    expect(row).toHaveTextContent("unknown");
+    expect(row).toHaveTextContent("120+");
+    expect(screen.queryByRole("combobox", { name: "Topic" })).not.toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: /breadcrumb/i })).not.toHaveTextContent("orders");
+    await userEvent.click(within(list).getByRole("link", { name: "orders/1" }));
+    const sheet = await screen.findByRole("dialog", { name: "orders/1" });
+    const copies = within(sheet).getByRole("table", { name: "Replicas" });
+    expect(within(copies).getByRole("row", { name: /node-1/ })).toHaveTextContent("120");
+    expect(within(copies).getByRole("row", { name: /node-3/ })).toHaveTextContent("did not answer");
+    expect(within(sheet).getByText(/up to 15 seconds old/)).toBeInTheDocument();
+    expect(within(sheet).getByRole("link", { name: "See its lineage" })).toHaveAttribute(
+      "href",
+      "/ranges?topic=orders",
+    );
+    await userEvent.click(within(sheet).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?topic=orders&tab=blocked"));
+    expect(lineageReads).toBe(0);
+    server.events.removeAllListeners();
+  });
+
+  test("the counts say when there are more than the page", async () => {
+    const fenced = { ...first, range: 2, state: "fenced" as const };
+    const recovering = { ...first, range: 3, state: "recovering" as const };
+    server.use(
+      blocked([first, fenced, recovering], { total: { count: 250, relation: "gte" }, next_page_token: "next" }),
+    );
+    open("/ranges?tab=blocked");
+    await table("Blocked ranges");
+    expect(screen.getByText("250+")).toBeInTheDocument();
+    expect(screen.getAllByText("1+")).toHaveLength(2);
+  });
+
+  test("an exact count has no plus", async () => {
+    server.use(blocked([first], { total: { count: 1, relation: "eq" }, next_page_token: "" }));
+    open("/ranges?tab=blocked");
+    const list = await table("Blocked ranges");
+    expect(within(list).getAllByRole("row")).toHaveLength(2);
+    expect(screen.queryByText("1+")).not.toBeInTheDocument();
+  });
+
+  test("no blocked range says so", async () => {
+    server.use(blocked([], { total: { count: 0, relation: "eq" }, complete: true, unanswered_nodes: [] }));
+    open("/ranges?tab=blocked");
+    expect(await screen.findByText("No blocked ranges")).toBeInTheDocument();
+  });
+
+  test("a node that did not answer is named", async () => {
+    open("/ranges?tab=blocked");
+    await table("Blocked ranges");
+    expect(screen.getByText(/malachi@node-3/)).toBeInTheDocument();
+  });
+
+  test("a viewer sees the seal it cannot order, and a read-only token sees none", async () => {
+    server.use(answers("/api/v1/me", viewer));
+    const { unmount } = open("/ranges?tab=blocked");
+    const list = await table("Blocked ranges");
+    expect(within(list).getByRole("button", { name: "Seal" })).toHaveAttribute("aria-disabled", "true");
+    unmount();
+    server.use(answers("/api/v1/me", account({ role: "admin", read_only: true })));
+    open("/ranges?tab=blocked");
+    const again = await table("Blocked ranges");
+    expect(within(again).queryByRole("button", { name: "Seal" })).not.toBeInTheDocument();
+  });
+
+  test("a seal no one can order is inert, with the reason", async () => {
+    server.use(
+      answers("/api/v1/me", admin),
+      blocked([
+        { ...first, range: 2, state: "recovering" },
+        { ...first, range: 3, reason: "no_answer" },
+        { ...first, range: 4, accept_offset: null },
+      ]),
+    );
+    open("/ranges?tab=blocked");
+    const list = await table("Blocked ranges");
+    for (const [range, reason] of [
+      [2, "The cluster seals it on its own"],
+      [3, "Stop the silent node, then look again"],
+      [4, "No copy answered"],
+    ] as const) {
+      const seal = within(within(list).getByRole("row", { name: new RegExp(`orders/${range}\\b`) })).getByRole(
+        "button",
+        { name: `Seal orders/${range}` },
+      );
+      expect(seal).toHaveAttribute("aria-disabled", "true");
+      expect(seal).toHaveAccessibleDescription(reason);
+    }
+  });
+
+  test("the sheet names the groups ahead, and where each copy ends sorts by every column", async () => {
+    const ahead = {
+      ...first,
+      replicas: [
+        { node: "malachi@node-1", state: "ok", end_offset: 120, fenced: false },
+        { node: "malachi@node-2", state: "ok", end_offset: 118, fenced: true },
+        { node: "malachi@node-3", state: "unanswered", end_offset: null, fenced: null },
+      ],
+      groups_ahead: { count: 6, groups: [{ group: "billing", offset: 119 }] },
+    } satisfies BlockedRange;
+    server.use(blocked([ahead]));
+    open("/ranges?tab=blocked&range=orders/1");
+    const sheet = await screen.findByRole("dialog", { name: "orders/1" });
+    expect(within(sheet).getByText("billing")).toBeInTheDocument();
+    expect(within(sheet).getByText("…")).toBeInTheDocument();
+    const copies = within(sheet).getByRole("table", { name: "Replicas" });
+    expect(within(copies).getByRole("row", { name: /node-2/ })).toHaveTextContent("yes");
+    expect(within(copies).getByRole("row", { name: /node-1/ })).toHaveTextContent("no");
+    for (const header of within(copies).getAllByRole("columnheader")) {
+      const sort = within(header).queryByRole("button");
+      if (!sort) continue;
+      await userEvent.click(sort);
+      expect(header).toHaveAttribute("aria-sort", expect.stringMatching(/ascending|descending/));
+      expect(within(copies).getAllByRole("row")).toHaveLength(4);
+    }
+  });
+
+  test("what no copy could say is unknown, never zero", async () => {
+    const silent = {
+      ...first,
+      accept_offset: null,
+      next_offset: null,
+      acknowledged_loss: null,
+      records: null,
+      groups_ahead: { count: 1, groups: [{ group: "billing", offset: 3 }] },
+    } satisfies BlockedRange;
+    server.use(blocked([silent]));
+    open("/ranges?tab=blocked");
+    const list = await table("Blocked ranges");
+    const row = within(list).getByRole("row", { name: /orders\/1/ });
+    expect(within(row).getAllByText("unknown").length).toBeGreaterThanOrEqual(3);
+    await userEvent.click(within(list).getByRole("button", { name: /Records lost/ }));
+    expect(within(list).getAllByRole("row")).toHaveLength(2);
+    await userEvent.click(within(list).getByRole("link", { name: "orders/1" }));
+    const sheet = await screen.findByRole("dialog", { name: "orders/1" });
+    expect(within(sheet).getAllByText("unknown").length).toBeGreaterThanOrEqual(4);
+    expect(within(sheet).queryByText("…")).not.toBeInTheDocument();
+  });
+
+  test("a sheet with no group ahead shows none", async () => {
+    open("/ranges?tab=blocked&range=orders/1");
+    const sheet = await screen.findByRole("dialog", { name: "orders/1" });
+    expect(within(sheet).queryByText("Groups ahead")).not.toBeInTheDocument();
+  });
+
+  test("the sheet of a range that left the list says so", async () => {
+    open("/ranges?tab=blocked&range=orders/9");
+    expect(await screen.findByText("No longer blocked")).toBeInTheDocument();
+  });
+
+  test("a topic whose name holds a slash opens the right range", async () => {
+    const slashed = { ...first, topic: "team/orders", range: 4 };
+    server.use(blocked([first, slashed]));
+    open(`/ranges?tab=blocked&range=${encodeURIComponent("team/orders/4")}`);
+    expect(await screen.findByRole("dialog", { name: "team/orders/4" })).toBeInTheDocument();
+    expect(parseRangeName("team/orders/4")).toEqual({ topic: "team/orders", range: "4" });
+    expect(parseRangeName("orders")).toBeNull();
+    expect(parseRangeName("/4")).toBeNull();
+    expect(parseRangeName("orders/x")).toBeNull();
+    expect(rangeName(slashed)).toBe("team/orders/4");
+  });
+
+  test("what a seal cannot be had for", () => {
+    const i18n = { t: (key: string) => key } as Parameters<typeof unsealable>[1];
+    expect(unsealable(first, i18n)).toBeNull();
+    expect(unsealable({ ...first, state: "fenced" }, i18n)).toBeNull();
+    expect(unsealable({ ...first, state: "recovering" }, i18n)).toBe("seal.inert.recovering");
+    expect(unsealable({ ...first, reason: "no_answer" }, i18n)).toBe("seal.inert.no_answer");
+    expect(unsealable({ ...first, accept_offset: null }, i18n)).toBe("seal.inert.no_offset");
+  });
+});
+
 describe("Consumers", () => {
   test("only a row in view asks how far behind it is", async () => {
     let asked = 0;
@@ -770,9 +966,10 @@ describe("Signals", () => {
     const rows = within(signals).getAllByRole("row");
     expect(rows[1]).toHaveTextContent("A range does not accept records");
     expect(rows[1]).toHaveTextContent("orders:1:3");
+    // the blocked ranges of every topic, so the topic the signal names is not carried
     expect(within(rows[1] as HTMLElement).getByRole("link", { name: "Open the ranges" })).toHaveAttribute(
       "href",
-      "/ranges?topic=orders",
+      "/ranges?tab=blocked",
     );
     expect(screen.getByText(/Counters are judged over/)).toBeInTheDocument();
   });
@@ -789,6 +986,7 @@ describe("Signals", () => {
       "open_consumers",
       "open_policies",
       "open_ranges",
+      "open_blocked_ranges",
       "open_segments",
       "open_topics",
       "read_logs",
@@ -807,6 +1005,7 @@ describe("Signals", () => {
       "/consumers",
       "/topics?tab=policies",
       "/ranges",
+      "/ranges?tab=blocked",
       "/segments",
       "/topics",
     ]);
@@ -867,6 +1066,7 @@ describe("the lists", () => {
     ["/topics", "Topics"],
     ["/topics?tab=policies", "Policies"],
     ["/ranges?topic=orders", "Range lineage"],
+    ["/ranges?tab=blocked", "Blocked ranges"],
     ["/segments?topic=orders", "Segments"],
     ["/consumers", "Consumers"],
     ["/cluster", "Nodes"],

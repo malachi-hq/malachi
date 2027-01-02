@@ -48,6 +48,16 @@ export function consequenceText(item: Consequence, { t, tCount }: Translator): s
       return tCount("confirm.lockouts", item.count);
     case "rollback_floor":
       return t("confirm.rollback_floor", { floor: item.floor });
+    case "unknown_loss":
+      return t("confirm.unknown_loss");
+    case "offsets_declared_lost":
+      return tCount("confirm.offsets_declared_lost", item.count);
+    case "groups_beyond":
+      return tCount("confirm.groups_beyond", item.count, { names: named(item.names, item.count) });
+    case "groups_ahead":
+      return tCount("confirm.groups_ahead", item.count, { names: named(item.names, item.count) });
+    case "copies_fenced":
+      return t("confirm.copies_fenced", { nodes: item.nodes.join(", ") });
     case "warning":
       return item.text;
   }
