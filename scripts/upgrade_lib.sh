@@ -32,10 +32,11 @@ copy_working_tree() {
 tree_version() { grep '@version' "$1/mix.exs" | head -1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/'; }
 tree_pin() { sed -n 's/^  @code_version \([0-9][0-9]*\)$/\1/p' "$1/lib/malachi/cluster/machine_version.ex"; }
 
-# Builds image $1 from tree $2 and its own Dockerfile, so a release is built the way it was. $3 names it.
+# Builds image $1 from tree $2 and its own Dockerfile, so a release is built the way it was. $3 names it, and anything
+# after it goes to `docker build`.
 build_tree_image() {
   log="$WORK/build-$(basename "$2").log"
-  docker build -q -t "$1" -f "$2/benchmark/Dockerfile.loadtest" "$2" >"$log" 2>&1 ||
+  docker build -q -t "$1" "${@:4}" -f "$2/benchmark/Dockerfile.loadtest" "$2" >"$log" 2>&1 ||
     { tail -20 "$log"; abort_run "the $3 image did not build"; }
   OWN_IMAGES+=("$1")
 }

@@ -234,6 +234,21 @@ check('a fetch that waited in the queue goes by the clock it runs at, not the on
   }),
 );
 
+check('routes refused because a split is moving the topic hold the fetch, and are no error', () =>
+  withBroker(async (broker, make) => {
+    broker.write('t', 0, ['a']);
+    const f = make((router) => new Fetcher(router, conn));
+    const refresh = f.links.refresh.bind(f.links);
+    f.links.refresh = async () => ({ error: 'migrating' });
+    const held = await f.fetch('t');
+    assert.strictEqual(held.kind, 'held');
+    assert.ok(held.ms > 0 && held.ms <= 200, `held for ${held.ms} ms`);
+    f.links.refresh = refresh;
+    await tick(held.ms + 5);
+    assert.strictEqual((await f.fetch('t')).kind, 'ok');
+  }),
+);
+
 check('a closed fetcher answers what is still queued as closed, and opens no connection for it', () =>
   withBroker(async (broker, make) => {
     broker.write('t', 0, ['a']);

@@ -219,7 +219,8 @@ defmodule Malachi.Loadtest.ClientTest do
       for {api_key, failing, before} <- [
             {Wire.fetch_range_key(), :close, fn _stub -> :ok end},
             {Wire.fetch_range_key(), {:error, "stale_routes"}, fn _stub -> :ok end},
-            {Wire.topic_routes_key(), {:error, "metadata_unavailable"}, fn _stub -> :ok end}
+            {Wire.topic_routes_key(), {:error, "metadata_unavailable"}, fn _stub -> :ok end},
+            {Wire.topic_routes_key(), {:error, "migrating"}, fn _stub -> :ok end}
           ] do
         stub = steered(%{})
         client = stub_client(stub)
@@ -229,6 +230,23 @@ defmodule Malachi.Loadtest.ClientTest do
         assert {:ok, %{values: []}} = Client.read(client, "t", timeout_ms: 5_000), inspect(failing)
         assert StreamStub.fetched(stub) >= 1
       end
+    end
+
+    test "records produced while a split is moving their topic wait for its routes, for as long as it is bounded to" do
+      stub = steered(%{})
+      client = stub_client(stub)
+      StreamStub.set_override(stub, Wire.topic_routes_key(), {:error, "migrating"})
+      restore_after(stub, Wire.topic_routes_key(), 300)
+      assert Client.produce(client, "t", records(["a"]), 5_000) == {:ok, 1}
+
+      StreamStub.set_override(stub, Wire.topic_routes_key(), {:error, "migrating"})
+      started = System.monotonic_time(:millisecond)
+      assert {:error, %{acked: 0, failed: %{"migrating" => 1}}} = Client.produce(client, "t", records(["a"]), 100)
+      assert (System.monotonic_time(:millisecond) - started) in 4_900..9_000
+
+      # any other refusal is answered at once
+      StreamStub.set_override(stub, Wire.topic_routes_key(), {:error, "no_such_topic"})
+      assert {:error, %{failed: %{"no_such_topic" => 1}}} = Client.produce(client, "t", records(["a"]), 100)
     end
 
     test "a read waits out a primary it cannot connect to, the routes read again" do

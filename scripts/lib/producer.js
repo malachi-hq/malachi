@@ -185,7 +185,7 @@ class Producer {
     let lastRefusal = null;
     for (;;) {
       const now = monoMs();
-      const routed = await this._run(() => this.links.ensureRoutes(topic, now));
+      const routed = await this._run(() => this.links.awaitRoutes(topic, now));
       if (routed.error) return routed;
       const closed = this.router
         .routes(topic)
@@ -323,7 +323,7 @@ class Producer {
   // ---- routing records to ranges ----
 
   async _route(topic, entries, now) {
-    const routed = await this.links.ensureRoutes(topic, now);
+    const routed = await this.links.awaitRoutes(topic, now);
     if (routed.error) return this._emit([{ kind: 'failed', entries, reason: routed.error }]);
     await this._routeKnown(topic, entries, now, true, 'back');
   }
@@ -398,7 +398,7 @@ class Producer {
     const { topic, range } = lane;
     const where = this.router.addressOf(topic, range);
     if (where.error === 'unknown_topic') {
-      const routed = await this.links.ensureRoutes(topic, now);
+      const routed = await this.links.awaitRoutes(topic, now);
       return routed.error ? this._failBuffer(lane, routed.error, now) : this._open(lane, now);
     }
     // the range was retired (split or merged) since its records were buffered
@@ -497,7 +497,7 @@ class Producer {
     const entries = lane.buffer.flatMap((u) => u.entries);
     this.lanes.delete(laneKey(lane.topic, lane.range));
     // the records are older than anything the ranges they go to hold: in front of it
-    const routed = await this.links.ensureRoutes(lane.topic, now);
+    const routed = await this.links.awaitRoutes(lane.topic, now);
     if (routed.error) return this._emit([{ kind: 'failed', entries, reason: routed.error }]);
     await this._routeKnown(lane.topic, entries, now, true, 'front');
     await this._flush(now);

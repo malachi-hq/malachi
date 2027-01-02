@@ -1,0 +1,19 @@
+A read goes to the last segment that starts at or below the offset, even one that holds nothing. The race phase has
+to notice.
+diff --git a/lib/malachi/broker/segment_read.ex b/lib/malachi/broker/segment_read.ex
+--- a/lib/malachi/broker/segment_read.ex
++++ b/lib/malachi/broker/segment_read.ex
+@@ -252,9 +252,10 @@
+       # the greatest start misses a zero-length seal sharing a start with its successor: the zero-length
+       # one can win the sort, serves nothing, and `next_segment_above/2` (strictly greater) cannot see
+       # the successor, so the read answers :eof and the range's consumers wedge there permanently.
+-      case Enum.find(below, &serves?(&1, offset)) do
+-        nil -> next_segment_above(segments, offset)
+-        segment -> {:ok, segment}
++      # chaos mutation: no_zero_length_guard
++      case below do
++        [] -> next_segment_above(segments, offset)
++        [segment | _] -> {:ok, segment}
+       end
+     end
+   end

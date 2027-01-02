@@ -66,6 +66,24 @@
 # each group at equal applied indexes, so a control plane whose replicas diverged fails even with every node
 # healthy. See `ChaosChecker.ControlPlane`.
 #
+# retention modes (ChaosChecker.Retention): what scripts/docker-retention-chaos.sh asks. `verify-retention` and
+# `follow-retention` read over the wire like any client; the rest run in a VM of the cluster's distribution, as
+# control-plane does, and load scripts/retention_seam.exs into the nodes they ask.
+#   ... verify-retention <nodes> <hosts> <topic> <acked_file> <max_age_ms> <margin_ms> <held_at_ms> <min_due>
+#   ... follow-retention <hosts> <topic> <acked_file> <stop_file> <max_stall_ms>
+#   ... slow-group       <hosts> <topic> <group> <acked_file> <stop_file> <behind_ms>
+#   ... watch-retention  <nodes> <topic>,... <history_file> <stop_file>
+#   ... history          <history_file> <topic> <max_age_ms> <overdue_ms> <hole_allowed_ms>
+#   ... orphans          <nodes> <topic>,... none|some <budget_ms>
+#   ... seam-arm         <nodes> <topic> before_control_plane|before_replicas <budget_ms>
+#   ... seam-release     <nodes>
+#   ... open-head        <nodes> <topic>
+#   ... moved-by         <nodes> <vnode_count> <topic>,...
+#   ... clocks           <nodes>
+#   ... counters         <nodes>
+#   ... create-topics    <hosts> <topic>,...
+# `produce ... <acked_file> sent` writes the epoch millisecond each value was sent at after it, for the age arithmetic.
+#
 # records and lost modes: the single-copy phase of the storage drill. `records` writes what a copy serves, one
 # `offset value` line each, read without writing to the copy; `lost` compares a copy with what `records` wrote
 # before its tail rotted, given the stretches its seal declared lost, and writes the values held inside them,
@@ -1038,6 +1056,833 @@ defmodule ChaosChecker.ControlPlane do
   defp parse_options([unknown | _rest], _parsed), do: {:error, "unknown or incomplete option: #{inspect(unknown)}"}
 end
 
+defmodule ChaosChecker.Retention do
+  @moduledoc """
+  What the retention drill (scripts/docker-retention-chaos.sh) asks of a cluster that is deleting data on purpose.
+
+  "Every acknowledged record is readable", which `verify` checks, is false by design once retention runs. What holds
+  instead is narrower, and each part has its own check here:
+
+    * **What the policy still owes is readable** (`verify-retention`). A record is owed while it is younger than the
+      policy's age, and its age is counted from no later than when it was sent, since a segment is sealed after every
+      record in it was sent. The topic is put under a legal hold first, so nothing else expires while the scan runs and
+      the verdict does not depend on how long that takes: a record young when the hold was placed is owed for as long
+      as the hold stands.
+    * **What the control plane lists is readable** (`verify-retention` too): under the same hold, every sealed segment
+      listed before the scan is read at its full length, and every node holds its directory. This is what a delete the
+      control plane refused must not touch, whatever the age of the records.
+    * **No hole** (`history`): a segment that age removed while an older one of its range is still listed. Read from
+      what the observer (`watch-retention`) saw listed each second, since a hole may be gone by the end of a phase.
+    * **No orphan** (`orphans`): a segment directory on a node's disk whose segment the control plane does not list.
+    * **No wedged reader** (`follow-retention`) and **no skipped group** (`slow-group`).
+
+  Everything that needs the inside of a node is asked of scripts/retention_seam.exs, loaded into the node the first
+  time it is needed and again after the node restarts.
+  """
+
+  alias Malachi.Loadtest.Client
+  alias Malachi.Loadtest.Conn
+  alias Malachi.Loadtest.Fetcher
+  alias Malachi.Retention.Orphans
+  alias Malachi.Storage.Layout
+  alias Malachi.Wire
+
+  @seam ChaosRetentionSeam
+  @rpc_ms 20_000
+  # Spelled out: the seam, which is where these atoms come from otherwise, is not loaded in this VM.
+  @seam_points %{"before_control_plane" => :before_control_plane, "before_replicas" => :before_replicas}
+  @poll_ms 1_000
+  # Above the few readings an election can delay, and below the skew the drill gives a node.
+  @off_clock_ms 10_000
+  @arm_poll_ms 200
+  # One reading of the topic, and how many of them a value or a segment gets to show up in.
+  @scan_ms 60_000
+  @scans 3
+  # How long the reader that follows a topic reads before it looks at what was acknowledged meanwhile.
+  @follow_ms 2_000
+  # Between the two readings that compare a node's clocks with this machine's.
+  @clock_gap_ms 2_000
+
+  @typedoc "An `:rpc.call/5`."
+  @type rpc :: (node(), module(), atom(), [term()], timeout() -> term())
+
+  @typedoc "What a mode ends in: its exit status and what it prints."
+  @type outcome :: {0 | 1 | 2, [String.t()]}
+
+  # --- values and when they were sent ---
+
+  @doc "A line of the acknowledged file with the value and the epoch millisecond it was sent at."
+  @spec stamp_line({String.t(), integer()}) :: String.t()
+  def stamp_line({value, sent_ms}), do: "#{value} #{sent_ms}"
+
+  @doc "The `{value, sent_ms}` of such a file. A last line cut short by a run that was killed is left out."
+  @spec stamps(String.t()) :: [{String.t(), integer()}]
+  def stamps(text) do
+    for line <- complete_lines(text), [value, sent] <- [String.split(line, " ")], do: {value, String.to_integer(sent)}
+  end
+
+  defp complete_lines(text), do: text |> String.split("\n") |> Enum.drop(-1)
+
+  @doc """
+  The values the policy still owed at `held_at_ms`, when the hold on their topic was in place: those sent less than
+  `max_age_ms` before it, less `margin_ms` for the distance between the clocks involved.
+
+      iex> ChaosChecker.Retention.owed([{"c-1", 1_000}, {"c-2", 9_000}], 12_000, 10_000, 500)
+      MapSet.new(["c-2"])
+  """
+  @spec owed([{String.t(), integer()}], integer(), non_neg_integer(), non_neg_integer()) :: MapSet.t()
+  def owed(stamps, held_at_ms, max_age_ms, margin_ms),
+    do: for({value, sent_ms} <- stamps, sent_ms + max_age_ms - margin_ms > held_at_ms, into: MapSet.new(), do: value)
+
+  # --- what is listed, against what is read and what is on disk ---
+
+  @doc """
+  The ranges a scan read less of than `listing` (one topic as the seam's `snapshot/2` gives it) held in sealed
+  segments above the range's logical start: `{range, listed, read}` of each. `pages` is the scan's trace.
+  """
+  @spec unread([map()], map()) :: [{non_neg_integer(), pos_integer(), non_neg_integer()}]
+  def unread(pages, %{segments: segments, starts: starts}) do
+    read = Enum.reduce(pages, %{}, fn page, acc -> Map.update(acc, page.range, page.count, &(&1 + page.count)) end)
+
+    listed =
+      for %{state: :sealed} = segment <- segments, reduce: %{} do
+        acc -> Map.update(acc, segment.range, servable(segment, starts), &(&1 + servable(segment, starts)))
+      end
+
+    for {range, count} <- Enum.sort(listed), got = Map.get(read, range, 0), got < count, do: {range, count, got}
+  end
+
+  defp servable(segment, starts),
+    do: max(0, segment.start + segment.length - max(segment.start, Map.get(starts, segment.range, 0)))
+
+  @doc "The sealed segments of `listing` that hold records and whose directory some node lacks: `{directory, nodes}`."
+  @spec missing_copies(map(), %{node() => [String.t()]}) :: [{String.t(), [node()]}]
+  def missing_copies(%{topic: topic, segments: segments}, directories) do
+    for %{state: :sealed, length: length} = segment <- segments,
+        length > 0,
+        name = directory(topic, segment),
+        lacking = for({node, names} <- Enum.sort(directories), name not in names, do: node),
+        lacking != [],
+        do: {name, lacking}
+  end
+
+  defp directory(topic, %{range: range, seq: seq}), do: directory({{topic, range}, seq})
+  defp directory(id), do: "/" |> Layout.segment_directory(id) |> Path.basename()
+
+  @doc """
+  The names in `names` that are the directory of a segment of one of `topics` and that `listings` does not list. The
+  names have to be read before the listings: a segment is registered before its directory exists, so a directory
+  already there and not listed afterwards is one whose segment was deleted.
+  """
+  @spec orphans([String.t()], [String.t()], [map()]) :: [String.t()]
+  def orphans(names, topics, listings) do
+    listed =
+      for %{topic: topic, segments: segments} <- listings, s <- segments, into: MapSet.new(), do: directory(topic, s)
+
+    for name <- Enum.sort(names),
+        Enum.any?(Orphans.candidate_ids(name), &of_topic?(&1, topics)),
+        name not in listed,
+        do: name
+  end
+
+  defp of_topic?({{topic, _range}, _seq}, topics), do: topic in topics
+  defp of_topic?(_other, _topics), do: false
+
+  # --- the history of what was listed ---
+
+  @doc """
+  What changed in one reading, given the last one of each topic (`seen`, `%{}` at the start): the new `seen` and the
+  events, as they are written to the history file. A topic no node answered for is no reading of it, and a topic two
+  vnodes answered for (it is moving) lists what either does.
+  """
+  @spec observe(map(), [map()], integer()) :: {map(), [map()]}
+  def observe(seen, listings, at_ms) do
+    listings
+    |> Enum.group_by(& &1.topic)
+    |> Enum.sort()
+    |> Enum.reduce({seen, []}, fn {topic, copies}, {seen, events} ->
+      before = Map.get(seen, topic, %{vnode: nil, segments: %{}})
+      now = merge(copies)
+      changed = changes(topic, before, now)
+      {Map.put(seen, topic, now), events ++ Enum.map(changed, &Map.put(&1, "at", at_ms))}
+    end)
+  end
+
+  defp merge(copies) do
+    %{
+      vnode: copies |> Enum.map(& &1.vnode) |> Enum.sort() |> Enum.map_join("+", &to_string/1),
+      starts: copies |> Enum.map(& &1.starts) |> Enum.reduce(&Map.merge(&1, &2, fn _range, a, b -> max(a, b) end)),
+      # a copy that has the seal says more than one that does not
+      segments:
+        for copy <- copies, segment <- copy.segments, reduce: %{} do
+          acc -> Map.update(acc, {segment.range, segment.seq}, segment, &if(&1.state == :sealed, do: &1, else: segment))
+        end
+    }
+  end
+
+  defp changes(topic, before, now) do
+    vnode = if before.vnode == now.vnode, do: [], else: [%{"topic" => topic, "event" => "vnode", "vnode" => now.vnode}]
+
+    listed =
+      for {id, segment} <- Enum.sort(now.segments), Map.get(before.segments, id) != segment do
+        segment |> fields() |> Map.merge(%{"topic" => topic, "event" => "listed"})
+      end
+
+    gone =
+      for {id, segment} <- Enum.sort(before.segments), not is_map_key(now.segments, id) do
+        segment
+        |> fields()
+        |> Map.merge(%{"topic" => topic, "event" => "gone", "purged" => purged?(segment, now.starts)})
+      end
+
+    vnode ++ listed ++ gone
+  end
+
+  defp fields(segment) do
+    for key <- [:range, :seq, :state, :start, :length, :sealed_at], into: %{} do
+      value = Map.fetch!(segment, key)
+      {to_string(key), if(key == :state, do: to_string(value), else: value)}
+    end
+  end
+
+  # Wholly below where the topic was purged to: gone for the purge, whatever its age.
+  defp purged?(%{length: length} = segment, starts) when is_integer(length),
+    do: length > 0 and segment.start + length <= Map.get(starts, segment.range, 0)
+
+  defp purged?(_never_seen_sealed, _starts), do: false
+
+  @doc """
+  What `events` (a history, in order) say about `topic` under a policy of `max_age_ms`:
+
+    * `expired` and `purged`, how many segments went for each reason;
+    * `max_lag_ms`, the longest a segment stayed listed past its age before it went, and `kept_overdue`, how many
+      stayed past it by more than `overdue_ms`, gone or still listed at the last reading;
+    * `moves`, how many times another vnode came to hold the topic; `empty_sealed`, the segments sealed with no record;
+    * `off_clock`, the segments whose seal is stamped more than #{@off_clock_ms}ms from when it was first seen, which is
+      a node with a wrong clock having sealed them;
+    * `holes`: each segment that age removed while an older one of its range, already seen sealed and holding
+      records, stayed listed, with how long that lasted and whether the two seal times are `inverted`, which is what
+      clocks that disagree produce.
+  """
+  @spec history([map()], String.t(), non_neg_integer(), non_neg_integer()) :: map()
+  def history(events, topic, max_age_ms, overdue_ms) do
+    last = events |> Enum.map(& &1["at"]) |> Enum.max(fn -> 0 end)
+
+    blank = %{
+      listed: %{},
+      open: [],
+      holes: [],
+      lags: [],
+      purged: 0,
+      vnodes: [],
+      empty: MapSet.new(),
+      off_clock: MapSet.new()
+    }
+
+    ended =
+      events
+      |> Enum.filter(&(&1["topic"] == topic))
+      |> Enum.chunk_by(& &1["at"])
+      |> Enum.reduce(blank, &reading/2)
+
+    lags = for {segment, at} <- ended.lags, do: at - segment["sealed_at"] - max_age_ms
+    still = for {_id, %{"state" => "sealed"} = s} <- ended.listed, do: last - s["sealed_at"] - max_age_ms
+
+    %{
+      expired: length(ended.lags),
+      purged: ended.purged,
+      max_lag_ms: Enum.max(lags, fn -> 0 end),
+      kept_overdue: Enum.count(lags ++ still, &(&1 > overdue_ms)),
+      moves: max(0, length(ended.vnodes) - 1),
+      empty_sealed: MapSet.size(ended.empty),
+      off_clock: MapSet.size(ended.off_clock),
+      holes: Enum.sort_by(ended.holes ++ Enum.map(ended.open, &closed(&1, last)), &{&1.range, &1.older, &1.gone})
+    }
+  end
+
+  # The events of one reading together: what went in it went at once, so two neighbours that did leave no hole.
+  defp reading(events, state) do
+    listed = for %{"event" => "listed"} = e <- events, into: state.listed, do: {id(e), e}
+    gone = for %{"event" => "gone"} = e <- events, do: e
+    at = hd(events)["at"]
+    left = Map.drop(listed, Enum.map(gone, &id/1))
+
+    {closing, open} = Enum.split_with(state.open, &(not is_map_key(left, {&1.range, &1.older})))
+    aged = for %{"purged" => false, "sealed_at" => sealed_at} = e <- gone, is_integer(sealed_at), do: e
+    opening = for e <- aged, older <- older_than(left, e), do: hole(e, older, at)
+
+    %{
+      state
+      | listed: left,
+        open: open ++ opening,
+        holes: state.holes ++ Enum.map(closing, &closed(&1, at)),
+        lags: state.lags ++ Enum.map(aged, &{&1, at}),
+        purged: state.purged + Enum.count(gone, & &1["purged"]),
+        vnodes: state.vnodes ++ for(%{"event" => "vnode", "vnode" => vnode} <- events, do: vnode),
+        empty: for({id, %{"state" => "sealed", "length" => 0}} <- listed, into: state.empty, do: id),
+        off_clock: for(%{"event" => "listed"} = e <- events, off_clock?(e, at), into: state.off_clock, do: id(e))
+    }
+  end
+
+  defp id(event), do: {event["range"], event["seq"]}
+
+  # Seen sealed for the first time within a reading or two of the seal, unless the clock that stamped it is wrong.
+  defp off_clock?(%{"state" => "sealed", "sealed_at" => sealed_at}, at), do: abs(at - sealed_at) > @off_clock_ms
+  defp off_clock?(_not_sealed, _at), do: false
+
+  defp older_than(listed, gone) do
+    for {_id, %{"state" => "sealed", "length" => length} = segment} <- listed,
+        length > 0,
+        segment["range"] == gone["range"],
+        segment["start"] < gone["start"],
+        do: segment
+  end
+
+  defp hole(gone, older, at) do
+    %{
+      range: gone["range"],
+      gone: gone["seq"],
+      older: older["seq"],
+      opened_at: at,
+      inverted: older["sealed_at"] > gone["sealed_at"],
+      sealed_at: {older["sealed_at"], gone["sealed_at"]}
+    }
+  end
+
+  defp closed(hole, at), do: hole |> Map.put(:lasted_ms, at - hole.opened_at) |> Map.delete(:opened_at)
+
+  @doc """
+  The holes of a `history/4` that fail the invariant: one whose seal times are inverted at any length, since the clocks
+  caused it, and any other only past `allowed_ms`. A delete that failed is tried again on the next sweep, so a short
+  one comes and goes with no clock involved.
+  """
+  @spec failing_holes(map(), non_neg_integer()) :: [map()]
+  def failing_holes(%{holes: holes}, allowed_ms), do: Enum.filter(holes, &(&1.inverted or &1.lasted_ms > allowed_ms))
+
+  @doc "The report of a `history/4` on `topic`, ending in the verdict on its holes."
+  @spec history_lines(String.t(), map(), non_neg_integer()) :: [String.t()]
+  def history_lines(topic, history, allowed_ms) do
+    failing = failing_holes(history, allowed_ms)
+
+    summary =
+      "HISTORY topic=#{topic} expired=#{history.expired} purged=#{history.purged} max_lag_ms=#{history.max_lag_ms} " <>
+        "kept_overdue=#{history.kept_overdue} moves=#{history.moves} empty_sealed=#{history.empty_sealed} off_clock=#{history.off_clock} " <>
+        "holes=#{length(history.holes)}"
+
+    holes =
+      for hole <- history.holes do
+        {older_at, gone_at} = hole.sealed_at
+
+        "HOLE topic=#{topic} range=#{hole.range} gone=#{hole.gone} older=#{hole.older} lasted_ms=#{hole.lasted_ms} " <>
+          "inverted=#{hole.inverted} older_sealed_at=#{older_at} gone_sealed_at=#{gone_at}"
+      end
+
+    verdict =
+      cond do
+        failing == [] -> "HOLES OK topic=#{topic}"
+        Enum.all?(failing, & &1.inverted) -> "HOLES FAILED topic=#{topic} inverted=#{length(failing)} other=0"
+        true -> holes_failed(topic, failing)
+      end
+
+    [summary | holes] ++ [verdict]
+  end
+
+  defp holes_failed(topic, failing) do
+    inverted = Enum.count(failing, & &1.inverted)
+    "HOLES FAILED topic=#{topic} inverted=#{inverted} other=#{length(failing) - inverted}"
+  end
+
+  # --- the nodes ---
+
+  @doc """
+  Calls `function` of the seam on `node`, loading the module there when the node does not have it: the first time, and
+  after the node restarted. `{:error, reason}` when the node does not answer.
+  """
+  @spec ask(node(), atom(), [term()], rpc()) :: {:ok, term()} | {:error, term()}
+  def ask(node, function, args, rpc \\ &:rpc.call/5) do
+    case rpc.(node, @seam, function, args, @rpc_ms) do
+      {:badrpc, {:EXIT, {:undef, [{@seam, _, _, _} | _]}}} ->
+        with {:module, @seam} <- rpc.(node, :code, :load_binary, [@seam, ~c"retention_seam", seam()], @rpc_ms) do
+          answer(rpc.(node, @seam, function, args, @rpc_ms))
+        else
+          refused -> {:error, refused}
+        end
+
+      other ->
+        answer(other)
+    end
+  end
+
+  defp answer({:badrpc, reason}), do: {:error, reason}
+  defp answer(value), do: {:ok, value}
+
+  # Compiled once in this VM, which needs no copy of its own loaded. Under a lock: the nodes are asked all at once, each
+  # from a process of its own, and two compilations of one module at the same time fail.
+  defp seam do
+    :global.trans({{__MODULE__, :seam}, self()}, fn -> compiled_seam() end, [node()])
+  end
+
+  defp compiled_seam do
+    with nil <- :persistent_term.get({__MODULE__, :seam}, nil) do
+      [{@seam, bytecode}] = Code.compile_file(Path.join(__DIR__, "retention_seam.exs"))
+      :persistent_term.put({__MODULE__, :seam}, bytecode)
+      bytecode
+    end
+  end
+
+  # Every node at once, so one that is down costs the others nothing. Only the answers.
+  defp ask_all(nodes, function, args, rpc) do
+    nodes
+    |> Task.async_stream(&{&1, ask(&1, function, args, rpc)}, timeout: :infinity)
+    |> Enum.flat_map(fn
+      {:ok, {node, {:ok, value}}} -> [{node, value}]
+      {:ok, {_node, {:error, _reason}}} -> []
+    end)
+  end
+
+  @doc "The listings of `topics` over `nodes`, or `:unread` while some topic has none (its vnode has no leader)."
+  @spec listings([node()], [String.t()], rpc()) :: {:ok, [map()]} | :unread
+  def listings(nodes, topics, rpc \\ &:rpc.call/5) do
+    found = for {_node, listed} <- ask_all(nodes, :snapshot, [topics], rpc), listing <- listed, do: listing
+    if topics -- Enum.map(found, & &1.topic) == [], do: {:ok, found}, else: :unread
+  end
+
+  # --- the modes ---
+
+  @doc "Runs a mode of scripts/chaos_checker.exs (see its head) with its arguments as given on the command line."
+  @spec run(String.t(), [String.t()], rpc()) :: outcome()
+  def run(mode, args, rpc \\ &:rpc.call/5)
+
+  def run("history", [file, topic, max_age_ms, overdue_ms, allowed_ms], _rpc) do
+    history = file |> read_events() |> history(topic, int(max_age_ms), int(overdue_ms))
+    status = if failing_holes(history, int(allowed_ms)) == [], do: 0, else: 1
+    {status, history_lines(topic, history, int(allowed_ms))}
+  end
+
+  def run("verify-retention", [_nodes, _hosts, _topic, _file, _max_age, _margin, _held_at, _min_due] = args, rpc),
+    do: verify_retention(args, rpc)
+
+  def run("follow-retention", [hosts, topic, acked_file, stop_file, max_stall_ms], _rpc) do
+    state = %{read: MapSet.new(), caught_up_at: mono(), stall_ms: 0, max_stall_ms: int(max_stall_ms)}
+    reader = ChaosChecker.reader(ChaosChecker.router(hosts))
+    {reader, outcome} = follow(reader, topic, acked_file, stop_file, state)
+    Fetcher.close(reader)
+    outcome
+  end
+
+  def run("slow-group", [hosts, topic, group, acked_file, stop_file, behind_ms], _rpc) do
+    {host, port} = ChaosChecker.router(hosts).bootstrap
+
+    {:ok, client} = Client.connect([host: host, port: port] ++ ChaosChecker.conn_opts())
+    state = %{client: client, topic: topic, group: group, read: MapSet.new(), commits: 0, behind_ms: int(behind_ms)}
+    state = state |> join() |> first_commit() |> trail(stop_file)
+    Client.close(client)
+
+    acked = for {value, _sent} <- acked_file |> File.read!() |> stamps(), into: MapSet.new(), do: value
+    skipped = MapSet.difference(acked, state.read)
+    counts = "acked=#{MapSet.size(acked)} read=#{MapSet.size(state.read)} commits=#{state.commits}"
+
+    cond do
+      MapSet.size(acked) == 0 -> {1, ["GROUP VACUOUS topic=#{topic} nothing was acknowledged"]}
+      MapSet.size(skipped) == 0 -> {0, ["GROUP OK topic=#{topic} #{counts}"]}
+      true -> {1, ["GROUP FAILED topic=#{topic} #{counts} skipped #{ChaosChecker.describe(skipped)}"]}
+    end
+  end
+
+  def run("watch-retention", [nodes, topics, file, stop_file], rpc) do
+    nodes = nodes(nodes)
+    topics = split(topics)
+
+    File.open!(file, [:write, :utf8], fn out ->
+      readings = watch(nodes, topics, out, stop_file, rpc, %{}, 0)
+      {if(readings > 0, do: 0, else: 1), ["WATCH readings=#{readings}"]}
+    end)
+  end
+
+  def run("orphans", [nodes, topics, want, budget_ms], rpc) when want in ["none", "some"] do
+    started = mono()
+    poll_orphans(nodes(nodes), split(topics), want, started, started + int(budget_ms), rpc, MapSet.new())
+  end
+
+  def run("seam-arm", [nodes, topic, point, budget_ms], rpc) when is_map_key(@seam_points, point) do
+    nodes = nodes(nodes)
+
+    case poll_paused(nodes, topic, Map.fetch!(@seam_points, point), mono() + int(budget_ms), rpc) do
+      {:ok, line} ->
+        {0, [line]}
+
+      :timeout ->
+        ask_all(nodes, :release, [0], rpc)
+        {1, ["SEAM TIMEOUT topic=#{topic} point=#{point}: no expiry reached it in #{budget_ms}ms"]}
+    end
+  end
+
+  def run("seam-release", [nodes], rpc) do
+    ended = nodes |> nodes() |> ask_all(:release, [], rpc) |> Enum.filter(fn {_node, s} -> s.state == :done end)
+
+    case ended do
+      [] ->
+        {1, ["RELEASED none"]}
+
+      _ ->
+        {0,
+         for({node, s} <- ended, do: "RELEASED node=#{node} segment=#{directory(s.segment)} reply=#{inspect(s.reply)}")}
+    end
+  end
+
+  def run("open-head", [nodes, topic], rpc) do
+    answers = ask_all(nodes(nodes), :open_head, [topic], rpc)
+
+    if Enum.any?(answers, fn {_node, answer} -> answer == :ok end),
+      do: {0, ["HEAD OK topic=#{topic}"]},
+      else: {1, ["HEAD FAILED topic=#{topic} #{inspect(answers)}"]}
+  end
+
+  def run("moved-by", [nodes, count, topics], rpc) do
+    case ask_all(nodes(nodes), :moved_by, [split(topics), int(count)], rpc) do
+      [{_node, [topic | _]} | _] -> {0, ["MOVES #{topic}"]}
+      _none_or_unread -> {1, ["MOVES none"]}
+    end
+  end
+
+  def run("clocks", [nodes], rpc) do
+    nodes = nodes(nodes)
+    first = Map.new(nodes, &{&1, read_clock(&1, rpc)})
+    Process.sleep(@clock_gap_ms)
+    lines = for node <- nodes, do: clock_line(node, first[node], read_clock(node, rpc))
+    {if(Enum.any?(lines, &(&1 =~ "unread")), do: 1, else: 0), lines}
+  end
+
+  def run("counters", [nodes], rpc) do
+    nodes = nodes(nodes)
+    read = ask_all(nodes, :counters, [], rpc)
+
+    lines =
+      for {node, counters} <- read,
+          do: "COUNTERS node=#{node} " <> Enum.map_join(Enum.sort(counters), " ", fn {key, n} -> "#{key}=#{n}" end)
+
+    {if(length(read) == length(nodes), do: 0, else: 1), lines}
+  end
+
+  def run("create-topics", [hosts, topics], _rpc) do
+    {host, port} = ChaosChecker.router(hosts).bootstrap
+    {:ok, client} = Client.connect([host: host, port: port] ++ ChaosChecker.conn_opts())
+    answers = for topic <- split(topics), do: {topic, Client.create_topic(client, topic, 8)}
+    Client.close(client)
+    refused = for {topic, answer} <- answers, answer != :ok, do: "TOPIC #{topic} #{inspect(answer)}"
+    {if(refused == [], do: 0, else: 1), refused ++ ["TOPICS created=#{length(answers) - length(refused)}"]}
+  end
+
+  def run(mode, args, _rpc), do: {2, ["#{mode}: wrong arguments #{inspect(args)} (see the head of chaos_checker.exs)"]}
+
+  # --- verify-retention ---
+
+  @doc """
+  The `verify-retention` mode: what the policy still owed when the hold was placed is read, and so is everything the
+  control plane lists. `opts` are `drain/3`'s, for the tests.
+  """
+  @spec verify_retention([String.t()], rpc(), keyword()) :: outcome()
+  def verify_retention([nodes, hosts, topic, file, max_age, margin, held_at, min_due], rpc, opts \\ []) do
+    owed = file |> File.read!() |> stamps() |> owed(int(held_at), int(max_age), int(margin))
+
+    if MapSet.size(owed) < int(min_due) do
+      {1, ["RETENTION VACUOUS topic=#{topic} owed=#{MapSet.size(owed)} needed=#{min_due}"]}
+    else
+      context = %{
+        nodes: nodes(nodes),
+        router: ChaosChecker.router(hosts),
+        topic: topic,
+        owed: owed,
+        rpc: rpc,
+        opts: opts
+      }
+
+      verify(context, owed, @scans)
+    end
+  end
+
+  # A value read by any scan was readable, so what is missing only shrinks; what is listed is judged by each scan on
+  # its own, against what was listed before it. Under the hold nothing leaves, so a second scan can only clear a lag.
+  defp verify(%{nodes: nodes, topic: topic, owed: owed, rpc: rpc} = context, missing, scans) do
+    case await_listing(nodes, topic, mono() + @scan_ms, rpc) do
+      {:ok, [listing | _]} ->
+        {missing, scan} = scan(context, missing)
+        copies = missing_copies(listing, Map.new(ask_all(nodes, :directories, [], rpc)))
+
+        case problems(missing, scan, listing, copies) do
+          [] -> {0, [verify_line("OK", topic, owed, listing, scan)]}
+          _again when scans > 1 -> verify(context, missing, scans - 1)
+          problems -> {1, problems ++ [verify_line("FAILED", topic, owed, listing, scan)]}
+        end
+
+      :unread ->
+        {1, ["RETENTION UNREAD topic=#{topic} no node answered for it"]}
+    end
+  end
+
+  defp scan(%{router: router, topic: topic, opts: opts}, owed) do
+    reader = ChaosChecker.reader(router)
+    opts = [deadline: mono() + @scan_ms, on_error: &throw({:refused, &1})] ++ opts
+
+    try do
+      {values, _reader, scan} = ChaosChecker.read_on(reader, topic, opts)
+      {MapSet.difference(owed, values), scan}
+    catch
+      {:refused, reason} -> {owed, %{status: {:refused, reason}, pages: []}}
+    after
+      Fetcher.close(reader)
+    end
+  end
+
+  defp problems(missing, scan, listing, copies) do
+    lost = if MapSet.size(missing) == 0, do: [], else: ["OWED unreadable: #{ChaosChecker.describe(missing)}"]
+    gone = for {name, nodes} <- copies, do: "LISTED #{name} has no directory on #{Enum.join(nodes, ",")}"
+    unread = for {range, n, got} <- unread(scan.pages, listing), do: "LISTED range=#{range} sealed=#{n} read=#{got}"
+    cut = if scan.status == :settled, do: [], else: ["SCAN not finished: #{inspect(scan.status)}"]
+    lost ++ gone ++ unread ++ cut
+  end
+
+  defp verify_line(verdict, topic, owed, listing, scan) do
+    sealed = Enum.count(listing.segments, &(&1.state == :sealed))
+    read = scan.pages |> Enum.map(& &1.count) |> Enum.sum()
+    "RETENTION #{verdict} topic=#{topic} owed=#{MapSet.size(owed)} read=#{read} listed_sealed=#{sealed}"
+  end
+
+  defp await_listing(nodes, topic, deadline, rpc) do
+    with :unread <- listings(nodes, [topic], rpc) do
+      if mono() < deadline do
+        Process.sleep(@poll_ms)
+        await_listing(nodes, topic, deadline, rpc)
+      else
+        :unread
+      end
+    end
+  end
+
+  # --- follow-retention ---
+
+  # Reads in stretches, and asks after each whether the last value acknowledged before it was read by its end. Measured
+  # against the acknowledgements, so a producer that stopped for a while is not a reader that did.
+  defp follow(reader, topic, acked_file, stop_file, state) do
+    stop? = File.exists?(stop_file)
+    target = last_acked(acked_file)
+    opts = [deadline: mono() + @follow_ms, settle_ms: 500, on_error: &throw({:refused, &1})]
+    {values, reader, _scan} = ChaosChecker.read_on(reader, topic, opts)
+    state = %{state | read: MapSet.union(state.read, values)}
+    behind_ms = mono() - state.caught_up_at
+    caught_up? = target == nil or MapSet.member?(state.read, target)
+    state = if caught_up?, do: caught_up(state, behind_ms), else: state
+
+    cond do
+      not caught_up? and behind_ms > state.max_stall_ms ->
+        {reader, {1, ["FOLLOW FAILED topic=#{topic} stuck #{behind_ms}ms before #{target}, #{follow_counts(state)}"]}}
+
+      stop? and caught_up? and target != nil ->
+        {reader, {0, ["FOLLOW OK topic=#{topic} #{follow_counts(state)}"]}}
+
+      stop? and caught_up? ->
+        {reader, {1, ["FOLLOW VACUOUS topic=#{topic} nothing was acknowledged"]}}
+
+      true ->
+        follow(reader, topic, acked_file, stop_file, state)
+    end
+  catch
+    {:refused, reason} -> {reader, {1, ["FOLLOW FAILED topic=#{topic} a read was refused: #{inspect(reason)}"]}}
+  end
+
+  # A stretch is as long as the reader takes, so only what exceeds one counts as time spent behind.
+  defp caught_up(state, behind_ms),
+    do: %{state | caught_up_at: mono(), stall_ms: max(state.stall_ms, max(0, behind_ms - @follow_ms))}
+
+  defp follow_counts(state), do: "read=#{MapSet.size(state.read)} largest_stall_ms=#{state.stall_ms}"
+
+  defp last_acked(file) do
+    with {:ok, text} <- File.read(file), [_ | _] = lines <- complete_lines(text) do
+      lines |> List.last() |> String.split(" ") |> hd()
+    else
+      _nothing_yet -> nil
+    end
+  end
+
+  # --- slow-group ---
+
+  defp join(%{client: client} = state) do
+    {:ok, assignment} = Client.join(client, state.topic, state.group, "slow")
+    Map.put(state, :assignment, assignment)
+  end
+
+  # Commits before anything can expire: a group the topic does not know yet pins nothing.
+  defp first_commit(state) do
+    state = read_and_commit(state)
+
+    if MapSet.size(state.read) == 0 do
+      Process.sleep(@poll_ms)
+      first_commit(state)
+    else
+      state
+    end
+  end
+
+  # Each time as far behind as the drill asked, until a read that began after the producer had stopped.
+  defp trail(state, stop_file) do
+    state = stay_behind(state, mono() + state.behind_ms)
+    stop? = File.exists?(stop_file)
+    state = read_and_commit(state)
+    if stop?, do: state, else: trail(state, stop_file)
+  end
+
+  defp stay_behind(state, until) do
+    left = until - mono()
+
+    if left <= 0 do
+      state
+    else
+      Process.sleep(min(left, div(state.assignment.session_ms, 3)))
+      state |> heartbeat() |> stay_behind(until)
+    end
+  end
+
+  defp heartbeat(%{client: client, assignment: assignment} = state) do
+    req = %{topic: state.topic, group: state.group, member: "slow", generation: assignment.generation}
+    key = Wire.group_heartbeat_key()
+
+    case Conn.request(client.conn, key, key, Wire.encode_group_heartbeat_req(req)) do
+      {:ok, 0, _assignment, _conn} -> state
+      _superseded_or_forgotten -> join(state)
+    end
+  end
+
+  defp read_and_commit(%{client: client, assignment: assignment} = state) do
+    opts = [start_from: {:committed, state.group}, ranges: assignment.ranges, timeout_ms: @scan_ms]
+    {:ok, %{values: values, positions: positions}} = Client.read(client, state.topic, opts)
+    state = %{state | read: Enum.into(values, state.read)}
+
+    if values == [] do
+      state
+    else
+      :ok = Client.commit(client, state.topic, state.group, "slow", assignment.generation, positions)
+      %{state | commits: state.commits + 1}
+    end
+  end
+
+  # --- watch-retention ---
+
+  defp watch(nodes, topics, out, stop_file, rpc, seen, readings) do
+    if File.exists?(stop_file) do
+      readings
+    else
+      found = for {_node, listed} <- ask_all(nodes, :snapshot, [topics], rpc), listing <- listed, do: listing
+      {seen, events} = observe(seen, found, System.os_time(:millisecond))
+      Enum.each(events, &IO.puts(out, Jason.encode!(&1)))
+      Process.sleep(@poll_ms)
+      watch(nodes, topics, out, stop_file, rpc, seen, readings + if(found == [], do: 0, else: 1))
+    end
+  end
+
+  defp read_events(file), do: file |> File.read!() |> complete_lines() |> Enum.map(&Jason.decode!/1)
+
+  # --- orphans ---
+
+  # Every node has to answer, and every topic has to be listed, for a reading to say there is none.
+  defp poll_orphans(nodes, topics, want, started, deadline, rpc, found) do
+    names = ask_all(nodes, :directories, [], rpc)
+
+    reading =
+      with true <- length(names) == length(nodes), {:ok, listings} <- listings(nodes, topics, rpc) do
+        {:ok, for({node, names} <- names, name <- orphans(names, topics, listings), do: {node, name})}
+      else
+        _unread -> :unread
+      end
+
+    now = if match?({:ok, _}, reading), do: elem(reading, 1), else: []
+    found = Enum.into(now, found)
+    counts = "found=#{MapSet.size(found)} left=#{length(now)} after_ms=#{mono() - started}"
+    settled? = reading != :unread and now == [] == (want == "none")
+
+    cond do
+      settled? ->
+        {0, ["ORPHANS OK want=#{want} #{counts}"]}
+
+      mono() < deadline ->
+        Process.sleep(@poll_ms)
+        poll_orphans(nodes, topics, want, started, deadline, rpc, found)
+
+      reading == :unread ->
+        {1, ["ORPHANS UNREAD want=#{want} #{counts}"]}
+
+      true ->
+        {1, for({node, name} <- now, do: "ORPHAN node=#{node} #{name}") ++ ["ORPHANS FAILED want=#{want} #{counts}"]}
+    end
+  end
+
+  # --- the seam ---
+
+  # Armed again on every turn: a node that gains the topic's vnode starts a coordinator with the function of the build.
+  defp poll_paused(nodes, topic, point, deadline, rpc) do
+    ask_all(nodes, :arm, [topic, point], rpc)
+    paused = for {node, %{state: :paused} = s} <- ask_all(nodes, :status, [], rpc), do: {node, s}
+
+    with [{node, status} | _] <- paused, {:ok, line} <- paused_line(nodes, topic, node, status, rpc) do
+      ask_all(List.delete(nodes, node), :release, [0], rpc)
+      {:ok, line}
+    else
+      _not_yet ->
+        if mono() < deadline do
+          Process.sleep(@arm_poll_ms)
+          poll_paused(nodes, topic, point, deadline, rpc)
+        else
+          :timeout
+        end
+    end
+  end
+
+  # What is true while the expiry is stopped: who stopped, who still holds the segment, and whether it is listed.
+  defp paused_line(nodes, topic, node, status, rpc) do
+    name = directory(status.segment)
+    held_by = for {holder, names} <- ask_all(nodes, :directories, [], rpc), name in names, do: holder
+
+    with {:ok, listings} <- listings(nodes, [topic], rpc) do
+      listed? = Enum.any?(for(%{segments: segments} <- listings, s <- segments, do: directory(topic, s)), &(&1 == name))
+
+      {:ok,
+       "PAUSED node=#{node} segment=#{name} replicas=#{Enum.join(status.replicas, ",")} " <>
+         "held_by=#{Enum.join(held_by, ",")} listed=#{listed?}"}
+    end
+  end
+
+  # --- clocks ---
+
+  defp read_clock(node, rpc) do
+    before = System.os_time(:millisecond)
+
+    with {:ok, clocks} <- ask(node, :clocks, [], rpc) do
+      {:ok, Map.put(clocks, :here, div(before + System.os_time(:millisecond), 2))}
+    end
+  end
+
+  @doc """
+  One node's clocks against this machine's: how far its two wall clocks and its file times are, and how much its
+  monotonic clock drifted over the time between the two readings.
+  """
+  @spec clock_line(node(), term(), term()) :: String.t()
+  def clock_line(node, {:ok, first}, {:ok, second}) do
+    drift = second.monotonic - first.monotonic - (second.here - first.here)
+
+    "CLOCK node=#{node} offset_ms=#{second.system - second.here} os_offset_ms=#{second.os - second.here} " <>
+      "file_offset_ms=#{second.file - second.here} monotonic_drift_ms=#{drift}"
+  end
+
+  def clock_line(node, _first, _second), do: "CLOCK node=#{node} unread"
+
+  # --- arguments ---
+
+  # Node names are turned into atoms, which is safe here: they come from the drill, not from a client.
+  defp nodes(names), do: names |> split() |> Enum.map(&String.to_atom/1)
+  defp split(names), do: String.split(names, ",", trim: true)
+  defp int(text), do: String.to_integer(text)
+  defp mono, do: System.monotonic_time(:millisecond)
+end
+
 defmodule ChaosChecker do
   alias Malachi.Keyspace
   alias Malachi.Loadtest.Conn
@@ -1089,17 +1934,15 @@ defmodule ChaosChecker do
   # as long as it kept producing. Generous next to the drill's few thousand records read 500 at a time.
   @verify_scan_ms 60_000
 
-  def main(["produce", hosts, topic, duration_s, acked_file]) do
-    hosts = parse_hosts(hosts)
-    deadline = System.monotonic_time(:millisecond) + String.to_integer(duration_s) * 1000
-    {:ok, out} = File.open(acked_file, [:write])
+  @retention_modes ~w(verify-retention follow-retention slow-group watch-retention history orphans seam-arm
+                      seam-release open-head moved-by clocks counters create-topics)
 
-    {router, conn} = stream_router(hosts, deadline)
-    ensure_topic(conn, topic)
-    Conn.close(conn)
-    produced = produce_window(router, topic, deadline, &IO.write(out, &1 <> "\n"))
-    IO.puts("produced #{produced} values; done")
-  end
+  def main(["produce", hosts, topic, duration_s, acked_file]),
+    do: produce(hosts, topic, duration_s, acked_file, & &1, [])
+
+  # As above, each value followed by when it was sent.
+  def main(["produce", hosts, topic, duration_s, acked_file, "sent"]),
+    do: produce(hosts, topic, duration_s, acked_file, &ChaosChecker.Retention.stamp_line/1, stamped: true)
 
   def main(["verify", hosts, topic, acked_file]), do: verify(hosts, topic, acked_file, MapSet.new())
 
@@ -1218,8 +2061,16 @@ defmodule ChaosChecker do
     end
   end
 
+  def main([mode | args]) when mode in @retention_modes do
+    case ChaosChecker.Retention.run(mode, args) do
+      {status, lines} ->
+        Enum.each(lines, &IO.puts/1)
+        System.halt(status)
+    end
+  end
+
   def main(_argv) do
-    IO.puts("usage: chaos_checker.exs produce  <hosts> <topic> <duration_s> <acked_file>")
+    IO.puts("usage: chaos_checker.exs produce  <hosts> <topic> <duration_s> <acked_file> [sent]")
     IO.puts("       chaos_checker.exs verify   <hosts> <topic> <acked_file> [allow=<file>]")
     IO.puts("       chaos_checker.exs topology <hosts> <topic>")
     IO.puts("       chaos_checker.exs records  <copy_dir> <out_file>")
@@ -1233,8 +2084,33 @@ defmodule ChaosChecker do
       "       chaos_checker.exs control-plane <node>,<node>... [--project all|topics] [--attempts N] [--interval-ms N]"
     )
 
+    IO.puts("       chaos_checker.exs #{Enum.join(@retention_modes, "|")} (see the head of this file)")
     System.halt(2)
   end
+
+  defp produce(hosts, topic, duration_s, acked_file, line, opts) do
+    hosts = parse_hosts(hosts)
+    deadline = System.monotonic_time(:millisecond) + String.to_integer(duration_s) * 1000
+    {:ok, out} = File.open(acked_file, [:write])
+
+    {router, conn} = stream_router(hosts, deadline)
+    ensure_topic(conn, topic)
+    Conn.close(conn)
+    produced = produce_window(router, topic, deadline, &IO.write(out, line.(&1) <> "\n"), opts)
+    IO.puts("produced #{produced} values; done")
+  end
+
+  @doc "A router read from the first of `hosts` (`host1,host2`) that serves, for the modes of other modules here."
+  @spec router(String.t(), pos_integer()) :: Router.t()
+  def router(hosts, budget_ms \\ 30_000) do
+    {router, conn} = stream_router(parse_hosts(hosts), System.monotonic_time(:millisecond) + budget_ms)
+    Conn.close(conn)
+    router
+  end
+
+  @doc "The credentials every mode connects with."
+  @spec conn_opts() :: keyword()
+  def conn_opts, do: @conn_opts
 
   defp verify(hosts, topic, acked_file, allowed) do
     hosts = parse_hosts(hosts)
@@ -1859,12 +2735,21 @@ defmodule ChaosChecker do
   """
   @spec read_topic(Router.t(), String.t(), integer()) :: {MapSet.t(), Router.t(), map()}
   def read_topic(router, topic, deadline) do
-    older = {@older_fetch_range_key, &page_of_older_release/1}
-    reader = Fetcher.new(router, @conn_opts, at_tail: :wait, max: @page_records, older: older)
-    {values, reader, scan} = drain(read_page(topic), reader, deadline: deadline)
+    {values, reader, scan} = read_on(reader(router), topic, deadline: deadline)
     Fetcher.close(reader)
     {values, reader.router, scan}
   end
+
+  @doc "A reader of a topic from the start, for `read_on/3`. Closed with `Malachi.Loadtest.Fetcher.close/1`."
+  @spec reader(Router.t()) :: Fetcher.t()
+  def reader(router) do
+    older = {@older_fetch_range_key, &page_of_older_release/1}
+    Fetcher.new(router, @conn_opts, at_tail: :wait, max: @page_records, older: older)
+  end
+
+  @doc "One `drain/3` of `topic` by `reader`, from where it stopped, with that function's options."
+  @spec read_on(Fetcher.t(), String.t(), keyword()) :: {MapSet.t(), Fetcher.t(), map()}
+  def read_on(reader, topic, opts), do: drain(read_page(topic), reader, opts)
 
   @doc """
   The payload of a page as releases before 0.30.0 answer a `fetch_range`, as the page this tree's client reads: the same
@@ -1920,6 +2805,11 @@ defmodule ChaosChecker do
   present twice, both fine. At the deadline no new value goes out, and the appends still in flight get
   `#{@final_acks_ms}`ms to be answered. Returns how many values it handed out.
 
+  With `stamped: true`, `acked` is handed `{value, sent_ms}` instead: the epoch millisecond its append was sent at,
+  which is its acknowledgement less the latency the producer measured. A record's age counts from no later than that,
+  since it is stored before it is acknowledged, so an age judged by the acknowledgement would call an expired record
+  lost.
+
   Every `:progress_ms` (#{@progress_ms} unless given), and once at the end, it hands `:report` (`IO.puts/1`
   unless given) a `PRODUCE` line: the values handed out and acknowledged so far, those waiting to be sent
   again, what routing did (`Malachi.Loadtest.Producer.stats/1`, counted from the start), the records
@@ -1931,6 +2821,7 @@ defmodule ChaosChecker do
   """
   @spec produce_window(Router.t(), String.t(), integer(), (String.t() -> any()), keyword()) :: non_neg_integer()
   def produce_window(router, topic, deadline, acked, opts \\ []) do
+    stamped? = Keyword.get(opts, :stamped, false)
     report = Keyword.get(opts, :report, &IO.puts/1)
     progress_ms = Keyword.get(opts, :progress_ms, @progress_ms)
     producer = Producer.new(router, @conn_opts, max_inflight: @inflight, label: "malachi-chaos-checker")
@@ -1953,7 +2844,8 @@ defmodule ChaosChecker do
       producer: producer,
       topic: topic,
       deadline: deadline,
-      acked: acked,
+      # what `acked` is given: the value, or with `:stamped` the value and when it was sent
+      acked: if(stamped?, do: acked, else: fn {value, _sent_ms} -> acked.(value) end),
       next: 1,
       pending: [],
       due: now,
@@ -2040,8 +2932,9 @@ defmodule ChaosChecker do
   defp take_events(state, events) do
     Enum.reduce(events, state, fn
       # Confirmed by the cluster: this write must now survive anything the chaos does.
-      {:acked, entries, _latency_us}, state ->
-        Enum.each(entries, fn {value, _record} -> state.acked.(value) end)
+      {:acked, entries, latency_us}, state ->
+        sent_ms = System.os_time(:millisecond) - div(latency_us, 1_000)
+        Enum.each(entries, fn {value, _record} -> state.acked.({value, sent_ms}) end)
         %{state | acked_count: state.acked_count + length(entries)}
 
       # Refused, or in flight on a dropped connection: sent again, and counted by the reason it came with.

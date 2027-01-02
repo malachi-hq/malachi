@@ -13,8 +13,8 @@ defmodule Malachi.Cluster.SelfHealing do
 
   Only **sealed** segments are handled here: their offset range `[start_offset, start_offset +
   length)` is fixed, so a backfill is a well-defined copy. The active segment grows as it is
-  written, so a follower that falls behind on it rejoins via the write-path catch-up trigger (a
-  separate slice) rather than a one-shot backfill.
+  written, so a follower that falls behind on it rejoins via the write-path catch-up, or via
+  `Malachi.Cluster.StalledFollower` when nothing is written, rather than a one-shot backfill.
 
   Brokers are `Malachi.Cluster.ReplicationServer` references. The live-broker set is supplied by
   the caller (membership is a separate concern); a segment whose every replica is dead cannot be

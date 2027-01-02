@@ -733,6 +733,13 @@ segment follows it in its range, produce comes back, the node logged the seal, t
 every record it held outside the declared stretches with the same value and nothing inside them, and a
 full read misses no acknowledged write except those the seal declared lost.
 
+`scripts/docker-retention-chaos.sh` certifies the deletes: a broker killed between the two deletes of an expiry leaves no
+directory behind, a delete the control plane refuses costs no record, a consumer group the policy waits for is never
+skipped, and expiry racing purges, a time roll and a reshard leaves every listed segment readable. It also runs a node
+with a wrong clock, which today makes age retention delete segments of a range out of order: keep the brokers' clocks
+synchronized. Run it after touching retention, the orphan sweep, purges or the time roll. See
+[Running the chaos drills](running-chaos-drills.md#retention).
+
 `scripts/docker-config-chaos.sh` certifies config deployments, the way this repo deploys them (one
 image, config via env): a harmless setting is rolled across the nodes one at a time, requiring the
 checker's acks to keep flowing between every step and the new value to be effective on all three

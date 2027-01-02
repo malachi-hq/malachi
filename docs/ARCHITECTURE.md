@@ -199,6 +199,12 @@ answers `{:error, :migrating}` to a command on a topic of the arc that it does n
 gossiped ring lags behind the split therefore cannot create a topic there, open a group or commit a
 position: the client retries until the broker has the new ring. A split that is undone gives the arc back.
 
+The recorded arcs also tell that broker what its own reads mean. The vnode it asks no longer holds the moved topics,
+which looks the same as their having been deleted, so a request for the routes of one is answered `:migrating`
+(`Malachi.Routing.read_topic_metadata/1`), and the broker's metadata cache keeps what it had of them until the new
+ring arrives (`Malachi.Cluster.DSRSM.retain_ceded/2`), when they move to their new vnode in the cache as well. Without
+that, appends to a healthy topic are refused for as long as the broker's ring is behind.
+
 Two things it does not cover. A vnode knows only the arcs it ceded, not the one it owns, so a command sent to
 a vnode that never owned the topic is still applied. And a vnode ceded nothing in a split made before
 machine version 13, or while an upgrade to it was not finalized (the split logs a warning then).
@@ -301,7 +307,9 @@ A produce is acknowledged once a strict majority of the segment's replicas has f
 `Malachi.Cluster.ReplicaTracker.quorum_size/1` is `div(n, 2) + 1`, and `Malachi.Cluster.ReplicationServer`
 replies to the producer as soon as `Malachi.Cluster.ReplicaTracker.committed?/2` covers the batch's last
 offset. Producer streams follow the same rule. With three replicas an ack means at least two copies are on
-disk; the third keeps up through the next pushes or through catch-up.
+disk; the third keeps up through the next pushes or through catch-up. A follower that was down for the last
+pushes of a segment nothing writes to any more has no next push: the healing pass finds its copy behind the
+primary's at the same place twice in a row and asks it to catch up (`Malachi.Cluster.StalledFollower`).
 
 - **What it guarantees.** An acknowledged record survives the loss of up to ⌊(N-1)/2⌋ replicas, so with
   three replicas any one node. When a primary fails, its segment is sealed at the highest durable end among
@@ -753,6 +761,13 @@ downgrade in guarantees, and it is accepted explicitly. The substitutes, and the
   disk that failed. The drill's filled-volume event certifies that the node survives it. One deliberate limit remains, tracked as a roadmap item: **damage found by reading a
   primary copy** (corruption rather than a failed operation) does not take the copy out of service, so
   it still needs seal-on-failure of its own, and the corruption events always damage followers.
+- **Retention certification**: delivered as `scripts/docker-retention-chaos.sh`. The deletes of a three-node cluster run
+  with a broker killed between the two deletes of an expiry, a hold placed under one already decided, a consumer group
+  behind the policy, a reshard, purges and a time roll at once, and one node's clock wrong. It certifies what retention
+  still promises: what the policy owes and what the control plane lists is readable, no directory outlives its segment, no
+  listed group is skipped, and no segment leaves before an older one of its range. That last one is a known failure while
+  one node's clock is wrong, since a seal takes its time from the broker that records it. Mutations of the broker prove that each
+  phase notices its guard missing.
 - **Config-deployment certification** (the "deployments... and even config deployments" scenarios):
   delivered as `scripts/docker-config-chaos.sh`. A harmless config change is rolled node by node
   under traffic (availability must hold between steps and the new value must take effect), and a

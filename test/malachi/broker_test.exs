@@ -3463,6 +3463,22 @@ defmodule Malachi.BrokerTest do
       # authoritative, or a dropped topic would live in the cache forever.
       assert Broker.active_range_ids(Broker.put_cache(broker, emptied, []), "events") == []
     end
+
+    test "a refresh that reads a vnode without the topic a split took keeps taking the producer's keys" do
+      {broker, root_id} = broker_with_topic("events")
+      {:ok, vnode} = DSRSM.vnode_for(broker.dsrsm, "events")
+      records = [Record.new("v", key: "k")]
+      assert Broker.keys_in_range?(broker, root_id, records)
+
+      gone = %{broker.dsrsm | vnodes: Map.put(broker.dsrsm.vnodes, vnode, Metadata.new())}
+      size = 4_294_967_296
+      at = :erlang.phash2("events", size)
+      ceded = %{gone | ceded: %{vnode => [{at - 1, at, size}]}}
+
+      # without the arc it is a topic that was deleted, whose producer is refused
+      refute broker |> Broker.put_cache(gone) |> Broker.keys_in_range?(root_id, records)
+      assert broker |> Broker.put_cache(ceded) |> Broker.keys_in_range?(root_id, records)
+    end
   end
 
   describe "the command journal (what a re-seed must not undo)" do

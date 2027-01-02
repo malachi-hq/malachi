@@ -1,0 +1,14 @@
+The orphan sweep runs and takes nothing. The kill phase has to notice.
+diff --git a/lib/malachi/retention/orphan_sweeper.ex b/lib/malachi/retention/orphan_sweeper.ex
+--- a/lib/malachi/retention/orphan_sweeper.ex
++++ b/lib/malachi/retention/orphan_sweeper.ex
+@@ -205,7 +205,8 @@
+ 
+   # --- internals ---
+ 
+-  defp run(%{mode: :off} = state), do: report(skipped(:off), state)
++  # chaos mutation: no_orphan_sweep
++  defp run(%{mode: mode} = state) when mode in [:off, :delete], do: report(skipped(:off), state)
+ 
+   defp run(state) do
+     case entries(state) do

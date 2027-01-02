@@ -46,10 +46,13 @@ defmodule Malachi.Cluster.DSRSM do
 
   @type t :: %__MODULE__{
           ring: HashRing.t(),
-          vnodes: %{vnode_id() => Metadata.t()}
+          vnodes: %{vnode_id() => Metadata.t()},
+          ceded: %{vnode_id() => [Metadata.ceded_arc()]}
         }
 
-  defstruct ring: nil, vnodes: %{}
+  # `ceded` is filled only by a read of the control plane (`Malachi.Cluster.ReplicatedDSRSM.snapshot/2`): the arcs
+  # each vnode had given to a split when it was read, for `retain_ceded/2`.
+  defstruct ring: nil, vnodes: %{}, ceded: %{}
 
   @doc """
   Builds an empty DS-RSM with no vnodes. Options are forwarded to `HashRing.new/1`
@@ -82,6 +85,58 @@ defmodule Malachi.Cluster.DSRSM do
   def retain_vnodes(%__MODULE__{} = fresh, %__MODULE__{} = previous, vnode_ids) do
     %{fresh | vnodes: Map.merge(fresh.vnodes, Map.take(previous.vnodes, vnode_ids))}
   end
+
+  @doc """
+  A fresh cache that keeps the topics of `previous` a vnode split has moved away while `fresh` still routes them to
+  the vnode they left. That vnode answered without them, which reads exactly like a topic that was deleted: a
+  producer on the topic would be told its keys fall outside the range, and a reader that the range does not exist,
+  until this node has the new ring. The view kept is stale at worst, as in `retain_vnodes/3`, and a command on the
+  topic is still decided by the log, which answers `:migrating`.
+
+  Only what `fresh.ceded` says was given away is kept: a topic the vnode dropped for any other reason goes.
+  """
+  @spec retain_ceded(t(), t()) :: t()
+  def retain_ceded(%__MODULE__{ceded: ceded} = fresh, %__MODULE__{} = previous) do
+    vnodes =
+      Enum.reduce(ceded, fresh.vnodes, fn {vnode_id, arcs}, vnodes ->
+        held = Map.fetch!(vnodes, vnode_id)
+        before = Map.get(previous.vnodes, vnode_id, Metadata.new())
+        gone? = &(Metadata.ceded_topic?(%{held | ceded_arcs: arcs}, &1) and routes_to?(fresh.ring, &1, vnode_id))
+        kept = for name <- Map.keys(before.topics), gone?.(name), do: Metadata.export_topic(before, name)
+        Map.put(vnodes, vnode_id, Enum.reduce(kept, held, &Metadata.insert_topic(&2, &1)))
+      end)
+
+    %{fresh | vnodes: vnodes, ceded: %{}}
+  end
+
+  @doc """
+  `cache` over a new `ring`: each vnode keeps what the cache held of it, and a topic the ring routes to another vnode
+  moves there with it, so a topic a split moved is not unknown here between the new ring and the next read of the
+  vnode that took it. A vnode the cache held nothing for starts with the topics moved to it, or empty.
+  """
+  @spec adopt_ring(t(), HashRing.t()) :: t()
+  def adopt_ring(%__MODULE__{} = cache, %HashRing{} = ring) do
+    vnodes = Map.new(HashRing.vnode_ids(ring), &{&1, Map.get(cache.vnodes, &1, Metadata.new())})
+
+    moved =
+      for {vnode_id, metadata} <- cache.vnodes,
+          name <- Map.keys(metadata.topics),
+          {:ok, owner} when owner != vnode_id <- [HashRing.route(ring, name)],
+          do: {vnode_id, owner, Metadata.export_topic(metadata, name)}
+
+    vnodes =
+      Enum.reduce(moved, vnodes, fn {from, to, %{topic: %{name: name}} = export}, vnodes ->
+        vnodes = if is_map_key(vnodes, from), do: Map.update!(vnodes, from, &drop_topic(&1, name)), else: vnodes
+        # what the cache read of the vnode that owns the topic now is newer than what it held of the one it left
+        Map.update!(vnodes, to, &if(is_map_key(&1.topics, name), do: &1, else: Metadata.insert_topic(&1, export)))
+      end)
+
+    %__MODULE__{ring: ring, vnodes: vnodes}
+  end
+
+  defp drop_topic(metadata, name), do: metadata |> Metadata.extract_topic(name) |> elem(0)
+
+  defp routes_to?(ring, name, vnode_id), do: HashRing.route(ring, name) == {:ok, vnode_id}
 
   @doc """
   A DS-RSM over `ring` whose vnodes already hold `metadata_by_vnode` (`%{vnode_id => Metadata}`):

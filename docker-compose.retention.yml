@@ -1,0 +1,32 @@
+# Override for scripts/docker-retention-chaos.sh: every service runs the image the drill builds, and node 2 can be
+# started with a clock that differs from the others'.
+#
+# The image is the one of docker-compose.cluster.yml with libfaketime in it, and in a negative control with one
+# mutation of test/support/retention_mutations applied. `pull_policy: never` because it exists only locally; the
+# `build:` of the base file is never used under this override.
+#
+# RETENTION_CLOCK_2 is node 2's offset in seconds, as libfaketime reads it (-30, +30), and RETENTION_PRELOAD_2 the
+# library that applies it; both empty leave its clock alone. Only the wall clock moves, and the file times with it: the
+# monotonic clock, which the timers run on, stays the host's, as it does on a machine whose date is wrong.
+#
+#   docker compose -f docker-compose.cluster.yml -f docker-compose.retention.yml up
+services:
+  malachi1:
+    image: ${RETENTION_IMAGE:?set by scripts/docker-retention-chaos.sh}
+    pull_policy: never
+
+  malachi2:
+    image: ${RETENTION_IMAGE:?set by scripts/docker-retention-chaos.sh}
+    pull_policy: never
+    environment:
+      LD_PRELOAD: ${RETENTION_PRELOAD_2:-}
+      FAKETIME: ${RETENTION_CLOCK_2:-}
+      FAKETIME_DONT_FAKE_MONOTONIC: "1"
+
+  malachi3:
+    image: ${RETENTION_IMAGE:?set by scripts/docker-retention-chaos.sh}
+    pull_policy: never
+
+  loadtest:
+    image: ${RETENTION_IMAGE:?set by scripts/docker-retention-chaos.sh}
+    pull_policy: never

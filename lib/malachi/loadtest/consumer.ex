@@ -36,6 +36,7 @@ defmodule Malachi.Loadtest.Consumer do
       backoff_until: 1,
       bump: 2,
       connection: 2,
+      await_routes: 3,
       ensure_routes: 3,
       forget: 2,
       is_redirect: 1,
@@ -141,7 +142,7 @@ defmodule Malachi.Loadtest.Consumer do
   defp subscribe_until(c, topic, deadline, last_refusal, seen) do
     now = mono_ms()
 
-    case ensure_routes(c, topic, now) do
+    case await_routes(c, topic, now) do
       {:error, reason, c} ->
         {:error, reason, c}
 

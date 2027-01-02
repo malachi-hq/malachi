@@ -533,6 +533,33 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   @doc """
+  Where this server's copy of each of `segment_ids` ends, as `{:ok, %{segment_id => end}}`: the next offset of a copy
+  that is open and takes writes, `:fenced` or `:failed` for one that does not, and `:unopened` for one this server has
+  not touched since it started, whether or not it holds any of it on disk.
+
+  Read-only and free of disk access: the heal pass asks it about every active segment it holds on every tick, to find
+  a follower that fell behind (`Malachi.Cluster.StalledFollower`).
+  """
+  @spec copy_ends(term(), [term()], timeout()) ::
+          {:ok, %{optional(term()) => Malachi.Cluster.StalledFollower.copy_end()}} | {:error, term()}
+  def copy_ends(ref, segment_ids, timeout \\ 5_000) do
+    GenServer.call(ref, {:copy_ends, segment_ids}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
+  Asks this server to bring its copy of an active segment up to where `source` ends: the catch-up a push past the
+  copy's end starts, without the push. `base_offset` and `format` are the segment's, for a copy that does not exist yet.
+
+  Answers at once. The copy runs in the background, one at a time per segment, and leaves a fenced or a failed copy
+  alone.
+  """
+  @spec catch_up(term(), term(), non_neg_integer(), term(), Malachi.Log.Frames.format()) :: :ok
+  def catch_up(ref, segment_id, base_offset, source, format),
+    do: GenServer.cast(ref, {:catch_up, segment_id, base_offset, source, format})
+
+  @doc """
   The on-disk byte size this server stores for `segment_id`: the sum of its segment files' sizes,
   read without opening the log (no descriptors, no state change), so it is cheap enough to poll.
   0 when nothing is stored. A segment that failed in storage answers the storage error instead. A **sealed**
@@ -1222,6 +1249,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     {:reply, reply, state}
   end
 
+  def handle_call({:copy_ends, segment_ids}, _from, state),
+    do: {:reply, {:ok, Map.new(segment_ids, &{&1, copy_end(state, &1)})}, state}
+
   def handle_call({:stored_bytes, segment_id}, _from, state) do
     {:reply, logical_bytes_answer(state, segment_id), state}
   end
@@ -1498,6 +1528,17 @@ defmodule Malachi.Cluster.ReplicationServer do
       {:noreply, resolve_batches(state, segment_id)}
     else
       _stale -> {:noreply, state}
+    end
+  end
+
+  def handle_cast({:catch_up, segment_id, base, source, format}, state) do
+    case open_segment(state, segment_id, base, format) do
+      {:ok, state, log} ->
+        {:noreply, if(Log.sealed?(log), do: state, else: trigger_catchup(state, segment_id, base, source))}
+
+      # refused or latched, which the next heal pass sees
+      {:error, _reason, state} ->
+        {:noreply, state}
     end
   end
 
@@ -1944,7 +1985,8 @@ defmodule Malachi.Cluster.ReplicationServer do
 
         {:error, reason} ->
           # A failed catch-up leaves the replica behind; the offset check in `follow` re-triggers it on
-          # the next fan-out. Log it so a persistently failing catch-up is visible rather than silent.
+          # the next fan-out, or the heal pass does when none comes (`Malachi.Cluster.StalledFollower`). Log it so
+          # a persistently failing catch-up is visible rather than silent.
           Logger.warning(
             I18n.t(:replication_catchup_failed,
               segment_id: inspect(segment_id),
@@ -2465,6 +2507,14 @@ defmodule Malachi.Cluster.ReplicationServer do
   defp unreadable?({:segments_unreadable, _reason}), do: true
   defp unreadable?({:seal_marker_unreadable, _reason}), do: true
   defp unreadable?(reason), do: Descriptors.exhausted?(reason)
+
+  defp copy_end(state, segment_id) do
+    case state do
+      %{failed: %{^segment_id => _reason}} -> :failed
+      %{logs: %{^segment_id => log}} -> if(Log.sealed?(log), do: :fenced, else: log.next_offset)
+      _never_opened -> :unopened
+    end
+  end
 
   defp storage_error(state, segment_id), do: {:error, {:storage, Map.fetch!(state.failed, segment_id)}}
 

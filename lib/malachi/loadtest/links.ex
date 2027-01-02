@@ -24,6 +24,8 @@ defmodule Malachi.Loadtest.Links do
   # Redirects in a row after which a range backs off before opening again, and the most it waits.
   @redirects_before_backoff 5
   @max_backoff_ms 1_000
+  # How long `await_routes/3` waits for a node to learn the ring a split left behind.
+  @migrating_wait_ms 5_000
 
   @doc """
   Whether `reason`, a refusal, means the routes the call went by are behind the cluster's: `moved`,
@@ -95,7 +97,7 @@ defmodule Malachi.Loadtest.Links do
   """
   @spec connect_ranges(map(), String.t(), keyword()) :: {:ok, map()} | {:error, String.t(), map()}
   def connect_ranges(client, topic, opts \\ []) do
-    with {:ok, client} <- ensure_routes(client, topic, mono_ms()) do
+    with {:ok, client} <- await_routes(client, topic, mono_ms()) do
       Enum.reduce_while(Router.routes(client.router, topic).ranges, {:ok, client}, fn %{range: range}, {:ok, client} ->
         with {:ok, address} <- Router.address_of(client.router, topic, range),
              {:ok, client, _conn} <- connection(client, address, opts) do
@@ -176,6 +178,34 @@ defmodule Malachi.Loadtest.Links do
             unroutable = Map.put(client.unroutable, topic, {backoff_until(now), reason})
             {:error, reason, %{client | unroutable: unroutable}}
         end
+    end
+  end
+
+  @doc "How many more milliseconds `topic`, whose routes were refused, backs off, asked at `now`."
+  @spec backoff_left(map(), String.t(), integer()) :: non_neg_integer()
+  def backoff_left(client, topic, now) do
+    {until, _reason} = Map.fetch!(client.unroutable, topic)
+    max(0, until - max(now, mono_ms()))
+  end
+
+  @doc """
+  `ensure_routes/3` that waits out a topic a vnode split is moving, for a caller that has records, or a start, which a
+  refusal would fail. A node without the new ring yet refuses the routes as `migrating`: they are asked again each
+  time their backoff ends, for five seconds at most, and any other refusal is answered at once. It sleeps, so a
+  caller that has other topics to serve meanwhile takes `ensure_routes/3` and holds only this one.
+  """
+  @spec await_routes(map(), String.t(), integer()) :: {:ok, map()} | {:error, String.t(), map()}
+  def await_routes(client, topic, now), do: await_routes(client, topic, now, now + @migrating_wait_ms)
+
+  defp await_routes(client, topic, now, give_up_at) do
+    case ensure_routes(client, topic, now) do
+      {:error, reason, client} when is_redirect(reason) and now < give_up_at ->
+        {until, _reason} = Map.fetch!(client.unroutable, topic)
+        Process.sleep(backoff_left(client, topic, now))
+        await_routes(client, topic, max(until, now), give_up_at)
+
+      answered ->
+        answered
     end
   end
 

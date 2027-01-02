@@ -145,6 +145,8 @@ class Fetcher {
     const backoff = this.links.unroutable.get(topic);
     if (!this.router.routes(topic) && backoff && backoff.until > now) return { kind: 'held', ms: backoff.until - now };
     const routed = await this.links.ensureRoutes(topic, now);
+    // a split is moving the topic, and the node asked does not have the new ring yet
+    if (isRedirect(routed.error)) return { kind: 'held', ms: Math.max(0, this.links.unroutable.get(topic).until - Math.max(now, monoMs())) };
     if (routed.error) return { kind: 'error', reason: routed.error };
     this._reconcile(topic);
     const ranges = this._readable(topic);

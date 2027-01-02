@@ -3,6 +3,7 @@ defmodule Malachi.Cluster.DSRSMTest do
   use ExUnitProperties
 
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Cluster.HashRing
   alias Malachi.Metadata
 
   defp with_vnodes(tokens, ring_bits \\ 4) do
@@ -452,5 +453,111 @@ defmodule Malachi.Cluster.DSRSMTest do
     Enum.find_value(dsrsm.vnodes, fn {id, metadata} ->
       if Malachi.Metadata.get_topic(metadata, topic), do: id
     end)
+  end
+
+  # What a vnode split does to a topic, seen from a node that still has the ring before it: `:v0` held "moved", ceded
+  # its part of the ring, and answers without it.
+  defp split_away do
+    previous = with_vnodes(v0: 0)
+    {previous, {:ok, _root}} = DSRSM.command(previous, "moved", {:create_topic, "moved", 4})
+    {previous, {:ok, 1}} = DSRSM.command(previous, "moved", {:open_group, "g", "moved"})
+    {previous, {:ok, _root}} = DSRSM.command(previous, "deleted", {:create_topic, "deleted", 4})
+    at = :erlang.phash2("moved", 16)
+    arc = {at - 1, at, 16}
+    fresh = with_vnodes(v0: 0)
+    {fresh, {:ok, _root}} = DSRSM.command(fresh, "created", {:create_topic, "created", 4})
+    {previous, %{fresh | ceded: %{v0: [arc]}}}
+  end
+
+  defp routed_to(dsrsm, topic) do
+    {:ok, vnode} = DSRSM.vnode_for(dsrsm, topic)
+    vnode
+  end
+
+  describe "retain_ceded/2" do
+    test "keeps a topic a split took, whole, until this ring is replaced" do
+      {previous, fresh} = split_away()
+      kept = DSRSM.retain_ceded(fresh, previous)
+
+      assert Malachi.Metadata.export_topic(kept.vnodes.v0, "moved") ==
+               Malachi.Metadata.export_topic(previous.vnodes.v0, "moved")
+
+      assert DSRSM.get_topic(kept, "created").name == "created"
+      # the arcs decide what the log takes, never what a cache does
+      assert kept.ceded == %{} and kept.vnodes.v0.ceded_arcs == []
+    end
+
+    test "a topic outside the ceded arc that the vnode no longer has was deleted, and goes" do
+      refute :erlang.phash2("deleted", 16) == :erlang.phash2("moved", 16)
+      {previous, fresh} = split_away()
+      assert DSRSM.retain_ceded(fresh, previous) |> DSRSM.get_topic("deleted") == nil
+    end
+
+    test "what the vnode still holds of the arc is taken as it was read" do
+      {previous, fresh} = split_away()
+      {fresh, {:ok, _root}} = DSRSM.command(fresh, "moved", {:create_topic, "moved", 2})
+      assert DSRSM.retain_ceded(fresh, previous) == %{fresh | ceded: %{}}
+    end
+
+    test "a topic the ring already routes elsewhere is not kept where it was" do
+      {previous, fresh} = split_away()
+      at = :erlang.phash2("moved", 16)
+      {:ok, ring} = HashRing.add_vnode(fresh.ring, :v1, at)
+      fresh = %{fresh | ring: ring, vnodes: Map.put(fresh.vnodes, :v1, Malachi.Metadata.new())}
+      # the ring sends "moved" to the vnode the split created
+      assert routed_to(fresh, "moved") != :v0
+      assert DSRSM.retain_ceded(fresh, previous).vnodes == fresh.vnodes
+    end
+
+    test "nothing ceded, or a vnode never read before, changes nothing" do
+      {previous, fresh} = split_away()
+      assert DSRSM.retain_ceded(%{fresh | ceded: %{}}, previous) == %{fresh | ceded: %{}}
+      assert DSRSM.retain_ceded(fresh, %{previous | vnodes: %{}}) == %{fresh | ceded: %{}}
+    end
+  end
+
+  describe "adopt_ring/2" do
+    setup do
+      cache = with_vnodes(v0: 0)
+      names = for index <- 0..15, do: "topic-#{index}"
+
+      cache =
+        Enum.reduce(names, cache, fn name, cache ->
+          elem(DSRSM.command(cache, name, {:create_topic, name, 4}), 0)
+        end)
+
+      {:ok, ring} = HashRing.add_vnode(cache.ring, :v1, 8)
+      %{cache: cache, ring: ring, names: names}
+    end
+
+    test "every topic is found where the new ring routes it, and only there", ctx do
+      adopted = DSRSM.adopt_ring(ctx.cache, ctx.ring)
+
+      for name <- ctx.names do
+        home = routed_to(adopted, name)
+        assert DSRSM.get_topic(adopted, name) == DSRSM.get_topic(ctx.cache, name)
+        for {vnode, metadata} <- adopted.vnodes, do: assert(is_map_key(metadata.topics, name) == (vnode == home))
+      end
+
+      assert Enum.sort(Map.keys(adopted.vnodes)) == [:v0, :v1]
+      assert map_size(adopted.vnodes.v1.topics) > 0 and map_size(adopted.vnodes.v0.topics) > 0
+    end
+
+    test "what the cache already read of the new owner wins over what it held of the old one", ctx do
+      name = Enum.find(ctx.names, &(routed_to(%{ctx.cache | ring: ctx.ring}, &1) == :v1))
+      {newer, {:ok, _root}} = Malachi.Metadata.apply(Malachi.Metadata.new(), {:create_topic, name, 2})
+      cache = %{ctx.cache | vnodes: Map.put(ctx.cache.vnodes, :v1, newer)}
+
+      adopted = DSRSM.adopt_ring(cache, ctx.ring)
+      assert DSRSM.get_topic(adopted, name) == newer.topics[name]
+      refute is_map_key(adopted.vnodes.v0.topics, name)
+    end
+
+    test "the topics of a vnode that left the ring go to the one that took its place", ctx do
+      {:ok, ring} = HashRing.add_vnode(HashRing.new(ring_bits: 4), :v2, 0)
+      adopted = DSRSM.adopt_ring(ctx.cache, ring)
+      assert Map.keys(adopted.vnodes) == [:v2]
+      assert adopted.vnodes.v2.topics == ctx.cache.vnodes.v0.topics
+    end
   end
 end

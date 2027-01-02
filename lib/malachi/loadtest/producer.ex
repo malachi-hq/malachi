@@ -54,7 +54,7 @@ defmodule Malachi.Loadtest.Producer do
       backoff_until: 1,
       bump: 2,
       connection: 2,
-      ensure_routes: 3,
+      await_routes: 3,
       forget: 2,
       is_redirect: 1,
       on?: 2,
@@ -285,7 +285,7 @@ defmodule Malachi.Loadtest.Producer do
   defp prepare(p, topic, deadline, last_refusal) do
     now = mono_ms()
 
-    with {:ok, p} <- ensure_routes(p, topic, now) do
+    with {:ok, p} <- await_routes(p, topic, now) do
       ranges = for %{range: range} <- Router.routes(p.router, topic).ranges, do: {topic, range}
 
       case Enum.reject(ranges, &open?(p, &1)) do
@@ -353,7 +353,7 @@ defmodule Malachi.Loadtest.Producer do
   # --- routing records to ranges ---
 
   defp route(p, topic, entries, now) do
-    case ensure_routes(p, topic, now) do
+    case await_routes(p, topic, now) do
       {:ok, p} -> route_known(p, topic, entries, now, true)
       {:error, reason, p} -> {p, [{:failed, entries, reason}]}
     end
@@ -488,7 +488,7 @@ defmodule Malachi.Loadtest.Producer do
         open_at(p, key, lane, address, now)
 
       :unknown_topic ->
-        case ensure_routes(p, topic, now) do
+        case await_routes(p, topic, now) do
           {:ok, p} -> open(p, key, lane, now)
           {:error, reason, p} -> fail_buffer(p, key, lane, reason, now)
         end
@@ -512,7 +512,7 @@ defmodule Malachi.Loadtest.Producer do
     # were forgotten since; a record they have no range for is read again once, as any record's is (they
     # may have been read mid-split); the records are older than anything the ranges they go to hold: in
     # front of it
-    case ensure_routes(p, topic, now) do
+    case await_routes(p, topic, now) do
       {:ok, p} ->
         {p, failed} = route_known(p, topic, entries, now, true, :front)
         {p, more} = flush(p, now, [])
@@ -961,7 +961,7 @@ defmodule Malachi.Loadtest.Producer do
   #
   # Through `Malachi.Loadtest.Links`, which the consumer and the fetcher share. Every fixed backoff here
   # runs from when its call gave up (`Links.backoff_until/1`): a topic's routes that could not be read
-  # (`Links.ensure_routes/3`); a range whose connection failed, on connect or on a send (`open_at/5`), or
+  # (`Links.await_routes/3`); a range whose connection failed, on connect or on a send (`open_at/5`), or
   # dropped (`dropped/4`); and a range whose records failed (`fail_buffer/5`), for an open the broker refused
   # for a reason that is not a redirect, routes that could not be read, or a primary with no address. The
   # one that does not is the redirect branch of `opened/8`: it grows with the redirects in a row, and is

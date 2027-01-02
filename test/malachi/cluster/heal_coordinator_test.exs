@@ -2617,4 +2617,69 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
                |> hd()
     end
   end
+
+  describe "the stalled-follower pass" do
+    # A topic whose last records were written while `behind` was down, and that nothing writes to since.
+    defp quiet_topic(format) do
+      [primary, other, behind] = set = [start_broker(), start_broker(), start_broker()]
+      {metadata, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "quiet", 1})
+      id = {root, 0}
+      {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, id, set, 0, format})
+      {:ok, 1} = ReplicationServer.replicate(primary, id, [primary, other], 0, records(["a", "b"]), format)
+      {source, apply} = metadata_store(metadata)
+      %{set: set, primary: primary, behind: behind, id: id, source: source, apply: apply}
+    end
+
+    defp quiet_coordinator(ctx, opts \\ []) do
+      defaults = [live_brokers: fn -> ctx.set end, metadata_source: ctx.source, apply_command: ctx.apply]
+      start_coordinator(Keyword.merge(defaults, opts))
+    end
+
+    defp await(check, left \\ 200) do
+      check.() or (left > 0 and (Process.sleep(10) || await(check, left - 1)))
+    end
+
+    for format <- [:record, :batch] do
+      test "a copy missing from a follower of an idle #{format} segment comes back within two passes" do
+        ctx = quiet_topic(unquote(format))
+        coordinator = quiet_coordinator(ctx)
+
+        HealCoordinator.heal_now(coordinator)
+        assert ReplicationServer.copy_ends(ctx.behind, [ctx.id]) == {:ok, %{ctx.id => :unopened}}
+
+        log = ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+        assert log =~ "behind its primary at 2" or log =~ "atrás do primário em 2"
+        assert await(fn -> read_values(ctx.behind, ctx.id) == ["a", "b"] end)
+
+        HealCoordinator.heal_now(coordinator)
+        assert :sys.get_state(coordinator).followers_behind == %{}
+      end
+    end
+
+    test "a replica whose latch was not read is not asked, and one that is gone ends nothing" do
+      ctx = quiet_topic(:record)
+      test = self()
+
+      ends = fn replica, ids ->
+        send(test, {:asked, replica})
+        Map.new(ids, &{&1, 1})
+      end
+
+      failed_state = fn replica, _ids -> if replica == ctx.behind, do: :unknown, else: MapSet.new() end
+      HealCoordinator.heal_now(quiet_coordinator(ctx, copy_ends: ends, failed_state: failed_state))
+      primary = ctx.primary
+      behind = ctx.behind
+      assert_received {:asked, ^primary}
+      refute_received {:asked, ^behind}
+
+      # alive in the view and not answering: nothing is learned of it, and the pass goes on
+      gone =
+        quiet_coordinator(ctx,
+          live_brokers: fn -> [ctx.primary, :nowhere] end,
+          failed_state: fn _, _ -> MapSet.new() end
+        )
+
+      assert %{failed: []} = HealCoordinator.heal_now(gone)
+    end
+  end
 end

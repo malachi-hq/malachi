@@ -1776,7 +1776,8 @@ defmodule Malachi.Broker do
 
   `unreachable` names the vnodes the refresh could not read; those keep whatever view this broker
   already held, because the refresh represents them with an empty `Metadata` and installing it would
-  delete live topics from the cache. See `Malachi.Cluster.DSRSM.retain_vnodes/3`.
+  delete live topics from the cache. See `Malachi.Cluster.DSRSM.retain_vnodes/3`. So do the topics a vnode
+  split moved off a vnode this broker's ring still names (`Malachi.Cluster.DSRSM.retain_ceded/2`).
 
   It does not publish the logical starts (#198): the read it installs predates the commands this broker
   applied since, so publishing it would take a purge among them back out of the live table, and a reader
@@ -1786,7 +1787,8 @@ defmodule Malachi.Broker do
   """
   @spec put_cache(t(), DSRSM.t(), [DSRSM.vnode_id()]) :: t()
   def put_cache(%__MODULE__{} = broker, %DSRSM{} = dsrsm, unreachable \\ []) do
-    put_dsrsm(broker, DSRSM.retain_vnodes(dsrsm, broker.dsrsm, unreachable))
+    fresh = dsrsm |> DSRSM.retain_vnodes(broker.dsrsm, unreachable) |> DSRSM.retain_ceded(broker.dsrsm)
+    put_dsrsm(broker, fresh)
   end
 
   @typedoc """
