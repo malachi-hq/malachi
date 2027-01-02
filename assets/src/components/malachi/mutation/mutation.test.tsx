@@ -738,6 +738,16 @@ describe("the seal of a blocked range", () => {
     expect(await screen.findByText("1 record lost")).toBeInTheDocument();
   });
 
+  test("a loss that is a floor of one reads in the singular", async () => {
+    const { user, dialog } = await openSeal(undefined, () =>
+      json({ result: { ...sealResult, records: { count: 1, relation: "gte" } }, audit_id: auditId }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    await user.type(await within(dialog).findByLabelText("Type orders/1 to confirm"), "orders/1");
+    await user.click(within(dialog).getByRole("button", { name: "Apply" }));
+    expect(await screen.findByText("At least 1 record lost")).toBeInTheDocument();
+  });
+
   test("an offset the node no longer accepts offers a preview at the one it names, which the next Preview sends", async () => {
     let answer = () => problem("errors.ranges.offset_not_accepted", 409, { accept_offset: 130 });
     const { user, dialog, dryRuns } = await openSeal(() => answer());

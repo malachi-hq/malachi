@@ -687,6 +687,13 @@ describe("Ranges > Blocked", () => {
     expect(await screen.findByText("No longer blocked")).toBeInTheDocument();
   });
 
+  test("the sheet of a range past the pages loaded never says it left", async () => {
+    server.use(blocked([first], { total: { count: 250, relation: "gte" }, next_page_token: "next" }));
+    open("/ranges?tab=blocked&range=orders/9");
+    expect(await screen.findByText("Not in the ranges loaded")).toBeInTheDocument();
+    expect(screen.queryByText("No longer blocked")).not.toBeInTheDocument();
+  });
+
   test("a topic whose name holds a slash opens the right range", async () => {
     const slashed = { ...first, topic: "team/orders", range: 4 };
     server.use(blocked([first, slashed]));

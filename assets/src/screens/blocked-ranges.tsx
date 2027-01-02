@@ -183,7 +183,9 @@ export function BlockedRanges() {
         isSelected={(range) => rangeName(range) === open}
         empty={<EmptyState title={t("blocked.empty")} description={t("blocked.empty_hint")} />}
       />
-      {open && data ? <BlockedSheet name={open} range={chosen} onClose={close} onSeal={seal} /> : null}
+      {open && data ? (
+        <BlockedSheet name={open} range={chosen} more={data.hasMore} onClose={close} onSeal={seal} />
+      ) : null}
       {dialog}
     </>
   );
@@ -192,11 +194,14 @@ export function BlockedRanges() {
 function BlockedSheet({
   name,
   range,
+  more,
   onClose,
   onSeal,
 }: {
   name: string;
   range: BlockedRange | undefined;
+  /** Whether the list has pages not loaded yet, where a range not found may still be. */
+  more: boolean;
   onClose: () => void;
   onSeal: (range: BlockedRange) => void;
 }) {
@@ -205,7 +210,11 @@ function BlockedSheet({
   if (!range) {
     return (
       <DetailSheet title={name} description={t("blocked.title")} onClose={onClose}>
-        <EmptyState title={t("blocked.gone")} description={t("blocked.gone_hint")} />
+        {more ? (
+          <EmptyState title={t("blocked.not_loaded")} description={t("blocked.not_loaded_hint")} />
+        ) : (
+          <EmptyState title={t("blocked.gone")} description={t("blocked.gone_hint")} />
+        )}
       </DetailSheet>
     );
   }
@@ -318,7 +327,7 @@ function SealDialog({ range, from, onClose }: { range: BlockedRange; from: Int; 
       title: t("seal.done", { what, offset: formatInt(result.sealed_at_offset) }),
       description:
         result.records.relation === "gte"
-          ? t("seal.discarded_at_least", { count: formatInt(result.records.count) })
+          ? tCount("seal.discarded_at_least", result.records.count)
           : tCount("seal.discarded", result.records.count),
       actions: [],
     }),

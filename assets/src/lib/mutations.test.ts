@@ -256,7 +256,7 @@ describe("the confirmation a plan asks for", () => {
       );
       expect(consequenceText({ kind: "unknown_loss" }, pt)).toMatch(/réplicas ausentes/);
       expect(consequenceText({ kind: "copies_fenced", nodes: ["b@host"] }, i18n)).toBe(
-        "Copies on b@host are already fenced.",
+        "Fences the copies on b@host: they never take a write again",
       );
     });
   });
