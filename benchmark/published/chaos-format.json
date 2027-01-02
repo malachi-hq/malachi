@@ -1,9 +1,9 @@
 {
   "meta": {
-    "timestamp": "2027-01-01T12:31:38Z",
+    "timestamp": "2027-01-02T11:30:19Z",
     "command": "scripts/docker-format-chaos.sh",
-    "git_ref": "e5a1167b",
-    "git_ref_date": "2027-01-01T03:12:40Z",
+    "git_ref": "a9a2a50b",
+    "git_ref_date": "2027-01-01T16:52:34Z",
     "malachi_version": "0.30.0",
     "hardware": {
       "cpu": "x86_64",
@@ -25,8 +25,8 @@
     "p3: a new node, malachi4, started on v0.25.0 and then on v0.29.3 must not get into the cluster"
   ],
   "invariants": {
-    "acked_writes": 90678,
-    "post_chaos_records_per_s": 17500
+    "acked_writes": 95892,
+    "post_chaos_records_per_s": 21883
   },
   "failures": [],
   "evidence_dir": null,
@@ -39,11 +39,11 @@
     "machine_version": 21,
     "next_machine_version": 22,
     "acked_writes_by_phase": {
-      "phase1": 36449,
-      "phase2": 18224,
-      "phase3": 36005
+      "phase1": 39129,
+      "phase2": 19536,
+      "phase3": 37227
     },
-    "batch_segments": "41 active, 804 sealed",
+    "batch_segments": "38 active, 1321 sealed",
     "batch_format": true,
     "verbatim_replication": false
   },

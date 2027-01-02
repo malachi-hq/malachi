@@ -1,9 +1,9 @@
 {
   "meta": {
-    "timestamp": "2027-01-01T12:20:43Z",
+    "timestamp": "2027-01-02T11:20:43Z",
     "command": "scripts/docker-upgrade-chaos.sh",
-    "git_ref": "e5a1167b",
-    "git_ref_date": "2027-01-01T03:12:40Z",
+    "git_ref": "a9a2a50b",
+    "git_ref_date": "2027-01-01T16:52:34Z",
     "malachi_version": "0.30.0",
     "hardware": {
       "cpu": "x86_64",
@@ -15,28 +15,28 @@
   "verdict": "passed",
   "replication_factor": 3,
   "events": [
-    "p1: rolling every node from OLD to NEW (pin 13)",
+    "p1: rolling every node from OLD to NEW (pin 21)",
     "p1: mixed cluster (node 3 on NEW, nodes 1 and 2 on OLD)",
     "p1: splitting the metadata ring from 4 to 5 vnodes on NEW",
-    "p2: rolling every node from NEW back to OLD (pin 13)",
-    "p3: rolling every node from OLD to NEW (pin 13)",
+    "p2: rolling every node from NEW back to OLD (pin 21)",
+    "p3: rolling every node from OLD to NEW (pin 21)",
     "p3: finalizing: the pin removed node by node",
     "p3: switching the canary flag on",
     "p3: switching verbatim replication on under traffic",
     "p3: node 3 started on OLD after the flip must refuse its data directory"
   ],
   "invariants": {
-    "acked_writes": 76998,
-    "post_chaos_records_per_s": 13920
+    "acked_writes": 71655,
+    "post_chaos_records_per_s": 10717
   },
   "failures": [],
   "evidence_dir": null,
   "details": {
-    "old_ref": "v0.29.3",
-    "old_rule": "the newest release whose code differs from this tree, which is release v0.30.0's",
-    "old_sha": "6780ad6427edb1c82d1c27f8802b9633eff13d77",
-    "old_version": "0.29.3",
-    "old_machine_version": 13,
+    "old_ref": "v0.30.0",
+    "old_rule": "the newest release, whose code this tree changes",
+    "old_sha": "c491c17cfd9547e31f17f836ea9731df6126fbda",
+    "old_version": "0.30.0",
+    "old_machine_version": 21,
     "data_ref": null,
     "data_rule": null,
     "data_sha": null,
@@ -46,12 +46,12 @@
     "new_patch": null,
     "negative_control": false,
     "acked_writes_by_phase": {
-      "phase1": 22001,
-      "phase2": 16012,
-      "phase3": 38985
+      "phase1": 20290,
+      "phase2": 14960,
+      "phase3": 36405
     },
     "vnodes": 4,
-    "vnode_rule": "sharded: v0.29.3 resumes its vnode members after a restart",
+    "vnode_rule": "sharded: v0.30.0 resumes its vnode members after a restart",
     "vnodes_after_split": 5,
     "verbatim_replication": true,
     "batch_format": false
